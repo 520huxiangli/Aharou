@@ -32,7 +32,7 @@ class TawcrootInvocationTest {
             workingDir = null,
             command = listOf("/bin/sh", "-c", "echo hi"),
         )
-        assertTrue(argv.startsWith(listOf("/lib/libtawcroot.so", "-s", "-r", "/data/rootfs")))
+        assertEquals(listOf("/lib/libtawcroot.so", "-s", "-r", "/data/rootfs"), argv.take(4))
         assertTrue(argv.contains("--"))
         // proot 专属选项一个都不能出现，否则 tawcroot 直接退 2。
         assertFalse(argv.contains("-0"))
@@ -52,7 +52,7 @@ class TawcrootInvocationTest {
         val script = argv[argv.indexOf("-c") + 1]
         assertTrue(script.contains("cd '/root/workspace' || exit 126"))
         assertTrue(script.contains("exec \"\$@\""))
-        assertTrue(argv.endsWith(listOf("/bin/bash", "-c", "ls")))
+        assertEquals(listOf("/bin/bash", "-c", "ls"), argv.takeLast(3))
     }
 
     @Test
