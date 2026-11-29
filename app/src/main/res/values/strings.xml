@@ -617,6 +617,11 @@
 
     <!-- Log -->
     <string name="log_files">日志文件</string>
+    <string name="log_tab_app">应用日志</string>
+    <string name="log_tab_ai">AI 日志</string>
+    <string name="log_export_action">导出日志</string>
+    <string name="log_clear_action">清空日志</string>
+    <string name="log_clear_confirm">确定清空当前日志文件？此操作不可撤销。</string>
     <string name="log_mcp_prefix">MCP 日志：%1$s</string>
     <string name="log_no_match">当前筛选条件下没有日志</string>
     <string name="log_search_hint">搜索日志</string>
@@ -1129,6 +1134,10 @@
     <string name="container_shell_path">Shell</string>
     <string name="container_extra_bindings">挂载</string>
     <string name="container_extra_proot_args">proot 参数</string>
+    <string name="container_runtime_title">容器运行时</string>
+    <string name="container_runtime_proot_desc">稳定，默认</string>
+    <string name="container_runtime_tawcroot_desc">实验性，更快；需构建包含该组件的版本</string>
+    <string name="container_runtime_unavailable">当前版本未包含 tawcroot，已回退 proot</string>
     <string name="container_importing">正在复制镜像文件…</string>
     <string name="container_not_ready_hint">容器尚未初始化，请先进入终端页面完成初始化后再执行命令</string>
     <string name="container_file_selected">已选择文件</string>

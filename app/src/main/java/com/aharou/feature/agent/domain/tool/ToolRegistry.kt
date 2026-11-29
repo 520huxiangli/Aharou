@@ -1,5 +1,6 @@
 package com.aharou.feature.agent.domain.tool
 
+import com.aharou.core.util.FileLogger
 import java.util.Collections
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -8,6 +9,9 @@ import javax.inject.Singleton
 class ToolRegistry @Inject constructor(
     private val guard: ToolCallGuard? = null,
 ) {
+    private companion object {
+        const val TAG = "ToolRegistry"
+    }
     // LinkedHashMap 保留注册顺序（内置工具固定顺序 + MCP 动态追加），避免工具增删后
     // 前缀顺序漂移打断隐式前缀缓存；synchronizedMap 保证并发注册/读取安全。
     private val tools = Collections.synchronizedMap(LinkedHashMap<String, AgentTool>())
@@ -16,6 +20,15 @@ class ToolRegistry @Inject constructor(
     private val activated = mutableSetOf<String>()
 
     fun register(name: String, tool: AgentTool) {
+        // 只诊断不阻断：注册失败会让工具凭空消失，比一条告警严重得多。
+        if (tools.containsKey(name)) {
+            FileLogger.w(TAG, "工具 $name 重复注册，后注册的会覆盖前者")
+        }
+        // ASK 却没有能力声明，等于告诉权限引擎「这个需确认的工具没有风险类别」，
+        // 审计与远程动作白名单会少一层依据。新增工具时最容易漏这一行。
+        if (tool.capabilities.isEmpty() && tool.permissionPolicy == ToolPermissionPolicy.ASK) {
+            FileLogger.w(TAG, "工具 $name 声明了 ASK 但没有 capabilities，权限判定缺少依据")
+        }
         // 统一套一层重复调用守卫：模型拿完全相同的参数反复打同一个工具时直接拦下。
         tools[name] = guard?.wrap(tool) ?: tool
     }

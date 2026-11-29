@@ -31,6 +31,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import com.aharou.core.ui.AdaptiveModalBottomSheet
 import androidx.compose.material3.Surface
 import com.aharou.core.ui.AppSwitch
@@ -65,6 +67,7 @@ import com.aharou.core.theme.Spacing
 import com.aharou.core.theme.LogLevelColors
 import com.aharou.core.theme.semanticColors
 import com.aharou.core.util.LogLevel
+import com.aharou.feature.settings.presentation.LogSource
 import com.aharou.feature.settings.presentation.LogViewerUiState
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.Check
@@ -87,8 +90,12 @@ internal fun LogSection(
     state: LogViewerUiState,
     onSelectFile: (String) -> Unit,
     onClearFilter: () -> Unit,
-    onRefresh: () -> Unit
+    onRefresh: () -> Unit,
+    onClearLog: () -> Unit,
+    source: LogSource,
+    onSelectSource: (LogSource) -> Unit
 ) {
+    val context = LocalContext.current
     var showLevelSheet by remember { mutableStateOf(false) }
     var showFileSheet by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
@@ -105,6 +112,18 @@ internal fun LogSection(
             .padding(Spacing.lg),
         verticalArrangement = Arrangement.spacedBy(Spacing.md)
     ) {
+        TabRow(selectedTabIndex = if (source == LogSource.APP) 0 else 1) {
+            Tab(
+                selected = source == LogSource.APP,
+                onClick = { onSelectSource(LogSource.APP) },
+                text = { Text(stringResource(R.string.log_tab_app)) }
+            )
+            Tab(
+                selected = source == LogSource.AI,
+                onClick = { onSelectSource(LogSource.AI) },
+                text = { Text(stringResource(R.string.log_tab_ai)) }
+            )
+        }
         // ── 日志等级 + 日志文件：同一卡片两行 ──
         SettingsGroup {
             SettingsRow(
@@ -145,6 +164,25 @@ internal fun LogSection(
                     ?: stringResource(R.string.settings_log_no_files),
                 onClick = { showFileSheet = true },
                 enabled = state.files.isNotEmpty()
+            )
+            SettingsDivider()
+            SettingsRow(
+                title = stringResource(R.string.log_export_action),
+                enabled = state.content.isNotBlank(),
+                onClick = {
+                    val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(android.content.Intent.EXTRA_TEXT, state.content)
+                    }
+                    context.startActivity(android.content.Intent.createChooser(intent, null))
+                }
+            )
+            SettingsDivider()
+            SettingsRow(
+                title = stringResource(R.string.log_clear_action),
+                subtitle = stringResource(R.string.log_clear_confirm),
+                enabled = state.files.isNotEmpty(),
+                onClick = onClearLog
             )
         }
 

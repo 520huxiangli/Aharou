@@ -26,6 +26,14 @@ data class ContainerProfile(
     val extraArgs: List<String> = emptyList(),
     /** 自定义环境变量，注入容器内进程（覆盖同名默认值）。 */
     val env: Map<String, String> = emptyMap(),
+    /**
+     * 容器运行时后端 id（[ContainerRuntime.id]）。默认 proot；tawcroot 是实验性的，
+     * 且只有 nativeLibraryDir 里真存在 libtawcroot.so 时才会生效。
+     *
+     * 存字符串而不是枚举：旧数据的 JSON 里没有这个字段，带默认值可以直接读；
+     * 未来加新后端也不用改反序列化。
+     */
+    val runtime: String = ContainerRuntime.PROOT.id,
     val isBuiltin: Boolean,
     /** 该 profile 的执行模式：本地 PRoot 容器 or 远程 SSH。选中时据此切全局 [ExecutionMode]。 */
     val mode: ExecutionMode = ExecutionMode.LOCAL_PROOT,

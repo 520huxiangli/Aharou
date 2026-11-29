@@ -139,6 +139,18 @@ interface AgentMessageDao {
     suspend fun updateMessageError(id: String, error: String?)
 
     /**
+     * thinking 签名失去效力（400 Invalid signature）时清掉历史上 assistant 行的签名快照。
+     *
+     * 只清签名与快照，[AgentMessageEntity.reasoning] 原样保留：思考文本仍要在界面上看得见，
+     * 只是不能再回传给模型。返回受影响行数，为 0 说明没有可清的东西，调用方不应重试。
+     */
+    @Query(
+        "UPDATE agent_messages SET signature = NULL, thinkingBlocksJson = NULL " +
+            "WHERE sessionId = :sessionId AND role = 'assistant' AND (signature IS NOT NULL OR thinkingBlocksJson IS NOT NULL)"
+    )
+    suspend fun clearThinkingSignatures(sessionId: String): Int
+
+    /**
      * 变体分组：把一组消息标记为同一 [AgentMessageEntity.variantGroupId] 的某个版本，
      * 并同步 [AgentMessageEntity.isContextExcluded]——只有当前展示的版本参与上下文回放。
      */

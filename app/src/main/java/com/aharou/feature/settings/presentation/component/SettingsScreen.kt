@@ -1267,7 +1267,10 @@ fun SettingsScreen(
                     state = logViewerState,
                     onSelectFile = { viewModel.selectLogFile(it) },
                     onClearFilter = { viewModel.refreshLogs(filterServerName = null) },
-                    onRefresh = { viewModel.refreshLogs(silent = true) }
+                    onRefresh = { viewModel.refreshLogs(silent = true) },
+                    onClearLog = { viewModel.clearCurrentLog() },
+                    source = logViewerState.source,
+                    onSelectSource = { viewModel.selectLogSource(it) }
                 )
                 SettingsSection.Permissions -> PermissionsSection(
                     projectName = currentProjectName,

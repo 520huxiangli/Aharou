@@ -32,7 +32,20 @@ sealed class ToolResult {
 
     @Serializable
     @SerialName("error")
-    data class Error(val message: String, val code: String = "UNKNOWN") : ToolResult()
+    data class Error(
+        val message: String,
+        val code: String = "UNKNOWN",
+        /**
+         * 原样重试同一次调用有没有可能成功。
+         *
+         * 这个字段是给模型看的：它决定「重试」还是「换个做法或找人」。所以按 [code] 的
+         * 语义定，不由每个调用点各自记——否则同一个错误在不同工具里会有两种说法。
+         *
+         * 可重试：通道正忙、服务刚起未连上、网络瞬断；
+         * 不可重试：参数错、能力/权限未开启、路径不存在、策略拒绝。
+         */
+        val retryable: Boolean = com.aharou.core.pure.isRetryableToolCode(code)
+    ) : ToolResult()
 
     @Serializable
     @SerialName("partial")

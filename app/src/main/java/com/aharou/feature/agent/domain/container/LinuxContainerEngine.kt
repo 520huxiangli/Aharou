@@ -1,5 +1,6 @@
 package com.aharou.feature.agent.domain.container
 
+import com.aharou.core.pure.retryInit
 import com.aharou.core.util.BoundedLineReader
 import com.aharou.core.util.FileLogger
 import com.aharou.core.util.LINE_TRUNCATED_NOTE
@@ -681,7 +682,8 @@ class LinuxContainerEngine @Inject constructor(
             FileLogger.i(TAG, "ensureInstalled 完成（耗时 ${System.currentTimeMillis() - startedAt}ms）")
             logContainerDiagnostics("ensureInstalled 完成后", profile)
         } else {
-            val reason = "容器未安装（缺少 rootfs/proot）"
+            val reason = (_initProgress.value as? ContainerInitState.Failed)?.reason
+                ?: "容器未安装（缺少 rootfs/proot）"
             FileLogger.e(TAG, "ensureInstalled 失败：$reason（profile=${profile.id}）")
             logContainerDiagnostics("ensureInstalled 失败", profile)
             _initProgress.value = ContainerInitState.Failed(reason)
@@ -697,9 +699,8 @@ class LinuxContainerEngine @Inject constructor(
         dumpContainerDiagnostics(containerInstaller, profile, reason)
     }
 
-    /** 在 [initScope] 中真正执行一次性初始化：解压 rootfs（基础工具由进入终端时的初始化菜单引导安装）。 */
-    private suspend fun doInit(profile: ContainerProfile) {
-        // installRootfsIfNeed 在真正解压/部署时回调更新进度（已安装则快路径不回调）
+    /** 瞬时失败自动重试一次；确定性失败（布局缺失、磁盘不足）不重试，判定见 [com.aharou.core.pure.isRetryableInitFailure]。 */
+    private suspend fun doInit(profile: ContainerProfile) = retryInit {
         containerInstaller.installRootfsIfNeed(profile) { _initProgress.value = it }
     }
 
@@ -807,11 +808,9 @@ class LinuxContainerEngine @Inject constructor(
         workingDir: String? = null
     ): ProotInvocation {
         val argv = buildBaseProotArgv(projectPath, profile, inheritUserConfig, workingDir)
-        argv.add("/bin/sh")
-        argv.add("-c")
-        argv.add("exec \"\$0\" \"\$@\"")
-        argv.add(program)
-        argv.addAll(programArgs)
+        if (argv.contains("--")) argv.addAll(listOf(program) + programArgs) else {
+            argv.add("/bin/sh"); argv.add("-c"); argv.add("exec \"\$0\" \"\$@\""); argv.add(program); argv.addAll(programArgs)
+        }
         return ProotInvocation(argv, prootSeccomp.withPolicy(buildContainerEnv(profile, inheritUserConfig) + profile.env + extraEnv, profile.id))
     }
 
@@ -828,10 +827,9 @@ class LinuxContainerEngine @Inject constructor(
         profile: ContainerProfile, seccompOverride: Boolean? = null
     ): ProotInvocation {
         val argv = buildBaseProotArgv(projectPath, profile)
-        // 用同一 profile 的 shell：bash 装好后 AI 命令与终端会话都走 bash；装机期间/失败回退 /bin/sh。
-        argv.add(defaultShellFor(profile))
-        argv.add("-c")
-        argv.add(command)
+        if (argv.contains("--")) argv.addAll(listOf(defaultShellFor(profile), "-c", command)) else {
+            argv.add(defaultShellFor(profile)); argv.add("-c"); argv.add(command)
+        }
         return ProotInvocation(argv, prootSeccomp.withPolicy(buildContainerEnv(profile) + profile.env, profile.id, seccompOverride))
     }
 
@@ -845,6 +843,8 @@ class LinuxContainerEngine @Inject constructor(
         inheritUserConfig: Boolean = true,
         workingDir: String? = null
     ): MutableList<String> {
+        // 实验性 tawcroot：profile 选了它、且二进制真在，才走这条路；否则一律 proot。
+        if (ContainerRuntime.of(profile.runtime) == ContainerRuntime.TAWCROOT && containerInstaller.tawcrootBin.isFile) return buildTawcrootPrefix(context, containerInstaller, projectPath, profile, workingDir)
         val rootfs = containerInstaller.rootfsDirFor(profile).absolutePath
         val prootBin = containerInstaller.prootBin.absolutePath
         if (!containerInstaller.prootBin.exists()) {

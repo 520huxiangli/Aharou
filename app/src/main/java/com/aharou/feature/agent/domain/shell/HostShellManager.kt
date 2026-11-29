@@ -89,6 +89,6 @@ class HostShellManager @Inject constructor(
                 "请安装并授权 Shizuku，或授予本应用 root 权限"
         }
         val result = shizukuManager.runCommand(command, timeoutMs)
-        return ShellCommandResult(result.output, result.exitCode)
+        return ShellCommandResult(result.output, result.exitCode, HostShellMode.SHIZUKU)
     }
 }

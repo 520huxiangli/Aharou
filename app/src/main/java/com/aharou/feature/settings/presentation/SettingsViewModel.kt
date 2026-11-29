@@ -14,6 +14,7 @@ import com.aharou.feature.agent.domain.memory.MemoryType
 import com.aharou.feature.voice.domain.VoiceModelManager
 import com.aharou.feature.voice.domain.VoiceModelState
 import com.aharou.feature.voice.domain.VoiceModelStatus
+import com.aharou.core.util.AILogger
 import com.aharou.core.util.FileLogger
 import com.aharou.core.util.LogLevel
 import com.aharou.feature.agent.data.local.dao.RecentCallRecord
@@ -150,8 +151,12 @@ data class LogViewerUiState(
     val totalLines: Int = 0,
     val shownLines: Int = 0,
     val loading: Boolean = false,
-    val error: String? = null
+    val error: String? = null,
+    val source: LogSource = LogSource.APP
 )
+
+/** 日志查看器的数据源：应用日志按天滚动，AI 日志按会话一个文件，两者分开看。 */
+enum class LogSource { APP, AI }
 
 /** 检查更新弹窗状态（全局弹窗宿主在主页 AppNavigation 层渲染，自动/手动共用）。 */
 sealed interface UpdateCheckUiState {
@@ -1699,8 +1704,31 @@ class SettingsViewModel @Inject constructor(
         )
     }
 
-    fun selectLogFile(fileName: String) {
-        loadLogs(
+    /** 切换日志数据源并重新加载。 */
+    fun selectLogSource(source: LogSource) {
+        if (_logViewerState.value.source == source) return
+        _logViewerState.update {
+            it.copy(source = source, selectedFileName = null, files = emptyList(), content = "")
+        }
+        loadLogs(filterServerName = null, preferredFileName = null)
+    }
+
+    /** 删除当前正在查看的日志文件，然后刷新列表（没有选中文件时什么也不做）。 */
+    fun clearCurrentLog() {
+        val state = _logViewerState.value
+        val fileName = state.selectedFileName ?: return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                when (state.source) {
+                    LogSource.APP -> FileLogger.deleteLogFile(fileName)
+                    LogSource.AI -> AILogger.deleteLogFile(fileName)
+                }
+            }
+            refreshLogs()
+        }
+    }
+
+    fun selectLogFile(fileName: String) {        loadLogs(
             filterServerName = _logViewerState.value.filterServerName,
             preferredFileName = fileName
         )
@@ -1717,9 +1745,13 @@ class SettingsViewModel @Inject constructor(
                     )
                 }
             }
+            val source = _logViewerState.value.source
             val state = withContext(Dispatchers.IO) {
                 runCatching {
-                    val files = FileLogger.listLogFiles()
+                    val files = when (source) {
+                        LogSource.APP -> FileLogger.listLogFiles()
+                        LogSource.AI -> AILogger.listLogFiles()
+                    }
                     val todayName = "log-${java.time.LocalDate.now()}.txt"
                     val selected = files.firstOrNull { it.name == preferredFileName }
                         ?: files.firstOrNull { it.name == todayName }
@@ -1727,7 +1759,8 @@ class SettingsViewModel @Inject constructor(
                     if (selected == null) {
                         return@runCatching LogViewerUiState(
                             filterServerName = filterServerName,
-                            error = context.getString(R.string.settings_log_no_files)
+                            error = context.getString(R.string.settings_log_no_files),
+                            source = source
                         )
                     }
 
@@ -1745,12 +1778,14 @@ class SettingsViewModel @Inject constructor(
                         filterServerName = filterServerName,
                         content = visibleLines.joinToString("\n"),
                         totalLines = filteredLines.size,
-                        shownLines = visibleLines.size
+                        shownLines = visibleLines.size,
+                        source = source
                     )
                 }.getOrElse { e ->
                     LogViewerUiState(
                         filterServerName = filterServerName,
-                        error = context.getString(R.string.settings_log_read_failed, e.message ?: "")
+                        error = context.getString(R.string.settings_log_read_failed, e.message ?: ""),
+                        source = source
                     )
                 }
             }

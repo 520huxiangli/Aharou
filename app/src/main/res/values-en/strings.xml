@@ -617,6 +617,11 @@
 
     <!-- Log -->
     <string name="log_files">Log Files</string>
+    <string name="log_tab_app">App Log</string>
+    <string name="log_tab_ai">AI Log</string>
+    <string name="log_export_action">Export Log</string>
+    <string name="log_clear_action">Clear Log</string>
+    <string name="log_clear_confirm">Clear the current log file? This cannot be undone.</string>
     <string name="log_mcp_prefix">MCP Log: %1$s</string>
     <string name="log_no_match">No logs match the current filter</string>
     <string name="log_search_hint">Search logs</string>
@@ -1130,6 +1135,10 @@
     <string name="container_shell_path">Shell</string>
     <string name="container_extra_bindings">Mounts</string>
     <string name="container_extra_proot_args">Proot args</string>
+    <string name="container_runtime_title">Container runtime</string>
+    <string name="container_runtime_proot_desc">Stable, default</string>
+    <string name="container_runtime_tawcroot_desc">Experimental, faster; requires a build that includes it</string>
+    <string name="container_runtime_unavailable">This build does not include tawcroot; falling back to proot</string>
     <string name="container_importing">Copying image file…</string>
     <string name="container_not_ready_hint">Container is not initialized yet. Please open the Terminal page to complete initialization first.</string>
     <string name="container_file_selected">File selected</string>

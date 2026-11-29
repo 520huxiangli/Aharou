@@ -380,7 +380,9 @@ class GitRepository @Inject constructor(
         limit: Int = GRAPH_PAGE_SIZE
     ): GitGraph = withContext(Dispatchers.Default) {
         val skip = existingCommits.size
-        val logRaw = runCatching { git("log", "--pretty=format:%H%x1f%h%x1f%an%x1f%ar%x1f%s%x1f%P%x1f%b", "--skip", skip.toString(), "-n", limit.toString()) }
+        // --topo-order：父提交排在子提交之后。默认的提交时间序在跨分支合并后会出现
+        // 「子先父后」的倒序，泳道连线会穿过本不该连的行；拓扑序让分页边界也稳定。
+        val logRaw = runCatching { git("log", "--topo-order", "--pretty=format:%H%x1f%h%x1f%an%x1f%ar%x1f%s%x1f%P%x1f%b", "--skip", skip.toString(), "-n", limit.toString()) }
             .getOrDefault("")
         if (logRaw.startsWith("fatal:") && !isEmptyRepoFatal(logRaw)) {
             // 空仓库是正常的「没有提交」；其余 fatal（不是仓库、SSH 断开）必须抛出来——

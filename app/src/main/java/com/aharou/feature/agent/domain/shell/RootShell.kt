@@ -15,7 +15,12 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /** 一次宿主命令的执行结果。[exitCode] 为负值表示超时或启动异常。 */
-data class ShellCommandResult(val output: String, val exitCode: Int)
+data class ShellCommandResult(
+    val output: String,
+    val exitCode: Int,
+    /** 这条命令实际走的通道。调用方据此告诉模型「为什么这条能跑、那条不能」。 */
+    val backend: HostShellMode = HostShellMode.ROOT
+)
 
 /** 命令超时未结束，进程已被强制终止。 */
 const val SHELL_EXIT_TIMEOUT = -124

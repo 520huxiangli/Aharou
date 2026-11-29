@@ -80,8 +80,7 @@ object AILogger {
     private val counters = ConcurrentHashMap<String, AtomicInteger>()
 
     /** 初始化日志目录。重复调用安全。 */
-    fun init(context: Context) {
-        if (logDir != null) return
+    fun init(context: Context) {        if (logDir != null) return
         // 优先外部私有目录，便于（root 或 adb 下）取出；不可用时回退内部存储。
         val base = context.getExternalFilesDir(null) ?: context.filesDir
         val dir = File(base, "ai-logs").apply { mkdirs() }
@@ -96,6 +95,16 @@ object AILogger {
      *   [logError] / [beginRawSse]，否则同会话内并发请求（如标题生成与主请求并行）
      *   会让 REQUEST 与 RESPONSE/ERROR 的编号错配——响应晚到时读到的是最新计数器值。
      */
+    /** AI 会话日志目录（未初始化时为 null），日志按 `session-<id>.log` 命名。 */
+    fun logDirectory(): File? = logDir
+
+    /** 删除指定的 AI 会话日志；文件名按 basename 取，不接受带路径的输入。 */
+    fun deleteLogFile(fileName: String): Boolean {
+        val dir = logDir ?: return false
+        val file = File(dir, File(fileName).name)
+        return runCatching { file.isFile && file.delete() }.getOrDefault(false)
+    }
+
     fun logRequest(sessionId: String?, provider: String, model: String, method: String, url: String, body: Any?): Int {
         val n = counter(sessionId).incrementAndGet()
         appendToSession(sessionId) { w ->

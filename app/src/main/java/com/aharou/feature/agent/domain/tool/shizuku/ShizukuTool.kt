@@ -14,10 +14,11 @@ import com.aharou.feature.agent.domain.tool.ToolPermissionPolicy
 import com.aharou.feature.agent.domain.tool.ToolResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 import javax.inject.Inject
 
 /**
@@ -97,7 +98,9 @@ class ShizukuTool @Inject constructor(
             val state = hostShell.shizukuState.value
             return ToolResult.Error(
                 "宿主命令通道不可用：${stateHint(state)}；也可以给本应用授予 root 权限后重试",
-                code = "SHIZUKU_NOT_READY"
+                code = "SHIZUKU_NOT_READY",
+                // 只有「服务没开」这一种值得原样重试；没装、没授权都得用户先动一下。
+                retryable = state == ShizukuState.NOT_RUNNING
             )
         }
 
@@ -105,15 +108,42 @@ class ShizukuTool @Inject constructor(
             val timeoutMs = resolveTimeoutMs(args)
             FileLogger.d(TAG, "Shizuku exec (timeout=${timeoutMs}ms): $command")
             val result = hostShell.run(command, timeoutMs)
-            val output = BoundedOutput().apply { append(result.output) }.build()
-            FileLogger.v(TAG, "Shizuku exec 完成，输出 ${result.output.length} 字符，退出码 ${result.exitCode}")
-            ToolResult.Success(JsonPrimitive(output))
+            val bounded = BoundedOutput().apply { append(result.output) }
+            val output = bounded.build()
+            FileLogger.v(
+                TAG,
+                "Shizuku exec 完成（${channelName(result.backend)}），输出 ${result.output.length} 字符，退出码 ${result.exitCode}"
+            )
+            // 通道与 uid 必须一起交回去：不标的话模型分不清「pm list packages 能用」而
+            // 「dumpsys battery 不行」是权限差异还是工具本身坏了，然后会报告一个 App
+            // 实际没有的能力。exitCode 过去也没回传，模型只能从文本猜命令成没成。
+            ToolResult.Success(
+                buildJsonObject {
+                    put("output", output)
+                    put("channel", channelName(result.backend))
+                    put("uid", if (result.backend == HostShellMode.ROOT) 0 else 2000)
+                    put("exitCode", result.exitCode)
+                    if (bounded.truncated) put("truncated", true)
+                }
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             FileLogger.e(TAG, "Shizuku exec 失败: $command", e)
-            ToolResult.Error("执行 Shizuku 命令失败: ${e.message}")
+            ToolResult.Error(
+                "以 ${channelName(hostShell.mode.value)} 执行命令失败: ${e.message}",
+                code = "EXEC_FAILED",
+                // 通道已判定可用、却在这条上抛异常：多为子进程被系统回收或短暂 IO 故障。
+                retryable = true
+            )
         }
+    }
+
+    /** 通道名用工具链里通行的叫法，模型一看就知道权限边界在哪。 */
+    private fun channelName(mode: HostShellMode): String = when (mode) {
+        HostShellMode.ROOT -> "root"
+        HostShellMode.SHIZUKU -> "adb"
+        HostShellMode.UNAVAILABLE -> "none"
     }
 
     private fun stateHint(state: ShizukuState): String = when (state) {

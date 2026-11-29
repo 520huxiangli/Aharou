@@ -205,6 +205,16 @@ class MessagePersistenceUseCase @Inject constructor(
         }
     }
 
+    /**
+     * thinking 签名失效（400）时清掉该会话历史里的签名快照，返回受影响行数。
+     * 不清 `reasoning`：思考文本仍要在界面上看得见，只是不能再回传给模型。
+     */
+    suspend fun clearThinkingSignatures(sessionId: String): Int {
+        val cleared = agentMessageDao.clearThinkingSignatures(sessionId)
+        if (cleared > 0) invalidateHistory(sessionId)
+        return cleared
+    }
+
     suspend fun rewindConversation(sessionId: String, cutoff: Long) {
         val removed = agentMessageDao.getMessagesBySessionOnce(sessionId).filter {
             it.timestamp >= cutoff || it.isContextSummary || it.isCompactionMarker

@@ -3,6 +3,10 @@ package com.aharou.feature.agent.domain.container
 import android.content.Context
 import android.system.Os
 import com.aharou.R
+import com.aharou.core.pure.initFailureMessage
+import com.aharou.core.pure.isContainerRootfsDir
+import com.aharou.core.pure.preserveUserDataFor
+import com.aharou.core.pure.restoreUserData
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.settings.presentation.ContainerDnsMode
 import com.aharou.feature.settings.presentation.ContainerMirrorMode
@@ -380,8 +384,11 @@ class ContainerInstaller @Inject constructor(
         get() = File(context.applicationInfo.nativeLibraryDir)
 
     /** PRoot 可执行文件（Termux 构建，含 statx，动态链接 libtalloc/libandroid-shmem） */
-    val prootBin: File
-        get() = File(nativeLibDir, "libproot.so")
+    val prootBin: File        get() = File(nativeLibDir, "libproot.so")
+
+    /** tawcroot 可执行文件；只在 CI 产物里存在（NDK 无 aarch64 宿主工具链），缺失属常态。 */
+    val tawcrootBin: File
+        get() = File(nativeLibDir, TAWCROOT_SO)
 
     /** PRoot 的 64/32 位 loader（Termux proot loader 分离，由 PROOT_LOADER/_32 指向）。 */
     val prootLoader: File
@@ -422,12 +429,7 @@ class ContainerInstaller @Inject constructor(
     }
 
     /**
-     * 安装互斥。
-     *
-     * App 启动、进终端、每次执行命令前都可能调用安装；没有这把锁时，两个调用方会同时看到
-     * `isInstalled() == false`，然后各自 purge + 解压 + 起 proot 探针——两个进程在同一个 rootfs
-     * 上互相删文件、抢 apk 数据库锁（`Unable to lock database: Resource temporarily unavailable`），
-     * 典型现场就是装完一次直接用不了。
+     * 安装互斥：两个调用方同时看到未安装时会各自 purge + 解压，互相删文件并抢 apk 数据库锁。
      */
     private val installMutex = Mutex()
 
@@ -461,12 +463,15 @@ class ContainerInstaller @Inject constructor(
                 "父目录可用空间=${usableSpaceMb(rootfsDir.parentFile)}MB）"
         )
         try {
+            // 先把用户装出来的东西（/root、/home、/usr/local）搬出去再删树：搬不动会抛，升级失败但数据还在。
+            val preserved = preserveUserDataFor(rootfsDir)
             // 版本不匹配时清掉旧的，保证干净安装（大 rootfs 删一遍很慢，带进度报给界面）
             purgeRootfs(rootfsDir, installedMarker) { onProgress(ContainerInitState.CleaningOldRootfs(it)) }
             rootfsDir.mkdirs()
             if (!rootfsDir.isDirectory) FileLogger.e(TAG, "rootfs 目录创建失败：${rootfsDir.absolutePath}")
 
             val entries = extractRootfs(onProgress)
+            restoreUserData(rootfsDir, preserved)
             configureResolvConf()
             applySourcePreferences(rootfsDir)
             prootTmpDir.mkdirs()
@@ -528,19 +533,30 @@ class ContainerInstaller @Inject constructor(
         // rootfs 将被重新解压，容器系统可能变化，清掉旧的识别缓存让下次运行重新检测。
         containerOsDetector.clear(profile.id)
 
-        installMutex.withLock {
-            // 等锁期间别的协程可能已经把同一个 rootfs 装好了，重新判一次，别重复解压。
-            if (isInstalledFor(profile)) return@withLock
+        try {
+            installMutex.withLock {
+                // 等锁期间别的协程可能已经把同一个 rootfs 装好了，重新判一次，别重复解压。
+                if (isInstalledFor(profile)) return@withLock
 
-            if (profile.isBuiltin) {
-                installBuiltinRootfs(onProgress)
-                return@withLock
+                if (profile.isBuiltin) {
+                    installBuiltinRootfs(onProgress)
+                    return@withLock
+                }
+
+                // 远程 SSH profile：无本地 rootfs 可解压，视为就绪。
+                if (profile.rootfsSource is RootfsSource.RemoteSsh) return@withLock
+
+                installCustomRootfs(profile, onProgress)
             }
-
-            // 远程 SSH profile：无本地 rootfs 可解压，视为就绪。
-            if (profile.rootfsSource is RootfsSource.RemoteSsh) return@withLock
-
-            installCustomRootfs(profile, onProgress)
+        } catch (e: Exception) {
+            // 在这里就地报告真实原因：异常继续往上抛给引擎，但引擎失败分支过去只会说
+            // 「容器未安装（缺少 rootfs/proot）」，把「布局缺失」「磁盘不足」全盖掉。
+            onProgress(
+                ContainerInitState.Failed(
+                    initFailureMessage(e, usableSpaceMb(rootfsDirFor(profile).parentFile))
+                )
+            )
+            throw e
         }
     }
 
@@ -790,6 +806,8 @@ class ContainerInstaller @Inject constructor(
      */
     private fun purgeRootfs(dir: File, marker: File, onProgress: (Int) -> Unit) {
         if (!dir.exists()) return
+        // 删错一棵树不可逆：工作区在 filesDir/projects，与 rootfs 是兄弟目录，拼错一次就是用户源码全没。
+        check(isContainerRootfsDir(dir, context.filesDir)) { "拒绝删除非容器目录：${dir.absolutePath}" }
         marker.delete()
         val count = deleteTree(dir, 0, onProgress)
         FileLogger.i(TAG, "已删除 rootfs ${dir.name}，共 $count 项")

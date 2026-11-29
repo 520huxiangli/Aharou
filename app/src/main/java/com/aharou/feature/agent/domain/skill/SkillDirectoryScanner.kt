@@ -38,14 +38,16 @@ object SkillDirectoryScanner {
             .distinct()
 
         val base = root.trimEnd('/')
-        return runCatching {
-            dirs.mapNotNull { relative ->
-                val dirPath = if (relative.isEmpty()) base else "$base/$relative"
-                SkillParser.parse(provider, dirPath, lang)
-            }.sortedBy { it.name.lowercase() }
-        }.getOrElse { e ->
-            FileLogger.w(TAG, "解析技能失败（$root）：${e.message}")
-            emptyList()
-        }
+        // 逐个技能单独兜底：一个技能的 frontmatter 写坏或读不出来，不能把同一目录下
+        // 其它能用的技能一起拖挂——旧写法最外层一个 runCatching 把整份列表吞成空，
+        // 用户只看到「技能不见了」，日志里也没有哪个目录出的问题。
+        return dirs.mapNotNull { relative ->
+            val dirPath = if (relative.isEmpty()) base else "$base/$relative"
+            runCatching { SkillParser.parse(provider, dirPath, lang) }
+                .getOrElse { e ->
+                    FileLogger.w(TAG, "技能解析失败，已跳过：$dirPath（${e.message}）")
+                    null
+                }
+        }.sortedBy { it.name.lowercase() }
     }
 }

@@ -551,8 +551,7 @@ class StatefulAgentWorkflow @Inject constructor(
     }
 
     /**
-     * 同一轮任务内跨多次 LLM 调用保持的预算基线与恢复开关（只在 LLM 调用分支使用）。
-     * [compactionAttemptFailed] 与 [overflowRecoveryAttempted] 都是「本轮只试一次」的标记。
+     * 同一轮任务内跨多次 LLM 调用保持的预算基线与「本轮只试一次」标记。
      */
     private class LlmCallBudgetState(
         var baselineEstimate: Int,
@@ -807,6 +806,7 @@ class StatefulAgentWorkflow @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            tryRecoverThinkingSignature(e, state, currentContext.sessionId, messagePersistenceUseCase)?.also { state = it; actionQueue.addLast(AgentAction.InitRequest(it.messages)) }?.let { return it }
             // provider 级失败且本轮未吐出内容：切回退供应商重发（放在溢出恢复之前，压缩救不回来这类错）
             if (finalResponse == null && acc.isEmpty() && reasoningAcc.isEmpty() && (e.isKeySwitchFailure() || e.isQuotaExhausted())) {
                 if (failoverCoordinator.isActive(currentContext.sessionId)) {

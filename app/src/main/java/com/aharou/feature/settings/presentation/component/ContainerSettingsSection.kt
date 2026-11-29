@@ -41,6 +41,7 @@ import com.aharou.core.ui.rememberSafeDocumentPicker
 import androidx.compose.material3.Surface
 import com.aharou.core.ui.AppSwitch
 import com.aharou.core.ui.SegmentedTabs
+import com.aharou.feature.agent.domain.container.ContainerRuntime
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -94,11 +95,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * 容器镜像二级页：所有容器（含内置 Alpine）统一管理——列表单选切换、编辑、重置、左滑删除；
- * 删光后空态可一键恢复内置 Alpine。内置 Alpine 首次启动自动写入列表，不享受特殊待遇。
- *
- * 选中某个 profile 时按其 [ContainerProfile.mode] 同步切全局执行模式——本地镜像走 PRoot 容器，
- * 远程 SSH 镜像走 SSH exec/SFTP。
+ * 容器镜像二级页：列表单选/编辑/重置/左滑删除；按 [ContainerProfile.mode] 切执行模式（本地 PRoot、远程 SSH）。
  */
 @Composable
 internal fun ContainerSection(
@@ -476,10 +473,7 @@ private fun profileSubtitle(context: Context, profile: ContainerProfile, connect
 }
 
 /**
- * 添加/编辑镜像的 ModalBottomSheet：顶部标签切换本地镜像 / 远程 SSH。
- * 本地镜像分支：名称、shell 路径、额外绑定、额外参数、选 tar.gz 文件。
- * 远程 SSH 分支：名称、下拉选工作区已配置的 SFTP 通道、远程工作区路径。
- * 编辑内置 Alpine 时镜像来源保持内置（可选导入新文件覆盖，导入后转为自定义容器）。
+ * 添加/编辑镜像的表单：本地镜像（名称/shell/绑定/参数/文件）或远程 SSH（名称/通道/路径）。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -529,6 +523,7 @@ private fun ProfileEditSheet(
         }
     }
     val initialUri = (initial?.rootfsSource as? RootfsSource.LocalFile)?.uri
+    var runtime by remember { mutableStateOf(initial?.runtime ?: ContainerRuntime.PROOT.id) }
     var pickedUri by remember { mutableStateOf(initialUri) }
     var pickedName by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
@@ -645,6 +640,12 @@ private fun ProfileEditSheet(
                                 color = MaterialTheme.colorScheme.error
                             )
                         }
+
+                        SegmentedTabs(
+                            selected = if (runtime == ContainerRuntime.TAWCROOT.id) 1 else 0,
+                            labels = listOf("proot", "tawcroot"),
+                            onSelect = { runtime = if (it == 1) ContainerRuntime.TAWCROOT.id else ContainerRuntime.PROOT.id }
+                        )
 
                         StringListEditor(
                             title = stringResource(R.string.container_extra_proot_args),
@@ -804,6 +805,7 @@ private fun ProfileEditSheet(
                         val profile = buildProfile(
                             initial = initial,
                             mode = mode,
+                            runtime = runtime,
                             name = name,
                             shellPath = shellPath,
                             bindings = bindingsList
@@ -1128,8 +1130,7 @@ private fun PairListEditor(
 }
 
 /**
- * 据表单状态构造 ContainerProfile；校验不通过返回 null（按钮已 disabled，此处再兜底）。
- * 本地镜像：选了文件 → 导入的自定义容器（isBuiltin=false）；未选文件且原为内置 → 保持内置 Asset 来源（isBuiltin=true）。
+ * 据表单状态构造 ContainerProfile；校验不通过返回 null（按钮已 disabled）。
  */
 private fun buildProfile(
     initial: ContainerProfile?,
@@ -1141,7 +1142,8 @@ private fun buildProfile(
     env: Map<String, String>,
     pickedUri: String?,
     selectedConnId: String,
-    remotePath: String
+    remotePath: String,
+    runtime: String
 ): ContainerProfile? {
     return when (mode) {
         ExecutionMode.LOCAL_PROOT -> {
@@ -1158,7 +1160,8 @@ private fun buildProfile(
                     ContainerProfile.DEFAULT_PROOT_ARGS else args,
                 env = env,
                 isBuiltin = rootfsSource is RootfsSource.Asset,
-                mode = ExecutionMode.LOCAL_PROOT
+                mode = ExecutionMode.LOCAL_PROOT,
+                runtime = runtime
             )
         }
 
@@ -1207,9 +1210,7 @@ private fun copyImageToPrivate(context: Context, uriString: String, profileId: S
 }
 
 /**
- * 删除 profile 时清理其私有目录镜像副本（仅清理 rootfs_images/ 下的 file uri 副本）。
- * 跳过 `download_` 前缀的副本——那是「下载镜像」页下载的镜像文件，删除容器不应连带清掉，
- * 否则下载页记录还在但文件没了；手动导入的副本（import_*）照旧清理。
+ * 删除 profile 时清理 rootfs_images/ 下的副本；跳过 `download_` 前缀（下载页的镜像不该被连带删）。
  */
 private fun deleteImageCopy(profile: ContainerProfile) {
     val src = profile.rootfsSource as? RootfsSource.LocalFile ?: return
@@ -1234,7 +1235,6 @@ private fun queryImageDisplayName(context: Context, uriString: String): String? 
 
 /**
  * 本文件统一的输入框样式：圆角 + 定制 colors + 全宽。
- * 历史上有 19 处整块复制，抽成此组件消除重复；需要 readOnly/placeholder/trailingIcon 的场景也走这里。
  */
 /** 统一使用全局 AppTextField 组件。 */
 @Composable

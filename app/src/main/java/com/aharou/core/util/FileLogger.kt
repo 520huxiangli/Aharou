@@ -158,6 +158,12 @@ object FileLogger {
     /** 日志目录（未初始化时为 null）。供崩溃 tombstone 等附属文件与主日志放在一起。 */
     fun logDirectory(): File? = logDir
 
+    /** 删除指定日志文件；文件名按 basename 取，不接受带路径的输入。 */
+    fun deleteLogFile(fileName: String): Boolean {
+        val dir = logDir ?: return false
+        val file = File(dir, File(fileName).name)
+        return runCatching { file.isFile && file.delete() }.getOrDefault(false)
+    }
     /** 返回当前所有日志文件，按文件名（即日期）排序，供"查看日志"等界面使用。 */
     fun listLogFiles(): List<File> {
         val dir = logDir ?: return emptyList()

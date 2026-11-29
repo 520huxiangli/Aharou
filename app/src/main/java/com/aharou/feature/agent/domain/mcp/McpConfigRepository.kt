@@ -186,6 +186,11 @@ class McpConfigRepository @Inject constructor(
     /** 写入配置文件；失败不抛（该目录被绑进容器，权限可能被容器内 root 环境改坏）。 */
     private fun writeFile(file: File, json: String): Boolean = file.writeTextSafely(json, TAG)
 
+    /** 读磁盘原文当作合并基：读不到就当作首次写入，不传基。 */
+    private suspend fun previousRawOf(file: File): String? = withContext(Dispatchers.IO) {
+        runCatching { if (file.isFile) file.readText() else null }.getOrNull()
+    }
+
     /** 全局 MCP 配置流。 */
     val globalServersFlow: Flow<List<McpServerConfig>> = flow {
         ensureGlobalLoaded()
@@ -243,7 +248,8 @@ class McpConfigRepository @Inject constructor(
     }
 
     private suspend fun writeGlobalLocked(servers: List<McpServerConfig>): McpUpdateOutcome {
-        val json = withContext(Dispatchers.IO) { serialize(servers) }
+        val previous = previousRawOf(globalFile)
+        val json = withContext(Dispatchers.IO) { serialize(servers, previous) }
         return if (withContext(Dispatchers.IO) { writeFile(globalFile, json) }) {
             globalState.value = json
             selfChanges.tryEmit(Unit)
@@ -255,8 +261,10 @@ class McpConfigRepository @Inject constructor(
     }
 
     private suspend fun writeProjectLocked(workspacePath: String, servers: List<McpServerConfig>): McpUpdateOutcome {
-        val json = withContext(Dispatchers.IO) { serialize(servers) }
-        return if (withContext(Dispatchers.IO) { writeFile(projectFileForPath(workspacePath), json) }) {
+        val target = projectFileForPath(workspacePath)
+        val previous = previousRawOf(target)
+        val json = withContext(Dispatchers.IO) { serialize(servers, previous) }
+        return if (withContext(Dispatchers.IO) { writeFile(target, json) }) {
             getProjectState(workspacePath).value = json
             selfChanges.tryEmit(Unit)
             McpUpdateOutcome.OK
@@ -276,7 +284,7 @@ class McpConfigRepository @Inject constructor(
         write: suspend (File, String) -> Unit
     ): suspend () -> Unit = mutex.withLock {
         val before = withContext(Dispatchers.IO) { load(globalFile) }
-        val next = withContext(Dispatchers.IO) { serialize(servers) }
+        val next = withContext(Dispatchers.IO) { serialize(servers, before) }
         write(globalFile, next)
         globalState.value = next
         val rollback: suspend () -> Unit = {
@@ -295,7 +303,8 @@ class McpConfigRepository @Inject constructor(
             // 直接用旧快照整表覆盖会把他刚删/刚加的 server 抹掉（已发生过：删了 bot 又自己回来）。
             if (!alignWithDiskLocked()) return@withLock false
             // serialize 会做 Keystore 加密，放到 IO 线程；别在（可能为 Main 的）调用方线程上做。
-            val json = withContext(Dispatchers.IO) { serialize(servers) }
+            val previous = previousRawOf(globalFile)
+            val json = withContext(Dispatchers.IO) { serialize(servers, previous) }
             if (withContext(Dispatchers.IO) { writeFile(globalFile, json) }) {
                 globalState.value = json
                 selfChanges.tryEmit(Unit)
@@ -314,8 +323,10 @@ class McpConfigRepository @Inject constructor(
     ): Boolean {
         return mutex.withLock {
             if (!alignWithDiskLocked(workspacePath)) return@withLock false
-            val json = withContext(Dispatchers.IO) { serialize(servers) }
-            if (withContext(Dispatchers.IO) { writeFile(projectFileForPath(workspacePath), json) }) {
+            val target = projectFileForPath(workspacePath)
+            val previous = previousRawOf(target)
+            val json = withContext(Dispatchers.IO) { serialize(servers, previous) }
+            if (withContext(Dispatchers.IO) { writeFile(target, json) }) {
                 getProjectState(workspacePath).value = json
                 selfChanges.tryEmit(Unit)
                 true
@@ -394,60 +405,90 @@ class McpConfigRepository @Inject constructor(
         )
     }
 
-    fun serialize(servers: List<McpServerConfig>): String {
+    /**
+     * 把条目列表写成 mcp.json。
+     *
+     * [previousRaw] 是磁盘上的原文件内容：以它为基合并，用户在文件里手写的键
+     * （`timeout`、`cwd`、`type`、根对象上 `mcpServers` 之外的配置）必须原样留着。
+     * 整体重建会把这些静默抹掉，而且是用户看不出来的那种丢——文件还是合法 JSON。
+     */
+    fun serialize(servers: List<McpServerConfig>, previousRaw: String? = null): String {
+        val previousRoot = previousRaw?.let { raw ->
+            runCatching { JSON.parseToJsonElement(raw).jsonObject }.getOrNull()
+        }
+        val previousServers = previousRoot?.get("mcpServers") as? JsonObject
         val serversObj = buildJsonObject {
             servers.forEach { server ->
-                putJsonObject(server.name) {
-                    if (server.isStdio) {
-                        put("command", server.command)
-                        if (server.args.isNotEmpty()) {
-                            putJsonArray("args") { server.args.forEach { add(it) } }
-                        }
-                        if (server.env.isNotEmpty()) {
-                            putJsonObject("env") {
-                                // 与 headers 同理：env 也可能装密钥（如 MCP stdio 服务器的 TOKEN），落盘前一并加密。
-                                server.env.forEach { (key, value) -> put(key, encryptSensitive(key, value)) }
-                            }
-                        }
-                    } else {
-                        put("url", server.url ?: "")
-                        if (server.headers.isNotEmpty()) {
-                            putJsonObject("headers") {
-                                // 敏感名（Authorization / 含 token·key·secret·password）落盘前加密：
-                                // 项目级配置在 <工作区>/.aharou/mcp.json 里可能被 git 追踪推走。
-                                server.headers.forEach { (key, value) -> put(key, encryptSensitive(key, value)) }
-                            }
-                        }
-                        server.oauth?.let { oauth ->
-                            putJsonObject("oauth") {
-                                put("clientId", oauth.clientId)
-                                if (oauth.clientSecret.isNotBlank()) put("clientSecret", encryptSecret(oauth.clientSecret))
-                                put("authorizationEndpoint", oauth.authorizationEndpoint)
-                                put("tokenEndpoint", oauth.tokenEndpoint)
-                                if (oauth.registrationEndpoint.isNotBlank()) put("registrationEndpoint", oauth.registrationEndpoint)
-                                put("redirectUri", oauth.redirectUri)
-                                if (oauth.scope.isNotBlank()) put("scope", oauth.scope)
-                                if (oauth.resource.isNotBlank()) put("resource", oauth.resource)
-                                if (oauth.accessToken.isNotBlank()) put("accessToken", encryptSecret(oauth.accessToken))
-                                if (oauth.refreshToken.isNotBlank()) put("refreshToken", encryptSecret(oauth.refreshToken))
-                                put("tokenType", oauth.tokenType)
-                                put("expiresAt", oauth.expiresAt)
-                                if (oauth.authorizationServer.isNotBlank()) put("authorizationServer", oauth.authorizationServer)
-                            }
-                        }
+                val kept = previousServers?.let { it[server.name] as? JsonObject }
+                put(server.name, buildServerObject(server, kept))
+            }
+        }
+        val root = buildJsonObject {
+            previousRoot?.forEach { (key, value) -> if (key != "mcpServers") put(key, value) }
+            put("mcpServers", serversObj)
+        }
+        return PRETTY_JSON.encodeToString(JsonObject.serializer(), root)
+    }
+
+    /** 我们接管的 server 字段；集合之外的键一律原样保留。 */
+    private val MANAGED_SERVER_KEYS = setOf(
+        "command", "args", "env", "url", "headers", "oauth",
+        "enabled", "encrypted", "keepAlive", "disabledTools"
+    )
+
+    private fun buildServerObject(server: McpServerConfig, existing: JsonObject?): JsonObject {
+        val managed = buildJsonObject {
+            if (server.isStdio) {
+                put("command", server.command)
+                if (server.args.isNotEmpty()) {
+                    putJsonArray("args") { server.args.forEach { add(it) } }
+                }
+                if (server.env.isNotEmpty()) {
+                    putJsonObject("env") {
+                        // 与 headers 同理：env 也可能装密钥（如 MCP stdio 服务器的 TOKEN），落盘前一并加密。
+                        server.env.forEach { (key, value) -> put(key, encryptSensitive(key, value)) }
                     }
-                    put("enabled", server.enabled)
-                    // 只在为 true 时写：普通配置文件的字节保持与加这个字段前完全一致。
-                    if (server.encrypted) put("encrypted", true)
-                    if (server.keepAlive) put("keepAlive", true)
-                    if (server.disabledTools.isNotEmpty()) {
-                        putJsonArray("disabledTools") { server.disabledTools.forEach { add(it) } }
+                }
+            } else {
+                put("url", server.url ?: "")
+                if (server.headers.isNotEmpty()) {
+                    putJsonObject("headers") {
+                        // 敏感名（Authorization / 含 token·key·secret·password）落盘前加密：
+                        // 项目级配置在 <工作区>/.aharou/mcp.json 里可能被 git 追踪推走。
+                        server.headers.forEach { (key, value) -> put(key, encryptSensitive(key, value)) }
+                    }
+                }
+                server.oauth?.let { oauth ->
+                    putJsonObject("oauth") {
+                        put("clientId", oauth.clientId)
+                        if (oauth.clientSecret.isNotBlank()) put("clientSecret", encryptSecret(oauth.clientSecret))
+                        put("authorizationEndpoint", oauth.authorizationEndpoint)
+                        put("tokenEndpoint", oauth.tokenEndpoint)
+                        if (oauth.registrationEndpoint.isNotBlank()) put("registrationEndpoint", oauth.registrationEndpoint)
+                        put("redirectUri", oauth.redirectUri)
+                        if (oauth.scope.isNotBlank()) put("scope", oauth.scope)
+                        if (oauth.resource.isNotBlank()) put("resource", oauth.resource)
+                        if (oauth.accessToken.isNotBlank()) put("accessToken", encryptSecret(oauth.accessToken))
+                        if (oauth.refreshToken.isNotBlank()) put("refreshToken", encryptSecret(oauth.refreshToken))
+                        put("tokenType", oauth.tokenType)
+                        put("expiresAt", oauth.expiresAt)
+                        if (oauth.authorizationServer.isNotBlank()) put("authorizationServer", oauth.authorizationServer)
                     }
                 }
             }
+            put("enabled", server.enabled)
+            // 只在为 true 时写：普通配置文件的字节保持与加这个字段前完全一致。
+            if (server.encrypted) put("encrypted", true)
+            if (server.keepAlive) put("keepAlive", true)
+            if (server.disabledTools.isNotEmpty()) {
+                putJsonArray("disabledTools") { server.disabledTools.forEach { add(it) } }
+            }
         }
-        val root = buildJsonObject { put("mcpServers", serversObj) }
-        return PRETTY_JSON.encodeToString(JsonObject.serializer(), root)
+        if (existing == null || existing.isEmpty()) return managed
+        return buildJsonObject {
+            existing.forEach { (key, value) -> if (key !in MANAGED_SERVER_KEYS) put(key, value) }
+            managed.forEach { (key, value) -> put(key, value) }
+        }
     }
 
     fun parse(raw: String): List<McpServerConfig> {
