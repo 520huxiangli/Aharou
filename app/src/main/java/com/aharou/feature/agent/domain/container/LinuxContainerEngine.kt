@@ -36,24 +36,16 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * 本地 PRoot 容器命令执行后端，实现 [CommandEngine]。
- *
- * 原有逻辑零变化——仅加 `: CommandEngine` 并给公开方法补 `override`。
- * [CommandEvent] 与 [CommandResult] 已提升为顶层类型（见 [CommandEngine.kt]），
- * 本类不再自行定义。PRoot 专属方法（[startStdioProcess]/[buildProotInvocation]/
- * [incPromptInFlight] 等）不属于接口，仅供本地 MCP stdio / 凭据 helper / 终端 PTY 使用。
+ * 本地 PRoot 容器命令执行后端，实现 [CommandEngine]；PRoot 专属方法不属于接口，
+ * 仅供本地 MCP stdio / 凭据 helper / 终端 PTY 使用。
  */
 /**
  * 一次 PRoot 调用的完整描述：可执行文件 + 参数列表 + 环境变量。
  *
  * [argv] 的第 0 个元素即 proot 二进制路径，其余为参数。
  *
- * 两种消费方都要拿到「完整 argv」：
- *  - [ProcessBuilder] 直接接收 argv 列表；
- *  - Termux TerminalSession 的 cmd 仅用于 execvp 查找可执行文件，真正的 argv 由它的
- *    args 参数原样构成（native execvp(cmd, argv)，不会自动补 argv[0]），故 args 必须
- *    也是「含 argv[0]=proot 二进制」的完整 argv，否则选项整体错位一位、proot 会把
- *    rootfs 路径误当客户机程序（"is not a regular file"）。[executable] 只用于前者的 cmd 槽位。
+ * 两种消费方都要拿到「完整 argv」：Termux TerminalSession 的 cmd 只用于 execvp 查找，
+ * 真正的 argv 由 args 原样构成，必须含 argv[0]，否则选项整体错位一位。
  */
 data class ProotInvocation(
     val argv: List<String>,
@@ -87,6 +79,9 @@ class LinuxContainerEngine @Inject constructor(
     private val prootSeccomp: com.aharou.feature.settings.data.repository.ProotSeccompPolicy
 ) : CommandEngine {
     /** 容器初始化的实时进度，供所有入口（终端页/AI/后台终端/MCP）共享同一份状态。 */
+    /** tawcroot 自检结论（profile.id → 是否可用）：只在第一次选用时探一次，失败后该容器回退 proot。 */
+    private val tawcrootState = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
     private val _initProgress = MutableStateFlow<ContainerInitState>(ContainerInitState.Idle)
     override val initProgress: StateFlow<ContainerInitState> = _initProgress.asStateFlow()
 
@@ -157,9 +152,7 @@ class LinuxContainerEngine @Inject constructor(
         private val HOST_IN_COMMAND = Regex("""(?:https?://|git@)([A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,})""")
 
         /**
-         * 子进程 stdin 的重定向目标。命令执行链路从不向子进程写输入，若留 Java 默认的空管道，
-         * 按「stdin 是否可读」决定行为的程序（无路径参数的 rg、等确认的包管理器等）会把它当
-         * 待读输入，一直阻塞到命令超时；接空设备让它们立刻拿到 EOF 并走正常分支。
+         * 子进程 stdin 的重定向目标：接空设备，让「按 stdin 是否可读决定行为」的程序立刻拿到 EOF。
          */
         private val STDIN_FROM_DEV_NULL: ProcessBuilder.Redirect =
             ProcessBuilder.Redirect.from(java.io.File("/dev/null"))
@@ -171,12 +164,9 @@ class LinuxContainerEngine @Inject constructor(
         const val MAX_TIMEOUT_MS = 1_800_000L
 
         /**
-         * 基础包配置版本。对应 assets/aharou/provision.sh 的版本：改脚本（包清单/安装逻辑/镜像源）时同步 +1，
-         * 触发在设备上重新执行该脚本（apk add 幂等，已装包跳过）。
-         * 独立于 [ContainerInstaller] 的 rootfs INSTALL_VERSION：rootfs 版本升级会删 rootfs
-         * （连带清掉本标记），故新 rootfs 必然重跑配置；同 rootfs 下改脚本则靠本版本号触发。
-         * 标记文件由脚本自身写入（内容为下方版本号，或自定义镜像用户选择手动安装时的跳过标记
-         * provision-script-skipped），App 端仅读它判断是否完成。
+         * 基础包配置版本：改 assets/aharou/provision.sh 时同步 +1，触发设备重跑该脚本（幂等）。
+         * 独立于 [ContainerInstaller] 的 rootfs INSTALL_VERSION：rootfs 升级会删掉本标记，
+         * 新 rootfs 必然重跑；标记由脚本自身写入，App 端只读它判断完成与否。
          */
         private const val PROVISION_VERSION = "provision-script-v14"
     }
@@ -635,7 +625,22 @@ class LinuxContainerEngine @Inject constructor(
      *
      * 耗时的解压仍在引擎级 [initScope] 里跑，不随调用方取消而中断，语义同 [ensureInstalled]。
      */
+    /**
+     * 首次选用 tawcroot 时跑一条 `true` 自检；失败就记下结论，该容器此后的所有命令都回退 proot。
+     *
+     * 光有二进制不够：seccomp 路径翻译在某些 ROM 上就是跑不动，而失败发生在命令层，
+     * 用户看到只会是「容器 shell 起不来」。自检把这个问题提前到进入终端之前。
+     */
+    private suspend fun ensureTawcrootProbed(profile: ContainerProfile) {
+        if (ContainerRuntime.of(profile.runtime) != ContainerRuntime.TAWCROOT) return
+        if (!containerInstaller.tawcrootBin.isFile || tawcrootState.containsKey(profile.id)) return
+        val ok = runCatching { execCaptured("true", null, 8_000, profile) }.getOrNull()?.exitCode == 0
+        tawcrootState[profile.id] = ok
+        FileLogger.i(TAG, "tawcroot 自检${if (ok) "通过" else "失败，该容器回退 proot"}")
+    }
+
     suspend fun ensureInstalledFor(profile: ContainerProfile) {
+        ensureTawcrootProbed(profile)
         val startedAt = System.currentTimeMillis()
         FileLogger.i(
             TAG,
@@ -844,7 +849,7 @@ class LinuxContainerEngine @Inject constructor(
         workingDir: String? = null
     ): MutableList<String> {
         // 实验性 tawcroot：profile 选了它、且二进制真在，才走这条路；否则一律 proot。
-        if (ContainerRuntime.of(profile.runtime) == ContainerRuntime.TAWCROOT && containerInstaller.tawcrootBin.isFile) return buildTawcrootPrefix(context, containerInstaller, projectPath, profile, workingDir)
+        if (ContainerRuntime.of(profile.runtime) == ContainerRuntime.TAWCROOT && containerInstaller.tawcrootBin.isFile && tawcrootState[profile.id] != false) return buildTawcrootPrefix(context, containerInstaller, projectPath, profile, workingDir)
         val rootfs = containerInstaller.rootfsDirFor(profile).absolutePath
         val prootBin = containerInstaller.prootBin.absolutePath
         if (!containerInstaller.prootBin.exists()) {
