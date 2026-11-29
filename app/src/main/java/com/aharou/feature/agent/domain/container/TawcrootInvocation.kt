@@ -75,6 +75,14 @@ internal fun shellQuote(value: String): String =
     "'" + value.replace("'", "'\\''") + "'"
 
 /**
+ * tawcroot 只收 `源:目标` 形式，不认 proot 那种单路径简写（原地绑定）；
+ * 顺带滤掉 proot 绑定表里自带的 `-b` 项，并跳过空串。
+ */
+internal fun tawcrootBinds(raw: List<String>): List<String> =
+    raw.filter { it != "-b" && it.isNotBlank() }
+        .map { if (':' in it) it else "$it:$it" }
+
+/**
  * 由引擎调用：把绑定表按 tawcroot 的要求整理好并构造命令行前缀（不含用户命令）。
  *
  * 绑定来源与 proot 保持一致（/dev、/proc、/sys、/system、工作区、用户配置、profile 额外绑定），
@@ -89,14 +97,15 @@ internal fun buildTawcrootPrefix(
     workingDir: String?,
 ): MutableList<String> {
     val binds = buildList {
-        add("/dev")
-        add("/proc")
-        add("/sys")
-        add("/system")
+        addAll(tawcrootBinds(listOf("/dev", "/proc", "/sys", "/system")))
         if (projectPath != null) add("$projectPath:/root/workspace")
-        addAll(containerUserBindings(context, installer))
+        // containerUserBindings 返回的是 proot 风格的 ["-b", "src:dst", …]，
+        // 这里要把 -b 剔掉，否则会变成 -b -b 空绑定。
+        addAll(tawcrootBinds(containerUserBindings(context, installer)))
         for (binding in profile.extraBindings) {
-            if (ContainerProfile.validateBinding(binding) == null) add(binding)
+            if (binding.isNotBlank() && ContainerProfile.validateBinding(binding) == null) {
+                addAll(tawcrootBinds(listOf(binding)))
+            }
         }
     }
     return buildTawcrootArgv(
