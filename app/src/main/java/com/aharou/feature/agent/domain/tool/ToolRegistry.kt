@@ -26,7 +26,11 @@ class ToolRegistry @Inject constructor(
         }
         // ASK 却没有能力声明，等于告诉权限引擎「这个需确认的工具没有风险类别」，
         // 审计与远程动作白名单会少一层依据。新增工具时最容易漏这一行。
-        if (tool.capabilities.isEmpty() && tool.permissionPolicy == ToolPermissionPolicy.ASK) {
+        // 诊断本身必须容错：读属性失败（测试里的 mock）不能反过来把注册搞崩。
+        val missingCapabilities = runCatching {
+            tool.capabilities.isEmpty() && tool.permissionPolicy == ToolPermissionPolicy.ASK
+        }.getOrDefault(false)
+        if (missingCapabilities) {
             FileLogger.w(TAG, "工具 $name 声明了 ASK 但没有 capabilities，权限判定缺少依据")
         }
         // 统一套一层重复调用守卫：模型拿完全相同的参数反复打同一个工具时直接拦下。
