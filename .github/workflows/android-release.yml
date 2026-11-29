@@ -156,6 +156,15 @@ jobs:
       - name: Run unit tests
         run: ./gradlew :app:testUniversalDebugUnitTest
 
+      # tawcroot 运行时（实验性）：NDK 只发 x86_64 宿主工具链，只能在这里交叉编译。
+      - name: Build tawcroot runtime
+        continue-on-error: true
+        run: |
+          if command -v sdkmanager >/dev/null; then
+            yes | sdkmanager --install "ndk;27.0.12077973" >/dev/null || true
+          fi
+          bash scripts/build-tawcroot.sh --abi=both
+
       # 只构建两个单架构包（已用 `:app:tasks --all` 核实过任务名）：
       # universal 把两套镜像都塞进去，体积翻倍且不再发布，不构建它。
       # --stacktrace：构建失败时输出完整调用栈，便于在 CI 定位 OOM/内存类根因。

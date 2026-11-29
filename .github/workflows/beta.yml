@@ -132,6 +132,16 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
+      # tawcroot 运行时（实验性）：NDK 只发 x86_64 宿主工具链，aarch64 容器里编不了，
+      # 只能在这里交叉编译。设 continue-on-error：缺 so 时包照常出，运行时回退 proot。
+      - name: Build tawcroot runtime
+        continue-on-error: true
+        run: |
+          if command -v sdkmanager >/dev/null; then
+            yes | sdkmanager --install "ndk;27.0.12077973" >/dev/null || true
+          fi
+          bash scripts/build-tawcroot.sh --abi=both
+
       # 构建 universal beta（arm64-v8a + x86_64，含两套容器镜像的通用包）。
       # --stacktrace：失败时输出完整调用栈，便于定位 OOM/内存类根因。
       - name: Build beta APK
