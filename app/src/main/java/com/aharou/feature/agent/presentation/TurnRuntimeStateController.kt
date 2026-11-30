@@ -4,7 +4,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import com.aharou.feature.agent.domain.runtime.AgentRuntimeStatus
 import com.aharou.feature.agent.domain.workflow.AgentEvent
 import javax.inject.Inject
-import dagger.hilt.android.scopes.ViewModelScoped
+import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -27,7 +27,7 @@ import kotlinx.coroutines.flow.stateIn
  * 业务语义（什么时候开始/结束一轮、什么时候该清）仍留在 ViewModel，这里只负责存取。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
-@ViewModelScoped
+@Singleton
 class TurnRuntimeStateController @Inject constructor() {
 
     // ── 运行中的工具 ──

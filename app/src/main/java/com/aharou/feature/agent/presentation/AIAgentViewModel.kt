@@ -256,7 +256,7 @@ class AIAgentViewModel @Inject constructor(
     /** WakeLock 续期协程：单次 acquire 的超时覆盖不了超长任务，需在到期前重新续上。 */
     private var wakeLockRenewJob: Job? = null
 
-    private val _currentSessionId = MutableStateFlow<String?>(null)
+    private val _currentSessionId: MutableStateFlow<String?> get() = runRegistry.currentSessionId
     val currentSessionId: StateFlow<String?> = _currentSessionId.asStateFlow()
 
     /**
@@ -284,7 +284,7 @@ class AIAgentViewModel @Inject constructor(
      * 各会话「最后一轮是否正常完成」：只有正常收尾（收到完成标记）才在轮末回复下挂「复制 / 更多」
      * 按钮；主动暂停 / 出错 / 未开始都不挂，避免按钮挂在半截输出上。
      */
-    private val _completedSessions = MutableStateFlow<Set<String>>(emptySet())
+    private val _completedSessions: MutableStateFlow<Set<String>> get() = runRegistry.completedSessions
     val completedSessions: StateFlow<Set<String>> = _completedSessions.asStateFlow()
 
     val agentState: StateFlow<AgentUIState> = _currentSessionId
@@ -429,7 +429,7 @@ class AIAgentViewModel @Inject constructor(
      */
     private val subAgentCardLock = Any()
     private val subAgentCardVersions = mutableMapOf<String, Long>()
-    private val _subAgentCards = MutableStateFlow<Map<String, SubAgentCardState>>(emptyMap())
+    private val _subAgentCards: MutableStateFlow<Map<String, SubAgentCardState>> get() = runRegistry.subAgentCards
     internal val subAgentCards: StateFlow<Map<String, SubAgentCardState>> = _subAgentCards.asStateFlow()
 
     /** 卡片向宿主拿状态 / 触发读库 / 进子会话的窄接口，聊天页只把它下发到 CompositionLocal。 */
@@ -520,7 +520,7 @@ class AIAgentViewModel @Inject constructor(
      *
      * 只由 [reconcileTurnKeys] 维护；会话切走就整张表丢掉（见 init），否则会话越切越多。
      */
-    private val _turnMessageKeys = mutableStateMapOf<String, Map<String, String>>()
+    private val _turnMessageKeys: androidx.compose.runtime.snapshots.SnapshotStateMap<String, Map<String, String>> get() = runRegistry.turnMessageKeys
 
     /** 当前会话的「消息 id → 轮 key」（没有记录时为空表）。 */
     fun turnKeysOf(sessionId: String?): Map<String, String> = sessionId?.let { _turnMessageKeys[it] }.orEmpty()
@@ -563,7 +563,7 @@ class AIAgentViewModel @Inject constructor(
     }
 
     /** 思考过程耗时（毫秒）：key = 助手消息 id。记录流式思考的实际耗时，供落库后的卡片展示一位小数秒数。 */
-    val reasoningDurations = mutableStateMapOf<String, Long>()
+    val reasoningDurations = runRegistry.reasoningDurations
 
     fun loadMoreMessages() {
         val sid = _currentSessionId.value ?: return
@@ -580,7 +580,7 @@ class AIAgentViewModel @Inject constructor(
     /** 容器初始化实时进度（解压/部署/装包），AI 页底部气泡展示。 */
     val containerInit: StateFlow<ContainerInitState> = containerEngine.initProgress
 
-    private val _currentWorkspace = MutableStateFlow<String>("")
+    private val _currentWorkspace: MutableStateFlow<String> get() = runRegistry.currentWorkspace
     fun setWorkspace(path: String) {
         if (path.isBlank() || _currentWorkspace.value == path) return
         _currentWorkspace.value = path
@@ -830,7 +830,12 @@ class AIAgentViewModel @Inject constructor(
     val runningTool: StateFlow<List<RunningToolOutput>> =
         turnRuntime.runningTool(_currentSessionId, viewModelScope)
 
-    private val preparingToolState = PreparingToolState(_currentSessionId, viewModelScope)
+    private val preparingToolState = PreparingToolState(
+        _currentSessionId,
+        viewModelScope,
+        runRegistry.preparingToolNames,
+        runRegistry.preparingToolProgress,
+    )
 
     /**
      * 模型正在流式产出、还没开始执行的工具名（如 `editFile`）。
@@ -851,7 +856,7 @@ class AIAgentViewModel @Inject constructor(
 
     val contextUsages: StateFlow<Map<String, AgentEvent.ContextUsage>> = turnRuntime.contextUsages
 
-    private val _llmCallEvents = MutableSharedFlow<LlmCallEvent>(extraBufferCapacity = 16)
+    private val _llmCallEvents: MutableSharedFlow<LlmCallEvent> get() = runRegistry.llmCallEvents
     /** 每次单次 LLM 请求返回事件（携带单次 Token 统计）。 */
     val llmCallEvents: SharedFlow<LlmCallEvent> = _llmCallEvents.asSharedFlow()
     val isCompacting: StateFlow<Boolean> = turnRuntime.isCompacting(_currentSessionId, viewModelScope)
@@ -948,22 +953,16 @@ class AIAgentViewModel @Inject constructor(
         return sessionJobs[sid]?.isActive == true
     }
 
-    fun hasRunningSessionsInCurrentWorkspace(): Boolean {
-        if (sessions.value.any { sessionJobs[it.id]?.isActive == true }) return true
-        // 子代理会话不在 sessions（只含根会话）里：漏掉它们会在父代理这一轮结束时
-        // 提前释放唤醒锁与前台服务，仍在跑的子代理会被系统挂起。
-        return subSessionsByParent.value.values.any { subs ->
-            subs.any { sessionJobs[it.id]?.isActive == true }
-        }
-    }
+    /** 是否还有任何会话在跑（含子代理、含其他工作区）：唤醒锁与前台保活的收尾只看这个。 */
+    fun hasAnyRunningSession(): Boolean = sessionJobs.values.any { it.isActive }
 
     /** 任务开始：拿 CPU 唤醒锁并拉起前台保活通知，避免熄屏或切后台时进程被挂起、回收。 */
     private fun acquireKeepalive() {
         TerminalKeepaliveService.enablePersistent(context)
         runCatching { wakeLock.acquire(KEEPALIVE_TIMEOUT_MS) }
             .onFailure { FileLogger.e(TAG, "acquire wakeLock failed", it) }
-        if (wakeLockRenewJob?.isActive != true) wakeLockRenewJob = viewModelScope.launch {
-            renewWakeLockUntilIdle(wakeLock, KEEPALIVE_TIMEOUT_MS, WAKE_LOCK_RENEW_MARGIN_MS, TAG) { hasRunningSessionsInCurrentWorkspace() }
+        if (wakeLockRenewJob?.isActive != true) wakeLockRenewJob = runRegistry.executionScope.launch {
+            renewWakeLockUntilIdle(wakeLock, KEEPALIVE_TIMEOUT_MS, WAKE_LOCK_RENEW_MARGIN_MS, TAG) { hasAnyRunningSession() }
         }
     }
 
@@ -1001,20 +1000,9 @@ class AIAgentViewModel @Inject constructor(
     }
 
     init {
-        // 插件会话请求：插件只入队，真正开轮次仍由本 VM 执行（工具授权、运行状态、通知都在这），
-        // 否则插件能绕过这些边界另起一套发送。
-        pluginChatRequestBus.attach(PLUGIN_CHAT_CONSUMER_ID)
-        viewModelScope.launch {
-            while (true) {
-                val request = pluginChatRequestBus.receive()
-                runCatching { handlePluginChatRequest(request) }
-                    .onFailure { FileLogger.w(TAG, "处理插件会话请求失败", it) }
-            }
-        }
-        // 冷启动收尾：上次进程被杀时残留的「执行中」工具回填为「已中断」。在后台执行，不阻塞首屏与会话展示。
-        viewModelScope.launch(Dispatchers.IO) {
-            sessionUseCase.initColdStartCleanup()
-        }
+        // 进程级订阅（子代理事件、后台命令回调、插件请求、权限通知等）只挂一次：
+        // 挂在 ViewModel 上会在 Activity 重建时被取消或重复挂载，表现为任务半途断掉或重复起轮。
+        runRegistry.runProcessInitOnce { startProcessServices() }
 
         // 附件按会话隔离：用户主动切换会话时清空。原本挂在聊天面板的 collect 里，
         // 面板被销毁时清不掉，且分享投递与面板组合时序耦合，这里提到 VM 统一处理。
@@ -1058,9 +1046,7 @@ class AIAgentViewModel @Inject constructor(
         }
 
         // 启动与工作区切换时重新扫描技能（项目级技能随工作区变化），刷新 `/` 命令菜单。
-        viewModelScope.launch {
-            _currentWorkspace.collect { slashCommandRegistry.refresh() }
-        }
+        viewModelScope.launch { _currentWorkspace.collect { slashCommandRegistry.refresh() } }
 
         viewModelScope.launch {
             _currentWorkspace.collectLatest { path ->
@@ -1097,7 +1083,6 @@ class AIAgentViewModel @Inject constructor(
         // 进入/切换工作区就把信箱未读投到该工作区的「默认会话」（最近更新的那个），
         // 不必用户先在这个工作区发一句话、由那一轮去捞。没有会话就不投，不凭空造空会话。
         // 来信不必等切工作区：写入工具与目录监听发出信号后，直接投到目标工作区的默认会话。
-        sharedInboxDelivery.bind { path -> deliverInboxToDefaultSession(path) }
         viewModelScope.launch {
             _currentWorkspace.collect { path ->
                 if (path.isNotBlank()) withContext(Dispatchers.IO) { deliverInboxToDefaultSession(path) }
@@ -1110,22 +1095,33 @@ class AIAgentViewModel @Inject constructor(
                 .collect { list -> withContext(Dispatchers.IO) { inboxDirectory.refresh(list) } }
         }
 
-        // 订阅后台命令完成事件：notify=true 的命令结束后自动注入消息并触发 AI 新一轮。
-        // 会话忙碌期间到达的事件会被缓存，待本轮结束后合并成一条发送（见 [flushMergedNotifications]）。
-        viewModelScope.launch {
-            terminalSessionProvider.tabFinishedEvents.collect { handleBackgroundCommandFinished(it) }
-        }
+    }
 
-        viewModelScope.launch {
-            keepaliveSettings.enabledFlow.collect { userKeepaliveEnabled = it }
+    /**
+     * 进程级订阅的集中入口：只由 [SessionRunRegistry.runProcessInitOnce] 调一次。
+     * 这些订阅跟着 ViewModel 走时，Activity 重建会重复挂载或被取消。
+     */
+    private fun startProcessServices() {
+        val scope = runRegistry.executionScope
+        // 插件会话请求：插件只入队，真正开轮次仍由本 VM 执行（工具授权、运行状态、通知都在这），
+        // 否则插件能绕过这些边界另起一套发送。
+        pluginChatRequestBus.attach(PLUGIN_CHAT_CONSUMER_ID)
+        scope.launch {
+            while (true) {
+                val request = pluginChatRequestBus.receive()
+                runCatching { handlePluginChatRequest(request) }
+                    .onFailure { FileLogger.w(TAG, "处理插件会话请求失败", it) }
+            }
         }
-
-        // 订阅子代理生命周期事件（类比 terminal 的 notify=true 异步回调）：
-        // - SPAWNED：task 工具已创建子会话并替用户发消息，这里在子会话上自动启动 AI 工作流；
-        // - STOPPED：task(action="stop") 请求停止子代理，取消对应会话的 AI 任务；
-        // - COMPLETED/FAILED：由子会话工作流结束时发出（见 handleSubAgentFinished），注入父会话通知；
-        // - DELETED：task(action="del") 已删库，只清运行时状态，不做任何停止收尾。
-        viewModelScope.launch {
+        // 冷启动收尾：进程刚起时把上次被杀残留的「执行中」工具行回填为「已中断」。
+        scope.launch(Dispatchers.IO) { sessionUseCase.initColdStartCleanup() }
+        // 共享区信箱来信：写入工具与目录监听发出信号后直接投到目标工作区的默认会话。
+        sharedInboxDelivery.bind { path -> deliverInboxToDefaultSession(path) }
+        // 后台命令（notify=true）结束回调：注入消息并触发 AI 新一轮。
+        scope.launch { terminalSessionProvider.tabFinishedEvents.collect { handleBackgroundCommandFinished(it) } }
+        scope.launch { keepaliveSettings.enabledFlow.collect { userKeepaliveEnabled = it } }
+        // 子代理生命周期事件：SPAWNED 起子会话工作流、STOPPED 停、COMPLETED/FAILED 通知父会话、DELETED 清状态。
+        scope.launch {
             subAgentEventBus.events.collect { event ->
                 if (!subAgentEventBus.isCurrentEvent(event)) return@collect
                 // 卡片状态先按事件即时翻过去（落库慢一步），终态再补一次读库拿摘要与改动文件。
@@ -1135,7 +1131,7 @@ class AIAgentViewModel @Inject constructor(
                     SubAgentEventType.RUN_STARTED -> Unit
                     SubAgentEventType.STOPPED -> {
                         stopAgentSession(event.subSessionId)
-                        if (event.runId?.let { suppressedSubAgentStops.remove(it) } != true) viewModelScope.launch {
+                        if (event.runId?.let { suppressedSubAgentStops.remove(it) } != true) scope.launch {
                             val sub = sessionUseCase.getSessionById(event.subSessionId) ?: return@launch
                             messageRouter.notifyParentSubAgentFinished(event.parentSessionId, sub.id, sub.title,
                                 NotificationOutcome.STOPPED, event.detail.takeIf { it.isNotBlank() }, deliver = deliverToSession)
@@ -1150,16 +1146,18 @@ class AIAgentViewModel @Inject constructor(
                 }
             }
         }
-
         // 定时任务：Worker 认领后交给前台服务后台跑，这里只负责捡「服务没起来」时落库的活。
-        viewModelScope.launch {
-            ScheduledPendingRunner(scheduledTaskDao) { request -> runScheduledTask(request) }.drain()
+        scope.launch { ScheduledPendingRunner(scheduledTaskDao) { request -> runScheduledTask(request) }.drain() }
+        scope.launch { awaitingPermissionSessionIds.collect { agentPermissionNotifier.sync(it) } }
+        scope.launch {
+            combine(askUserQuestionManager.pendingQuestion, planApprovalManager.pendingApproval) { q, p -> q to p }
+                .collect { (question, plan) -> agentPermissionNotifier.syncPrompts(question, plan) }
         }
-        viewModelScope.launch { awaitingPermissionSessionIds.collect { agentPermissionNotifier.sync(it) } }
-        viewModelScope.launch {
-            combine(askUserQuestionManager.pendingQuestion, planApprovalManager.pendingApproval) { q, p -> q to p }.collect { (question, plan) -> agentPermissionNotifier.syncPrompts(question, plan) }
+        scope.launch {
+            agentPermissionNotifier.replies.collect { r ->
+                enqueueAgentRequest(request = r.text, projectRoot = workspaceOf(r.sessionId), targetSessionId = r.sessionId)
+            }
         }
-        viewModelScope.launch { agentPermissionNotifier.replies.collect { r -> enqueueAgentRequest(request = r.text, projectRoot = workspaceOf(r.sessionId), targetSessionId = r.sessionId) } }
     }
 
     /**
@@ -1211,7 +1209,7 @@ class AIAgentViewModel @Inject constructor(
      * 父代理据此得知子代理结束，可 task(action="read") 取回结果。与 terminal 后台通知同机制。
      */
     private fun enqueueSubAgentNotification(event: SubAgentEvent) {
-        viewModelScope.launch {
+        runRegistry.executionScope.launch {
             val title = sessionUseCase.getSessionById(event.subSessionId)?.title ?: "子代理"
             messageRouter.notifyParentSubAgentFinished(
                 parentSessionId = event.parentSessionId,
@@ -1290,7 +1288,7 @@ class AIAgentViewModel @Inject constructor(
         agentNotificationCenter.enqueue(sessionId, item)
         // 先切回主线程再 flush：共享区信箱那条投递跑在 IO 上，若在后台线程直接 peek，两次相邻投递会各自
         // peek 到同一批通知（前者还没 ack）而重复送达；从主线程进 flush 才能把「拦门→peek→ack」串成一段。
-        viewModelScope.launch { flushPendingNotifications(sessionId) }
+        runRegistry.executionScope.launch { flushPendingNotifications(sessionId) }
     }
 
     private fun TabFinishedEvent.toPendingNotification() = PendingNotification(
@@ -1313,7 +1311,7 @@ class AIAgentViewModel @Inject constructor(
         val items = agentNotificationCenter.peek(sessionId)
         if (items.isEmpty()) return
         FileLogger.d(TAG, "flushPendingNotifications: sid=$sessionId items=${items.size} state=${_agentStates.value[sessionId]}")
-        viewModelScope.launch {
+        runRegistry.executionScope.launch {
             // 先入队再 ack：中途被取消（点停止）就不 ack，通知留在队列里等下次收尾再送，
             // 而不是「已从队列取走、但那一轮并没真的跑起来」把消息丢掉。
             enqueueAgentRequest(
@@ -1433,7 +1431,7 @@ class AIAgentViewModel @Inject constructor(
      * 执行期间标记为命令占用（防新消息并行执行），结束后接续队列中排队的下一条。
      */
     private fun runResolvedCommand(resolved: ResolvedCommand, input: String, sessionId: String) {
-        viewModelScope.launch {
+        runRegistry.executionScope.launch {
             _runningCommandSessions.value = _runningCommandSessions.value + sessionId
             try {
                 when (resolved) {
@@ -1457,7 +1455,8 @@ class AIAgentViewModel @Inject constructor(
         composer.draftOf(sessionId ?: _currentSessionId.value)
 
     override fun onCleared() {
-        pluginChatRequestBus.detach(PLUGIN_CHAT_CONSUMER_ID)
+        // 进程级订阅与执行协程都不在这里收尾：插件队列常驻挂在 [startProcessServices]，
+        // 执行中的对话跑在进程级作用域上，Activity 重建不应把它们断开。
         super.onCleared()
     }
 
@@ -1479,7 +1478,7 @@ class AIAgentViewModel @Inject constructor(
         persistUserMessage: Boolean = true,
         completion: AgentTurnCompletion? = null,
         expectedSubAgentRunId: String? = null
-    ): Job = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+    ): Job = runRegistry.executionScope.launch(start = CoroutineStart.UNDISPATCHED) {
         val sessionId = targetSessionId ?: ensureSession()
         if (sessionId.isBlank()) {
             FileLogger.w(TAG, "工作区未就绪，跳过请求")
@@ -1503,7 +1502,7 @@ class AIAgentViewModel @Inject constructor(
             _activeAgentSessions.value = _activeAgentSessions.value + sessionId
             pluginRunStateStore.started(sessionId)
             currentJob.invokeOnCompletion {
-                viewModelScope.launch {
+                runRegistry.executionScope.launch {
                     if (sessionJobs[sessionId] !== currentJob) return@launch
                     sessionJobs.remove(sessionId)
                     _activeAgentSessions.value = _activeAgentSessions.value - sessionId
@@ -1515,7 +1514,7 @@ class AIAgentViewModel @Inject constructor(
                     if (sessionJobs.values.none { !it.isCompleted }) releaseKeepalive()
                 }
             }
-            FileLogger.d(TAG, "stream start: sid=$sessionId prevState=${_agentStates.value[sessionId]} isAutoTrigger=$isAutoTrigger")
+            FileLogger.i(TAG, "stream start: sid=$sessionId prevState=${_agentStates.value[sessionId]} isAutoTrigger=$isAutoTrigger")
             setAgentState(sessionId, AgentUIState.Streaming)
             acquireKeepalive()
 
@@ -1634,7 +1633,7 @@ class AIAgentViewModel @Inject constructor(
                     is AgentEvent.ToolCallProgress -> turnHandlers.handleToolCallProgress(turnScope, event)
                     is AgentEvent.ToolCallFinished -> turnHandlers.handleToolCallFinished(turnScope, event)
                     is AgentEvent.Failed -> turnHandlers.handleFailed(turnScope, event)
-                    AgentEvent.Completed -> turnHandlers.handleCompleted(turnScope, viewModelScope)
+                    AgentEvent.Completed -> turnHandlers.handleCompleted(turnScope, runRegistry.executionScope)
                     is AgentEvent.ModeChanged -> {
                         // 模式切换事件：PlanApprovalManager 已在 workflow 层面挂起等待用户批准
                         // 这里只更新 streamingText 显示
@@ -1656,7 +1655,7 @@ class AIAgentViewModel @Inject constructor(
         } catch (e: CancellationException) {
             val cancelledState = _agentStates.value[sessionId]
             val isOwnJob = sessionJobs[sessionId] == coroutineContext[Job]
-            FileLogger.d(TAG, "stream cancelled: sid=$sessionId isOwnJob=$isOwnJob state=$cancelledState")
+            FileLogger.i(TAG, "stream cancelled: sid=$sessionId isOwnJob=$isOwnJob state=$cancelledState")
             if (isOwnJob &&
                 (cancelledState is AgentUIState.Loading || cancelledState is AgentUIState.Streaming)
             ) {
@@ -1675,7 +1674,7 @@ class AIAgentViewModel @Inject constructor(
              }
         } finally {
             val isOwnJob = sessionJobs[sessionId] == coroutineContext[Job]
-            FileLogger.d(TAG, "stream finally: sid=$sessionId isOwnJob=$isOwnJob state=${_agentStates.value[sessionId]}")
+            FileLogger.i(TAG, "stream finally: sid=$sessionId isOwnJob=$isOwnJob state=${_agentStates.value[sessionId]}")
             if (isOwnJob) {
                 turnRuntime.clearRunningTools(sessionId)
                 setStreamingText(sessionId, null)
@@ -1713,7 +1712,7 @@ class AIAgentViewModel @Inject constructor(
 
     /** 停止所有正在运行的 AI 会话（仅由容器切换/重置流程调用）。见 [SessionStopController.stopAll]。 */
     fun stopAllAgents() {
-        stopController.stopAll(viewModelScope) { releaseKeepalive() }
+        stopController.stopAll(runRegistry.executionScope) { releaseKeepalive() }
     }
 
     /** 软打断当前会话正在运行的 agent：不取消协程，只投一条 USER_INTERRUPT，见 [stopAgentSession]。 */
@@ -1735,7 +1734,7 @@ class AIAgentViewModel @Inject constructor(
      * 「任务放着继续做，你先停下来听我说」。实现在 [SessionStopController.stopSession]。
      */
     fun stopAgentSession(sessionId: String) {
-        stopController.stopSession(sessionId, viewModelScope) { sid ->
+        stopController.stopSession(sessionId, runRegistry.executionScope) { sid ->
             flushPendingNotifications(sid)
             processNextInQueue(sid)
         }
@@ -1746,7 +1745,7 @@ class AIAgentViewModel @Inject constructor(
      * 允许叠加在软打断之上；协程已不在也会补一次收尾。实现在 [SessionStopController.forceStopSession]。
      */
     fun forceStopAgentSession(sessionId: String) {
-        stopController.forceStopSession(sessionId, viewModelScope) { sid ->
+        stopController.forceStopSession(sessionId, runRegistry.executionScope) { sid ->
             flushPendingNotifications(sid)
             processNextInQueue(sid)
         }
@@ -1764,7 +1763,7 @@ class AIAgentViewModel @Inject constructor(
     private fun clearDeletedSessionState(sessionId: String) {
         clearSessionRuntimeState(sessionId)
         val deletedRun = subAgentEventBus.currentRun(sessionId)
-        if (deletedRun != null) viewModelScope.launch {
+        if (deletedRun != null) runRegistry.executionScope.launch {
             subAgentRunLifecycle.stopRun(sessionId, deletedRun.parentSessionId, deleted = true,
                 broadcast = false, expectedRun = deletedRun)
         }
@@ -1909,7 +1908,7 @@ class AIAgentViewModel @Inject constructor(
         val sid = _currentSessionId.value ?: return
         if (isRunning) return
         sessionJobs[sid]?.let { if (it.isActive) return }
-        val job = viewModelScope.launch {
+        val job = runRegistry.executionScope.launch {
             setCompacting(sid, true)
             var failed = false
             try {

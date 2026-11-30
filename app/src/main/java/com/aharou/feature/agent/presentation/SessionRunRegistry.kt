@@ -1,22 +1,49 @@
 package com.aharou.feature.agent.presentation
 
+import androidx.compose.runtime.mutableStateMapOf
+import com.aharou.feature.agent.domain.workflow.ToolArgsProgress
+import com.aharou.feature.agent.presentation.component.SubAgentCardState
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
-import dagger.hilt.android.scopes.ViewModelScoped
+import javax.inject.Singleton
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * 会话级的「谁在跑」状态：运行中的 job、停止占位、界面状态、活跃会话集合、工具参数快照。
  *
- * 这组状态被会话主循环、停止逻辑、通知投递、排队消费同时读写，之前都长在 [AIAgentViewModel] 里。
- * 抽出来是为了让停止/投递这些块能搬到独立类而不必反向持有 ViewModel —— 它们共享同一份 map，
- * 语义与原来的字段完全一致（ViewModel 侧用 getter 直接指向这里，读写写法不变）。
+ * 与运行协调器同为 [Singleton]，即使 Activity / ViewModel 重建，运行中的会话态也不会丢失。
  *
  * 注意：这里**不加锁也不做线程约束**，与原先一致的用法是只在主线程读写（停止、主循环收尾都在主线程）。
  */
-@ViewModelScoped
+@Singleton
 class SessionRunRegistry @Inject constructor() {
+
+    /**
+     * 会话执行的进程级作用域。
+     *
+     * 主对话与子代理的协程必须挂在这里而不是 `viewModelScope`：后者随 Activity 重建 / 离开聊天页
+     * 而取消，表现为「切出去再回来，正在跑的任务和子代理全没了」。
+     */
+    val executionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    /** 当前选中会话（跨 ViewModel 重建保留，避免回来时被重挑到别的会话）。 */
+    val currentSessionId = MutableStateFlow<String?>(null)
+
+    /** 当前工作区路径（同上）。 */
+    val currentWorkspace = MutableStateFlow("")
+
+    /** 进程级订阅（子代理事件、后台命令回调等）只允许挂一次，避免 ViewModel 重建后重复消费。 */
+    private val processInitOnce = AtomicBoolean(false)
+
+    fun runProcessInitOnce(block: () -> Unit) {
+        if (processInitOnce.compareAndSet(false, true)) block()
+    }
 
     /** 会话 id → 正在跑的那一轮 job。 */
     val jobs: MutableMap<String, Job> = mutableMapOf()
@@ -38,4 +65,38 @@ class SessionRunRegistry @Inject constructor() {
 
     /** 已强制停止、不需再向父会话播报的子代理 runId。 */
     val suppressedSubAgentStops: MutableSet<String> = mutableSetOf()
+
+    /** 各会话「最后一轮是否正常完成」集合。 */
+    val completedSessions: MutableStateFlow<Set<String>> = MutableStateFlow(emptySet())
+
+    /** 每次单次 LLM 请求返回事件流。 */
+    val llmCallEvents: MutableSharedFlow<LlmCallEvent> = MutableSharedFlow(extraBufferCapacity = 16)
+
+    /** 工具参数准备态（按会话 id 保存）。 */
+    val preparingToolNames: MutableStateFlow<Map<String, String>> = MutableStateFlow(emptyMap())
+    val preparingToolProgress: MutableStateFlow<Map<String, ToolArgsProgress>> = MutableStateFlow(emptyMap())
+
+    /** 思考过程耗时（毫秒）：key = 助手消息 id。 */
+    val reasoningDurations = mutableStateMapOf<String, Long>()
+
+    /** 每会话「消息 id → 轮 key」。 */
+    val turnMessageKeys = mutableStateMapOf<String, Map<String, String>>()
+
+    /** 子代理派发卡片状态（key = 子会话 id）。 */
+    internal val subAgentCards: MutableStateFlow<Map<String, SubAgentCardState>> = MutableStateFlow(emptyMap())
+
+    fun setPreparingTool(sessionId: String, toolName: String?, argsProgress: ToolArgsProgress? = null) {
+        val currentNames = preparingToolNames.value
+        if (toolName == null) {
+            if (currentNames.containsKey(sessionId)) preparingToolNames.value = currentNames - sessionId
+        } else if (currentNames[sessionId] != toolName) {
+            preparingToolNames.value = currentNames + (sessionId to toolName)
+        }
+        val currentProgress = preparingToolProgress.value
+        if (argsProgress == null) {
+            if (currentProgress.containsKey(sessionId)) preparingToolProgress.value = currentProgress - sessionId
+        } else if (currentProgress[sessionId] != argsProgress) {
+            preparingToolProgress.value = currentProgress + (sessionId to argsProgress)
+        }
+    }
 }

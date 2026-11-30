@@ -8,7 +8,7 @@ import com.aharou.feature.settings.domain.repository.AIProviderRepository
 import com.aharou.feature.settings.domain.service.ModelCostCalculator
 import java.util.Calendar
 import javax.inject.Inject
-import dagger.hilt.android.scopes.ViewModelScoped
+import javax.inject.Singleton
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -18,7 +18,7 @@ import kotlinx.coroutines.withContext
  *
  * 纯查询、无副作用，从 [AIAgentViewModel] 搬出来只为给它腾行数（那个文件顶在架构门禁基线上）。
  */
-@ViewModelScoped
+@Singleton
 class UsageReportController @Inject constructor(
     private val llmCallRecordDao: LlmCallRecordDao,
     private val aiProviderRepository: AIProviderRepository,

@@ -22,10 +22,10 @@ import kotlinx.coroutines.flow.stateIn
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class PreparingToolState(
     currentSessionId: StateFlow<String?>,
-    scope: CoroutineScope
+    scope: CoroutineScope,
+    private val names: MutableStateFlow<Map<String, String>> = MutableStateFlow(emptyMap()),
+    private val progress: MutableStateFlow<Map<String, ToolArgsProgress>> = MutableStateFlow(emptyMap()),
 ) {
-    private val names = MutableStateFlow<Map<String, String>>(emptyMap())
-    private val progress = MutableStateFlow<Map<String, ToolArgsProgress>>(emptyMap())
 
     /** 当前会话正在准备（参数还在流）的工具名；null 表示没有。 */
     val toolName: StateFlow<String?> = currentSessionId

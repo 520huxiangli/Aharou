@@ -8,7 +8,7 @@ import com.aharou.feature.agent.presentation.component.shouldPasteAsFile
 import com.aharou.feature.workspace.domain.FileAccessProvider
 import com.aharou.feature.workspace.domain.WorkspacePathMapper
 import dagger.hilt.android.qualifiers.ApplicationContext
-import dagger.hilt.android.scopes.ViewModelScoped
+import javax.inject.Singleton
 import javax.inject.Inject
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -42,7 +42,7 @@ import kotlinx.serialization.json.Json
  * 那些（见 [retainSharedAttachments]）。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
-@ViewModelScoped
+@Singleton
 class ComposerStateController @Inject constructor(
     @param:ApplicationContext context: Context,
     private val fileAccess: FileAccessProvider,

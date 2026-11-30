@@ -1,7 +1,7 @@
 package com.aharou.feature.agent.presentation
 
 import javax.inject.Inject
-import dagger.hilt.android.scopes.ViewModelScoped
+import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -21,7 +21,7 @@ import kotlinx.coroutines.flow.stateIn
  * ViewModel（它们要碰 sessionJobs 等运行态），这里只负责这两份数据本身。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
-@ViewModelScoped
+@Singleton
 class SessionQueueController @Inject constructor() {
 
     private val _queuedRequests = MutableStateFlow<Map<String, List<QueuedRequest>>>(emptyMap())

@@ -12,7 +12,7 @@ import com.aharou.feature.agent.domain.workflow.AgentEvent
 import com.aharou.feature.agent.domain.workflow.AgentWorkflow
 import com.aharou.feature.settings.data.repository.AgentSoundSettingsRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
-import dagger.hilt.android.scopes.ViewModelScoped
+import javax.inject.Singleton
 import java.util.UUID
 import javax.inject.Inject
 import kotlinx.coroutines.CoroutineScope
@@ -26,7 +26,7 @@ import kotlinx.coroutines.launch
  * ART 对指令量过大的挂起函数会放弃 JIT、只能解释执行，在取消展开路径上会 native 崩溃
  * （见记忆 `agent_loop_jit_abort_split`）。纯展示类的轻分支仍留在 ViewModel。
  */
-@ViewModelScoped
+@Singleton
 class TurnEventHandlers @Inject constructor(
     @param:ApplicationContext private val context: Context,
     private val turnRuntime: TurnRuntimeStateController,

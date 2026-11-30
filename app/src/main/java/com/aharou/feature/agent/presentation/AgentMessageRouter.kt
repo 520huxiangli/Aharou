@@ -6,7 +6,7 @@ import com.aharou.feature.agent.domain.notification.NotificationOutcome
 import com.aharou.feature.agent.domain.notification.PendingNotification
 import com.aharou.feature.agent.domain.session.SessionUseCase
 import javax.inject.Inject
-import dagger.hilt.android.scopes.ViewModelScoped
+import javax.inject.Singleton
 
 /**
  * 代理间消息的投递：主会话 ⇄ 子代理、子代理 ⇄ 兄弟、共享区信箱 → 会话。
@@ -16,7 +16,7 @@ import dagger.hilt.android.scopes.ViewModelScoped
  *
  * 从 [AIAgentViewModel] 搬出来是因为那个文件顶在行数基线上。
  */
-@ViewModelScoped
+@Singleton
 class AgentMessageRouter @Inject constructor(
     private val sessionUseCase: SessionUseCase,
     private val sharedInbox: SharedInbox,

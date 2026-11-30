@@ -19,7 +19,7 @@ import com.aharou.feature.agent.domain.tool.PendingToolPermission
 import com.aharou.feature.agent.domain.tool.ToolPermissionManager
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
-import dagger.hilt.android.scopes.ViewModelScoped
+import javax.inject.Singleton
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -36,7 +36,7 @@ import kotlinx.coroutines.launch
  *   叠加时先把旧占位 complete 放行，再挂新的，直接替换引用会让正 await 旧 deferred 的协程永远醒不来。
  * - 收尾里的 join 都不用无限等：job 卡在阻塞读上时，无限等待会让停止占位永不清、后续消息全挂死。
  */
-@ViewModelScoped
+@Singleton
 class SessionStopController @Inject constructor(
     @param:ApplicationContext private val context: Context,
     private val runRegistry: SessionRunRegistry,
@@ -76,7 +76,7 @@ class SessionStopController @Inject constructor(
                 outcome = NotificationOutcome.STOPPED
             )
         )
-        FileLogger.d(TAG, "stopSession: 投递用户打断 sid=$sessionId state=${runRegistry.agentStates.value[sessionId]}")
+        FileLogger.i(TAG, "stopSession: 投递用户打断 sid=$sessionId state=${runRegistry.agentStates.value[sessionId]}")
         // 停止占位只用于「停止期间不再起新轮」；清理等 job 真正结束时做，不挡界面。
         val stopped = CompletableDeferred<Unit>()
         runRegistry.stopping[sessionId] = stopped
@@ -109,7 +109,7 @@ class SessionStopController @Inject constructor(
             toolPermissionManager.pendingBatchForSession(sessionId)?.items?.let { addAll(it) }
         }
         val stoppedText = context.getString(R.string.agent_stopped_by_user)
-        FileLogger.d(
+        FileLogger.i(
             TAG,
             "forceStopSession: sid=$sessionId active=${job?.isActive == true} runningTools=${runningTools.size} pendingPerm=${pendingPermissions.map { it.id }}"
         )
