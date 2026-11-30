@@ -132,8 +132,8 @@
 | 个人 QQ 日志与高级管理 | `NapCatBotSection.kt` 日志和 WebUI | 有 | `napcat action=logs/webui/status`；`config im.qq_napcat.runtime/login/state/version/error` | 安装阶段由 status.stage 与 runtime.stage 提供；实时脱敏命令日志可查，完整交互在内嵌 WebUI |
 | 查看个人 QQ 的群、群成员与好友 | NapCat WebUI 内自行查看 | 有 | `napcat action=groups/group_members/friends`（`NapCatTool.kt`） | 只返回群号群名人数、成员昵称群名片角色、好友昵称备注；手机号与邮箱等联系方式不提供给模型 |
 | 修改个人 QQ 环境的配置与插件 | 无独立界面，仅高级 WebUI | 有 | `napcat action=exec`（带 `command`） | 专用 Debian 已就绪即可执行，包括后续安装失败时的诊断；不自动安装或回退开发容器，输出脱敏并限 12k 字符；需 EXECUTE_COMMANDS 和 MODIFY_CONTAINER_ENV 能力，PLAN 模式不可用 |
-| 看状态行里的失败环节、处理建议与参考号 | 七个渠道中状态行统一追加：`TelegramBotSection.kt:208`、`WeixinBotSection.kt:217`、`FeishuBotSection.kt:144`、`QqBotSection.kt:169`、`NapCatBotSection.kt:120`、`DingTalkBotSection.kt:167`、`WeComBotSection.kt:160`；拼装逻辑 `ImDiagnosticText.kt:16` | 部分 | `config get im.<渠道>.state` / `.error`（`ConfigImFields.kt:55-68`）只给状态词与脱敏错误文本 | 状态行展示连接与收消息诊断（阶段 + 建议 + `IM-xxx-nnnn` 参考号）；发送与附件失败、微信扫码失败已记录 `ImChannelDiagnostic` 供日志与桥接/客户端查询，但 `config` 只读字段尚未暴露参考号 |
-| 在 IM 里发 `/new` 开新会话、`/status` 看当前会话状态、`/stop` 软打断 | 无 App 内入口，在聊天客户端直接发（`ImBotBridge.kt:489` 拦截、`:532` 处理、`:552` 软打断、`:581` 拼状态行） | 无 | `sessions` 只有 list/search/read（`feature/agent/domain/tool/session/SessionTool.kt:31`），没有新建会话 | **缺口**：agent 不能替用户在 IM 侧开会话或看 IM 轮次状态；`/stop` 已在 IM 侧接通软打断（向 `AgentNotificationCenter` 投递 `USER_INTERRUPT`），对用户的行为能力不再缺失 |
+| 看状态行里的失败环节、处理建议与参考号 | 七个渠道中状态行统一追加：`TelegramBotSection.kt:208`、`WeixinBotSection.kt:217`、`FeishuBotSection.kt:144`、`QqBotSection.kt:169`、`NapCatBotSection.kt:120`、`DingTalkBotSection.kt:167`、`WeComBotSection.kt:160`；拼装逻辑 `ImDiagnosticText.kt:16` | 有 | `config get im.<渠道>.diagnostic` / `im.weixin.qr_diagnostic`，配合 `state` / `error`（`ConfigImFields.kt`） | 透传参考号、失败环节、类型与脱敏原因；无诊断时返回空串 |
+| 在 IM 里发 `/new` 开新会话、`/status` 看当前会话状态、`/stop` 软打断 | 无 App 内入口，在聊天客户端直接发（`ImBotBridge.kt:489` 拦截、`:532` 处理、`:552` 软打断、`:581` 拼状态行） | 部分 | `sessions` `action=create` 可等价开新会话；`/status` 与 `/stop` 仍只在 IM 编排层 | agent 能开会话，但不能替用户在 IM 侧取轮次状态或投递打断 |
 | 引用某条消息回复，让模型看到被引用原文 | 无 App 内入口，用聊天客户端的「回复」（`ImMessageContext.kt:9-19`；`TelegramBotClient.kt:378`、`NapCatChannelClient.kt:189`、`WeComChannelClient.kt:444` 填充） | 无 | 行为在 IM 编排层，没有对应工具 | 差异：agent 不能主动「引用某条历史消息」进 prompt；飞书、微信、官方 QQ、钉钉不提供引用原文（入站结构里没有） |
 | 每个聊天独立的文件目录 | 无界面，自动生效（`ImBotBridge.kt:792` 建会话时分配目录） | 有 | 会话工作区就是该目录，`Bash` / `writeFile` / `readFile` 直接可用 | 无差异；目录名由渠道与聊天标识生成（`im/<渠道>-<净化id>-<8 位短码>`），agent 不能改归属或重命名，且只对新建会话生效 |
 
@@ -143,11 +143,11 @@
 
 | 用户能做什么 | 界面入口（file:line） | Agent 有对应工具吗 | 工具名与入口（file:line） | 差距说明 |
 |---|---|---|---|---|
-| 新建会话 | `component/ChatHeaderComponents.kt:115` → `AIChatPanel.kt:1209`（`newSession`） | 无 | 未找到（`task` 派生的是子代理会话，不是用户会话） | **缺口** |
-| 切换会话 | `MainActivity.kt:838`（`selectSession`） | 无 | `sessions` 只有 list/search/read | **缺口** |
-| 重命名会话 | `ChatDrawer.kt:436`、`:508` → `MainActivity.kt:840` | 无 | 未找到 | **缺口** |
-| 删除会话 | `ChatDrawer.kt:450`、`:471` → `MainActivity.kt:839` | 无 | 未找到 | **缺口** |
-| 置顶/取消置顶 | `ChatDrawer.kt:1391` → `MainActivity.kt:841` | 无 | 未找到 | **缺口** |
+| 新建会话 | `component/ChatHeaderComponents.kt:115` → `AIChatPanel.kt:1209`（`newSession`） | 有 | `sessions` `action=create`（`SessionTool.kt`） | 支持可选标题、模型与思考强度；不改界面当前激活会话 |
+| 切换会话 | `MainActivity.kt:838`（`selectSession`） | 无 | `sessions` 无切换界面前台会话的动作 | **缺口**：只能读写指定会话，不能替用户把界面切过去 |
+| 重命名会话 | `ChatDrawer.kt:436`、`:508` → `MainActivity.kt:840` | 有 | `sessions` `action=rename` | 限当前工作区 |
+| 删除会话 | `ChatDrawer.kt:450`、`:471` → `MainActivity.kt:839` | 有 | `sessions` `action=delete` | 限当前工作区，且拒绝删除正在执行的会话 |
+| 置顶/取消置顶 | `ChatDrawer.kt:1391` → `MainActivity.kt:841` | 有 | `sessions` `action=pin` | 限当前工作区 |
 | 导出会话 | `MainActivity.kt:842-845`（`sessionExportLauncher`） | 无 | 未找到 | **缺口** |
 | 归档会话 | 未找到（`ChatSessionEntity.kt:19-52` 无归档字段，只有 `isPinned`） | 无 | 未找到 | 双方都没有：这条能力不存在 |
 | 浏览/搜索其它会话内容 | `ChatDrawer.kt:337`、`:556`（列表）、搜索命中 `:348` | 有 | `sessions` `action=list/search/read`（`AgentModule.kt:480`；`domain/tool/session/SessionTool.kt:31`） | 严格只读，且限当前工作区（`:150` 跨工作区拒绝） |
@@ -185,11 +185,11 @@
 
 ## 13. 缺口汇总
 
-统计（2026-11-30 复核，按表格重数）：共 106 行能力对照——**有对应工具 72 行 / 靠 `config`、`Bash` 或文件工具部分替代 10 行 / agent 完全没有 24 行**。24 行「无」里有 3 行属于「双方都没有」（手动跑一次、采样温度、会话归档），故实际 agent 缺口为 **21 条**（此前缺失的记忆压缩/蒸馏/召回、当前会话切模型/思考强度、MCP 重连、插件启停卸载与状态查询共 8 项已于本轮补齐）；IM `/stop` 已接通软打断，不再列入「双方都没有」。反向缺口 1 条（远程设备端口，属有意不做界面）。
+统计（2026-11-30 复核，按表格重数）：共 106 行能力对照——**有对应工具 77 行 / 靠 `config`、`Bash` 或文件工具部分替代 10 行 / agent 完全没有 19 行**。19 行「无」里有 3 行属于「双方都没有」（手动跑一次、采样温度、会话归档），故实际 agent 缺口为 **16 条**（本轮补齐会话新建/重命名/置顶/删除与 IM 诊断字段；此前缺失的记忆压缩/蒸馏/召回、会话切模型/思考强度、MCP 重连、插件启停卸载与状态查询也已补齐）。反向缺口 1 条（远程设备端口，属有意不做界面）。
 
-### A. 用户能做、agent 完全没有工具（21 条）
+### A. 用户能做、agent 完全没有工具（16 条）
 
-1. 手动跑一次自动化任务 —— 双方都无（不计入 21，列在此处便于对照）
+1. 手动跑一次自动化任务 —— 双方都无（不计入 16，列在此处便于对照）
 2. 记忆：合并压缩 —— 已由 `memory action=compact` 补齐
 3. 记忆：蒸馏 —— 已由 `memory action=distill` 补齐
 4. 记忆：召回测试 —— 已由 `memory action=recall_test` 补齐
@@ -205,29 +205,29 @@
 14. 技能：导出（`SkillDetailSection.kt:121`）
 15. MCP：重连接/刷新 —— 已由 `manageMcp action=reconnect` 补齐
 16. 远程设备：接受协助（`RemoteDeviceSection.kt:139`）
-17. IM：运行状态查询已由 `config im.<渠道>.state/error` 补齐
-18. 会话：新建（`ChatHeaderComponents.kt:115`）
+17. IM：运行状态与诊断查询已由 `config im.<渠道>.state/error/diagnostic` 补齐
+18. 会话：新建 —— 已由 `sessions action=create` 补齐
 19. 会话：切换（`MainActivity.kt:838`）
-20. 会话：重命名（`ChatDrawer.kt:508`）
-21. 会话：删除（`ChatDrawer.kt:471`）
-22. 会话：置顶（`ChatDrawer.kt:1391`）
+20. 会话：重命名 —— 已由 `sessions action=rename` 补齐
+21. 会话：删除 —— 已由 `sessions action=delete` 补齐
+22. 会话：置顶 —— 已由 `sessions action=pin` 补齐
 23. 会话：导出（`MainActivity.kt:842`）
 24. 备份：导出（`BackupSection.kt:357`）
 25. 备份：导入/恢复（`BackupSection.kt:380`）
 26. 备份：网络目标增删改/测试（`BackupViewModel.kt:345`、`:359`）
 27. 备份：上传/从网络恢复（`BackupViewModel.kt:374`、`:446`）
-28. IM：斜杠命令 `/new`（开新会话）、`/status`（看当前会话状态）与 `/stop`（软打断）——`ImBotBridge.kt:532`；`sessions` 只能看不能建或打断
+28. IM：`/status` 看当前 IM 轮次状态与 `/stop` 软打断（`ImBotBridge.kt:532`；`/new` 已可用 `sessions action=create` 等价完成）
 29. IM：引用某条消息回复，带被引用原文进模型——`ImMessageContext.kt:9-19`；agent 没有「引用某条历史消息」的工具
 
-（第 1 条属于“双方都没有”，不计入；已补齐项不再计入缺口，加上 12b 插件剩余 1 项「导入本地 `.txplugin` 包」，合计剩余 21 条。）
+（第 1 条属于“双方都没有”，不计入；已补齐项不再计入缺口，加上 12b 插件剩余 1 项「导入本地 `.txplugin` 包」，合计剩余 16 条。）
 
-按域看，缺口最集中的是**会话（6 条）**、**工作区（5 条）**、**备份（4 条）**，以及本轮新增的 **IM（2 条）**：前三块都是“App 自身状态管理”，工具范围里只有文件、配置、只读会话浏览三类接口，没有“改 App 内数据”的写通道；IM 则是因为编排层的行为（开会话、引用、停止）没包成工具。
+按域看，缺口最集中的是**工作区（5 条）**与**备份（4 条）**，其次是**会话切换与导出（2 条）**、**IM（2 条）**：前几块多依赖系统文件选择器或跨屏态，会话本身的增删改已由 `sessions` 补齐。
 
 ### B. 靠 `config` / `Bash` / 文件工具部分替代（10 条，下面按大类归并）
 
 文件重命名、文件删除、复制/剪切/粘贴、`rules.d` 片段新建与编辑、规则片段/主规则删除、技能导入安装、技能删除、（补）文件新建虽已用 `writeFile` 覆盖，但“文件夹新建”同样只有 `Bash`（`writeFile` 不建目录）。
 
-IM 侧本轮新增一条：状态行诊断可以用 `config get im.<渠道>.state/error` 拿到状态与脱敏错误，但读不到「处在哪个环节」与 `IM-xxx-nnnn` 参考号——这部分是界面按状态对象现拼的。
+IM 侧：`/status`（看当前轮次状态）与 `/stop`（软打断）仍只在编排层，没有工具镜像；`/new` 已可用 `sessions action=create` 等价完成。
 
 共同问题：这些动作**没有专用工具，所以不在工具名层面可发现**——agent 得先知道“可以用 shell 凑”，才做得出来；也没有 UI 那层的合法性校验（片段命名、技能目录必须含 SKILL.md）。
 
@@ -254,7 +254,7 @@ IM 侧本轮新增一条：状态行诊断可以用 `config get im.<渠道>.stat
 3. **记忆 compact / distill**：确认没有工具与 config 字段，但后台 `MemoryMaintenanceWorker` 的触发条件未逐行读，因此“agent 完全无法触发”是按工具范围下的结论，不等于“这两件事永远不会发生”。
 4. **会话导出**（`MainActivity.kt:842-845`）的具体产物格式未核实，只确认入口存在且无对应工具。
 5. `docs/` 下此前没有本文件；本表未接入任何索引（`docs/FILE_INDEX.md` 未改，任务只允许写一份文档）。
-6. **IM 诊断的环节覆盖**：`ImBotBridge.kt` 已在连接、收消息、发送与附件失败时记录 `ImChannelDiagnostic`，`WeixinIlinkClient.kt` 已在扫码 `QR_BEGIN` / `QR_POLL` 失败时记录 `lastQrDiagnostic`，但 `config im.<渠道>.*` 只读字段与部分渠道的前台状态行仍只透出连接/轮询错误，尚未把发送/附件/扫码参考号统一透传给 `config` 通道。
+6. **IM 诊断已暴露到 `config` 只读字段**：`ConfigImFields.kt` 已新增 `im.<渠道>.diagnostic`（覆盖六个桥接）与 `im.weixin.qr_diagnostic`（读取 `WeixinIlinkClient.lastQrDiagnostic`），透传参考号、环节、类型与脱敏原因。
 7. **IM `/stop` 专用文案已落盘**：`ImBotBridge.kt` 的 `/stop` 受理回执使用 `im_cmd_stop_requested`、空闲提示使用 `im_cmd_stop_idle`，已同步全部语言 `strings.xml`，并移除旧的 `im_cmd_stop_unavailable`。
 8. **微信发媒体**：`WeixinIlinkClient.kt:70` 已修正为 `sendMedia = false` 并移除空实现，与“微信不支持发送媒体”现状一致。
 9. **钉钉 / 企业微信**：均已接入设置页（`DingTalkBotSection.kt` / `WeComBotSection.kt`）、服务与桥接（`ImBridgeModule.kt`）及 `ConfigImFields.kt`；`sendToChat`（`SendImFileTool.kt`）未注入这两个桥接实例，不过两者当前均不支持媒体发送（`capabilities.sendMedia = false`），主动发消息走 `send_im_message` 已覆盖。
