@@ -33,7 +33,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
@@ -59,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import com.aharou.R
 import com.aharou.feature.browser.BrowserTabPool
 import com.aharou.feature.browser.UserAgentProfile
+import com.aharou.core.ui.AdaptiveModalBottomSheet
 import com.aharou.core.ui.MinisTextButton
 import com.aharou.core.util.FileLogger
 import kotlinx.coroutines.launch
@@ -116,7 +116,7 @@ fun BrowserSettingsSheet(
     // Cookie filter (mirrors iOS `.searchable("Filter by domain")`).
     var cookieFilterText by remember { mutableStateOf("") }
 
-    ModalBottomSheet(
+    AdaptiveModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
     ) {

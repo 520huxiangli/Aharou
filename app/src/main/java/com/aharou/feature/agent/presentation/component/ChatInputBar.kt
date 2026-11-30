@@ -34,17 +34,17 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -62,6 +62,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -145,8 +146,8 @@ private val INPUT_FIELD_MIN_HEIGHT = 44.dp
 private val INPUT_FIELD_MAX_HEIGHT = 140.dp
 
 /**
- * M3 无标签 TextField 的默认 contentPadding（上下左右各 16dp）。
- * 文本是否超过输入框高度要先用相同约束实测一遍，反推文本可视区域得靠这个值。
+ * 聊天输入框默认内边距（上下左右各 16dp），沿用原无标签 M3 TextField 留白，
+ * 确保行高测量、高度上限及视觉留白一致。
  */
 private val INPUT_FIELD_CONTENT_PADDING = 16.dp
 
@@ -240,11 +241,13 @@ internal fun ChatInputBar(
     } else emptyList()
 
     // 文本是否已经超出输入框高度（超出后框内滚动，展开按钮才有意义）。
-    // 按换行符数硬编码阈值在长行自动折行时会判断错，这里按 TextField 的实际宽度实测文本高度。
+    // 按换行符数硬编码阈值在长行自动折行时会判断错，这里按输入框的实际宽度实测文本高度。
     val textMeasurer = rememberTextMeasurer()
     val inputDensity = LocalDensity.current
     var inputFieldWidthPx by remember { mutableStateOf(0) }
-    val inputTextStyle = MaterialTheme.typography.bodyLarge
+    val inputTextStyle = LocalTextStyle.current.merge(
+        MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface)
+    )
     val inputOverflows = remember(value, inputFieldWidthPx, inputDensity, inputTextStyle) {
         val horizontalPaddingPx = with(inputDensity) { INPUT_FIELD_CONTENT_PADDING.toPx() }
         val contentWidthPx = inputFieldWidthPx - (horizontalPaddingPx * 2).toInt()
@@ -484,7 +487,8 @@ internal fun ChatInputBar(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.Top
                 ) {
-                    TextField(
+                    val chatScrollState = rememberScrollState()
+                    BasicTextField(
                         value = inputFieldValue,
                         onValueChange = { new ->
                             // 大段粘贴折成 [Pasted#N] 标记，普通输入原样通过。
@@ -501,14 +505,12 @@ internal fun ChatInputBar(
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = INPUT_FIELD_MIN_HEIGHT, max = INPUT_FIELD_MAX_HEIGHT)
-                            .onSizeChanged { inputFieldWidthPx = it.width },
-                        placeholder = {
-                            Text(
-                                stringResource(if (isBusy) R.string.chat_queue_hint else R.string.chat_input_placeholder),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        },
+                            .onSizeChanged { inputFieldWidthPx = it.width }
+                            .verticalScroll(chatScrollState)
+                            .padding(INPUT_FIELD_CONTENT_PADDING),
                         enabled = true,
+                        textStyle = inputTextStyle,
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                         keyboardOptions = if (enterToSend) {
                             KeyboardOptions(imeAction = ImeAction.Send)
                         } else {
@@ -519,14 +521,21 @@ internal fun ChatInputBar(
                         } else {
                             KeyboardActions.Default
                         },
-                        colors = TextFieldDefaults.colors(
-                            focusedContainerColor = Color.Transparent,
-                            unfocusedContainerColor = Color.Transparent,
-                            disabledContainerColor = Color.Transparent,
-                            focusedIndicatorColor = Color.Transparent,
-                            unfocusedIndicatorColor = Color.Transparent,
-                            disabledIndicatorColor = Color.Transparent
-                        )
+                        decorationBox = { innerTextField ->
+                            Box(
+                                modifier = Modifier.fillMaxWidth(),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                if (inputFieldValue.text.isEmpty()) {
+                                    Text(
+                                        text = stringResource(if (isBusy) R.string.chat_queue_hint else R.string.chat_input_placeholder),
+                                        style = inputTextStyle,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                innerTextField()
+                            }
+                        }
                     )
 
                     if (inputOverflows) {
@@ -755,27 +764,32 @@ private fun FullScreenInputDialog(
                     }
                 }
 
-                TextField(
+                val fullScreenTextStyle = LocalTextStyle.current.merge(
+                    MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onBackground)
+                )
+                BasicTextField(
                     value = value,
                     onValueChange = onValueChange,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
-                        .focusRequester(focusRequester),
-                    placeholder = {
-                        Text(
-                            placeholder,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    },
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = Color.Transparent,
-                        unfocusedContainerColor = Color.Transparent,
-                        disabledContainerColor = Color.Transparent,
-                        focusedIndicatorColor = Color.Transparent,
-                        unfocusedIndicatorColor = Color.Transparent,
-                        disabledIndicatorColor = Color.Transparent
-                    )
+                        .focusRequester(focusRequester)
+                        .verticalScroll(rememberScrollState())
+                        .padding(INPUT_FIELD_CONTENT_PADDING),
+                    textStyle = fullScreenTextStyle,
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    decorationBox = { innerTextField ->
+                        Box(modifier = Modifier.fillMaxWidth()) {
+                            if (value.isEmpty()) {
+                                Text(
+                                    text = placeholder,
+                                    style = fullScreenTextStyle,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            innerTextField()
+                        }
+                    }
                 )
             }
         }

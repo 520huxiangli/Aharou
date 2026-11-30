@@ -25,7 +25,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -40,6 +39,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aharou.core.theme.Radius
+import com.aharou.core.ui.AdaptiveModalBottomSheet
 import com.aharou.core.ui.AppTextField
 import com.aharou.core.ui.MinisTextButton
 import com.aharou.feature.browser.BrowserHistoryStore
@@ -64,7 +64,7 @@ fun BrowserHistorySheet(
         else mapOf(HistoryDayGroup.SearchResults to historyStore.search(searchQuery))
     }
 
-    ModalBottomSheet(
+    AdaptiveModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
     ) {
