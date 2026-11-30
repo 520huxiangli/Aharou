@@ -45,11 +45,18 @@ object KeystoreCipher {
     private val lock = Any()
 
     private fun secretKey(): SecretKey = synchronized(lock) {
-        // 读已有条目也可能抛 ProviderException（服务未就绪），一并按「需要生成」处理。
-        val existing = runCatching {
-            val keyStore = KeyStore.getInstance(PROVIDER).apply { load(null) }
+        val keyStore = try {
+            KeyStore.getInstance(PROVIDER).apply { load(null) }
+        } catch (e: Exception) {
+            throw KeystoreUnavailableException(e)
+        }
+        val existing = try {
             (keyStore.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
-        }.getOrNull()
+        } catch (e: Exception) {
+            // 条目存在却读不出来（keystore 服务未就绪、条目被系统作废）：这时生成同名新密钥会
+            // 覆盖旧条目，历史密文从此全解不开。宁可报不可用，也不静默换钥匙。
+            throw KeystoreUnavailableException(e)
+        }
         existing ?: generateWithRetry()
     }
 
@@ -98,7 +105,15 @@ object KeystoreCipher {
     fun isEncryptedBytes(bytes: ByteArray): Boolean =
         bytes.size >= BYTE_MAGIC.size + IV_LEN && BYTE_MAGIC.indices.all { bytes[it] == BYTE_MAGIC[it] }
 
-    fun decryptBytes(encrypted: ByteArray): ByteArray {
+    fun decryptBytes(encrypted: ByteArray): ByteArray = decryptBytesOrNull(encrypted) ?: ByteArray(0)
+
+    /**
+     * 解密字节；解不开返回 null。
+     *
+     * 与 [decryptBytes] 的区别只在失败语义：调用方需要区分「本来就没有」与「密钥失效」时用这个，
+     * 否则空值与失效值在下游长得一模一样，一次保存就会把真正的密文覆盖成空串。
+     */
+    fun decryptBytesOrNull(encrypted: ByteArray): ByteArray? {
         require(isEncryptedBytes(encrypted)) { "不是加密数据" }
         return try {
             val iv = encrypted.copyOfRange(BYTE_MAGIC.size, BYTE_MAGIC.size + IV_LEN)
@@ -107,10 +122,9 @@ object KeystoreCipher {
             cipher.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
             cipher.doFinal(ciphertext)
         } catch (e: Exception) {
-            // 密钥与密文不匹配（换机、清数据后 Keystore 重建、字段被截断）或密钥库暂时不可用时
-            // 返回空数据而非抛出，避免单个坏字段把整条读取流程带崩。
-            Log.w(TAG, "密文解密失败，按空数据降级", e)
-            ByteArray(0)
+            // 密钥与密文不匹配（换机、清数据后 Keystore 重建、字段被截断）或密钥库暂时不可用。
+            Log.w(TAG, "密文解密失败", e)
+            null
         }
     }
 
@@ -123,15 +137,24 @@ object KeystoreCipher {
     }
 
     /** 解密字符串；非密文（旧明文）原样返回，密文解不开时降为空串。 */
-    fun decryptString(value: String): String {
+    fun decryptString(value: String): String = decryptStringOrNull(value) ?: ""
+
+    /**
+     * 解密字符串；解不开返回 null。
+     *
+     * 上游据此区分「用户本来就没填」与「密文失效」，避免把失效字段当空值写回数据库——
+     * 那等于在用户不知情的情况下把 API Key 永久删掉。
+     */
+    fun decryptStringOrNull(value: String): String? {
         if (!isEncryptedString(value)) return value
         return try {
             val body = Base64.getDecoder().decode(value.removePrefix(STRING_PREFIX))
-            String(decryptBytes(body), Charsets.UTF_8)
+            val plain = decryptBytesOrNull(body) ?: return null
+            String(plain, Charsets.UTF_8)
         } catch (e: Exception) {
-            // 密文结构损坏（坏 base64、被截断）时按空串降级。
-            Log.w(TAG, "密文字符串格式不合法，按空值降级", e)
-            ""
+            // 密文结构损坏（坏 base64、被截断）时按不可解处理。
+            Log.w(TAG, "密文字符串格式不合法", e)
+            null
         }
     }
 }

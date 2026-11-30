@@ -30,9 +30,35 @@ class AIProviderRepositoryImpl @Inject constructor(
     private val agentDatabase: AgentDatabase
 ) : AIProviderRepository {
 
+    /**
+     * 本进程内解不开的密文字段：providerId → 字段名。
+     *
+     * Keystore 主密钥失效、换机直拷数据、密文被截断时，密文会解成空值；此时任何一次全量保存
+     * （改个开关、切个模型、agent 走配置通道改字段）都会把空值加密写回，用户的 API Key 就真的没了。
+     * 记下这些字段，保存时沿用数据库里的旧密文，等用户自己重新填写。
+     */
+    private val undecryptableFields =
+        java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
+
+    /** 解密失败时登记字段并返回空串；用户本来就没填的空串不登记。 */
+    private fun decryptedOrNull(raw: String, providerId: String, field: String): String {
+        if (raw.isEmpty()) return ""
+        KeystoreCipher.decryptStringOrNull(raw)?.let { return it }
+        undecryptableFields.getOrPut(providerId) { java.util.Collections.synchronizedSet(mutableSetOf()) }
+            .add(field)
+        FileLogger.w(TAG, "密文解不开，保存时将保留原值 provider=$providerId field=$field")
+        return ""
+    }
     private companion object {
         const val TAG = "AIProviderRepo"
         private val json = Json { ignoreUnknownKeys = true }
+
+        /** 受 Keystore 加密保护的字段名，解密失败登记与保存兜底共用同一套标识。 */
+        private const val FIELD_API_KEY = "apiKey"
+        private const val FIELD_API_KEYS = "apiKeys"
+        private const val FIELD_PROXY_PASSWORD = "proxyPassword"
+        private const val FIELD_CUSTOM_HEADERS = "customHeaders"
+        private const val FIELD_SCRIPT_PARAMS = "scriptParams"
 
         private fun encodeMap(map: Map<String, String>): String =
             if (map.isEmpty()) "" else json.encodeToString(map)
@@ -62,8 +88,46 @@ class AIProviderRepositoryImpl @Inject constructor(
             val current = aiProviderDao.getProviderById(provider.id)
             val sortOrder = current?.sortOrder ?: (aiProviderDao.getMaxSortOrder() + 1)
             FileLogger.i(TAG, "保存提供商 id=${provider.id} name=${provider.name} sortOrder=$sortOrder")
-            aiProviderDao.insertProvider(provider.copy(sortOrder = sortOrder).sanitized().toEntity())
+            aiProviderDao.insertProvider(
+                provider.copy(sortOrder = sortOrder).sanitized().toEntity(preservedCiphertextOf(provider, current))
+            )
         }
+    }
+
+    /**
+     * 本次保存应原样写回的密文字段。
+     *
+     * 只对「读的时候解不开、写的时候仍然是空」的字段生效：用户改个不相关的开关不该顺便把
+     * 失效的 API Key 洗成空串。用户真想清空时，先删后建（新行没有旧密文）仍然能清掉。
+     */
+    private fun preservedCiphertextOf(
+        provider: AIProviderConfig,
+        current: AIProviderEntity?
+    ): Map<String, String> {
+        val fields = undecryptableFields[provider.id] ?: return emptyMap()
+        if (current == null) {
+            undecryptableFields.remove(provider.id)
+            return emptyMap()
+        }
+        val plain = mapOf(
+            FIELD_API_KEY to provider.apiKey,
+            FIELD_API_KEYS to provider.apiKeys.toProviderKeyLines(),
+            FIELD_PROXY_PASSWORD to provider.proxyPassword,
+            FIELD_CUSTOM_HEADERS to if (provider.customHeaders.isEmpty()) "" else "x",
+            FIELD_SCRIPT_PARAMS to if (provider.scriptParams.isEmpty()) "" else "x",
+        )
+        val old = mapOf(
+            FIELD_API_KEY to current.apiKey,
+            FIELD_API_KEYS to current.apiKeys,
+            FIELD_PROXY_PASSWORD to current.proxyPassword,
+            FIELD_CUSTOM_HEADERS to current.customHeaders,
+            FIELD_SCRIPT_PARAMS to current.scriptParams,
+        )
+        val kept = fields.filter { (plain[it] ?: "").isEmpty() && (old[it] ?: "").isNotEmpty() }
+            .associateWith { old.getValue(it) }
+        // 保留过一次就清掉登记：同一份失效密文不必每次都再走一遍合并；真正重新填好后自然恢复常态。
+        if (kept.isNotEmpty()) undecryptableFields.remove(provider.id)
+        return kept
     }
 
     /**
@@ -115,9 +179,9 @@ class AIProviderRepositoryImpl @Inject constructor(
             id = id,
             name = name,
             type = try { ProviderType.valueOf(type) } catch (e: Exception) { ProviderType.OPENAI },
-            apiKey = KeystoreCipher.decryptString(apiKey),
+            apiKey = decryptedOrNull(apiKey, id, FIELD_API_KEY),
             multiKeyEnabled = multiKeyEnabled,
-            apiKeys = parseProviderKeyLines(KeystoreCipher.decryptString(apiKeys)),
+            apiKeys = parseProviderKeyLines(decryptedOrNull(apiKeys, id, FIELD_API_KEYS)),
             keyRotationStrategy = runCatching { KeyRotationStrategy.valueOf(keyRotationStrategy) }
                 .getOrDefault(KeyRotationStrategy.SEQUENTIAL),
             keyFailoverThreshold = keyFailoverThreshold,
@@ -143,9 +207,9 @@ class AIProviderRepositoryImpl @Inject constructor(
             proxyHost = proxyHost,
             proxyPort = proxyPort,
             proxyUsername = proxyUsername,
-            proxyPassword = KeystoreCipher.decryptString(proxyPassword),
-            customHeaders = decodeMap(KeystoreCipher.decryptString(customHeaders)),
-            scriptParams = decodeMap(KeystoreCipher.decryptString(scriptParams)),
+            proxyPassword = decryptedOrNull(proxyPassword, id, FIELD_PROXY_PASSWORD),
+            customHeaders = decodeMap(decryptedOrNull(customHeaders, id, FIELD_CUSTOM_HEADERS)),
+            scriptParams = decodeMap(decryptedOrNull(scriptParams, id, FIELD_SCRIPT_PARAMS)),
             customIcon = customIcon,
             fallbackProviderId = fallbackProviderId,
             fallbackModel = fallbackModel,
@@ -153,14 +217,14 @@ class AIProviderRepositoryImpl @Inject constructor(
         ).sanitized()
     }
 
-    private fun AIProviderConfig.toEntity(): AIProviderEntity {
+    private fun AIProviderConfig.toEntity(cipherOverride: Map<String, String> = emptyMap()): AIProviderEntity {
         return AIProviderEntity(
             id = id,
             name = name,
             type = type.name,
-            apiKey = KeystoreCipher.encryptString(apiKey),
+            apiKey = cipherOverride[FIELD_API_KEY] ?: KeystoreCipher.encryptString(apiKey),
             multiKeyEnabled = multiKeyEnabled,
-            apiKeys = KeystoreCipher.encryptString(apiKeys.toProviderKeyLines()),
+            apiKeys = cipherOverride[FIELD_API_KEYS] ?: KeystoreCipher.encryptString(apiKeys.toProviderKeyLines()),
             keyRotationStrategy = keyRotationStrategy.name,
             keyFailoverThreshold = keyFailoverThreshold,
             keyCooldownMinutes = keyCooldownMinutes,
@@ -184,9 +248,9 @@ class AIProviderRepositoryImpl @Inject constructor(
             proxyHost = proxyHost,
             proxyPort = proxyPort,
             proxyUsername = proxyUsername,
-            proxyPassword = KeystoreCipher.encryptString(proxyPassword),
-            customHeaders = KeystoreCipher.encryptString(encodeMap(customHeaders)),
-            scriptParams = KeystoreCipher.encryptString(encodeMap(scriptParams)),
+            proxyPassword = cipherOverride[FIELD_PROXY_PASSWORD] ?: KeystoreCipher.encryptString(proxyPassword),
+            customHeaders = cipherOverride[FIELD_CUSTOM_HEADERS] ?: KeystoreCipher.encryptString(encodeMap(customHeaders)),
+            scriptParams = cipherOverride[FIELD_SCRIPT_PARAMS] ?: KeystoreCipher.encryptString(encodeMap(scriptParams)),
             customIcon = customIcon,
             fallbackProviderId = fallbackProviderId,
             fallbackModel = fallbackModel,
