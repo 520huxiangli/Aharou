@@ -5,7 +5,9 @@ import com.aharou.core.config.ConfigSchema
 import com.aharou.core.config.ConfigValue
 import com.aharou.core.config.fields.ReadOnlyField
 import com.aharou.feature.im.domain.ImBotBridge
+import com.aharou.feature.im.domain.ImChannelDiagnostic
 import com.aharou.feature.im.domain.ImChannelState
+import com.aharou.feature.im.domain.WeixinIlinkClient
 import com.aharou.core.util.SecretMasker
 import javax.inject.Named
 import com.aharou.core.config.ConfigRisk
@@ -46,6 +48,7 @@ class ConfigImFields @Inject constructor(
     @Named("qq") private val qqBridge: ImBotBridge,
     @Named("dingtalk") private val dingTalkBridge: ImBotBridge,
     @Named("wecom") private val weComBridge: ImBotBridge,
+    private val weixinClient: WeixinIlinkClient,
 ) {
 
     fun registerInto(registry: ConfigRegistry) {
@@ -69,7 +72,13 @@ class ConfigImFields @Inject constructor(
             registry.register(ReadOnlyField("im.$id.error", "连接错误（$id）", "脱敏后的运行时错误，非错误状态为空。", ConfigSchema.Str()) {
                 ConfigValue.Str(SecretMasker.mask((bridge.state.value as? ImChannelState.Error)?.message.orEmpty()))
             })
+            registry.register(ReadOnlyField("im.$id.diagnostic", "最近操作诊断（$id）", "脱敏后的最近一次操作失败诊断，无诊断时为空。", ConfigSchema.Str()) {
+                ConfigValue.Str(formatDiagnostic(bridge.lastOperationDiagnostic))
+            })
         }
+        registry.register(ReadOnlyField("im.weixin.qr_diagnostic", "微信扫码诊断", "脱敏后的最近一次微信扫码登录失败诊断，无诊断时为空。", ConfigSchema.Str()) {
+            ConfigValue.Str(formatDiagnostic(weixinClient.lastQrDiagnostic))
+        })
         registry.register(
             DataStoreBoolField(
                 path = "im.telegram.enabled",
@@ -359,5 +368,10 @@ class ConfigImFields @Inject constructor(
                 setter = { weCom.setProxy(it) },
             ),
         )
+    }
+
+    private fun formatDiagnostic(diagnostic: ImChannelDiagnostic?): String {
+        val d = diagnostic ?: return ""
+        return "${d.referenceId} | ${d.stage.name} | ${d.kind.name} | ${SecretMasker.mask(d.reason)}"
     }
 }
