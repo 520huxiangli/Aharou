@@ -275,7 +275,7 @@
       "name": "Ubuntu",
       "version": "26.10",
       "description": "Ubuntu 26.10 (Stonking Stingray) base rootfs，非 LTS，官方支持至 2027-07",
-      "eol": "2027-07-01",
+      "eol": "2027-07-15",
       "sizeBytes": 36245313,
       "distro": "ubuntu",
       "path": "ubuntu-base/releases/26.10/release/ubuntu-base-26.10-base-{abi}.tar.gz",
@@ -312,11 +312,11 @@
     {
       "id": "debian-13",
       "name": "Debian",
-      "version": "13.7 (trixie)",
+      "version": "13.8 (trixie)",
       "description": "Debian 13 最新稳定版，Docker 官方镜像同源 rootfs（debuerreotype 构建）",
       "eol": "2030-06-30",
       "supportEnds": "2035-06-30",
-      "sizeBytes": 30331984,
+      "sizeBytes": 30323120,
       "distro": "debian",
       "path": "job/tianon/job/debuerreotype/job/{abi}/lastSuccessfulBuild/artifact/trixie/rootfs.tar.xz",
       "paths": {
