@@ -397,44 +397,6 @@ fun ChatDrawerContent(
         }
     }
 
-    pasteConflict?.let { (_, targetPath) ->
-        AlertDialog(
-            onDismissRequest = onCancelPasteOverwrite,
-            title = { Text(stringResource(R.string.file_browser_paste_conflict_title)) },
-            text = {
-                Text(
-                    stringResource(
-                        R.string.file_browser_paste_conflict_message,
-                        targetPath.substringAfterLast('/')
-                    )
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = onPasteOverwrite) { Text(stringResource(R.string.common_overwrite)) }
-            },
-            dismissButton = {
-                TextButton(onClick = onCancelPasteOverwrite) { Text(stringResource(R.string.common_cancel)) }
-            }
-        )
-    }
-
-    pendingDelete?.let { session ->
-        AlertDialog(
-            onDismissRequest = { pendingDelete = null },
-            title = { Text(stringResource(R.string.chat_delete_session)) },
-            text = { Text(stringResource(R.string.chat_delete_session_confirm, session.title)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    onDelete(session)
-                    pendingDelete = null
-                }) { Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) { Text(stringResource(R.string.common_cancel)) }
-            }
-        )
-    }
-
     menuSession?.let { session ->
         SessionActionSheet(
             session = session,
@@ -464,67 +426,39 @@ fun ChatDrawerContent(
         )
     }
 
-    if (showBatchDeleteConfirm) {
-        AlertDialog(
-            onDismissRequest = { showBatchDeleteConfirm = false },
-            title = { Text(stringResource(R.string.chat_batch_delete_title)) },
-            text = {
-                Text(stringResource(R.string.chat_batch_delete_confirm, selectedSessionIds.size))
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    showBatchDeleteConfirm = false
-                    val toDelete = selectedSessionIds.toSet()
-                    selectedSessionIds.clear()
-                    isSelectionMode = false
-                    if (onDeleteSessions != null) {
-                        onDeleteSessions(toDelete)
-                    } else {
-                        toDelete.forEach { sid: String ->
-                            sessions.firstOrNull { it.id == sid }?.let { onDelete(it) }
-                        }
-                    }
-                }) {
-                    Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showBatchDeleteConfirm = false }) {
-                    Text(stringResource(R.string.common_cancel))
+    ChatDrawerDialogs(
+        pasteConflict = pasteConflict,
+        onPasteOverwrite = onPasteOverwrite,
+        onCancelPasteOverwrite = onCancelPasteOverwrite,
+        pendingDelete = pendingDelete,
+        onConfirmDelete = { session ->
+            onDelete(session)
+            pendingDelete = null
+        },
+        onDismissDelete = { pendingDelete = null },
+        showBatchDeleteConfirm = showBatchDeleteConfirm,
+        selectedCount = selectedSessionIds.size,
+        onConfirmBatchDelete = {
+            showBatchDeleteConfirm = false
+            val toDelete = selectedSessionIds.toSet()
+            selectedSessionIds.clear()
+            isSelectionMode = false
+            if (onDeleteSessions != null) {
+                onDeleteSessions(toDelete)
+            } else {
+                toDelete.forEach { sid: String ->
+                    sessions.firstOrNull { it.id == sid }?.let { onDelete(it) }
                 }
             }
-        )
-    }
-
-    pendingRename?.let { session ->
-        var renameText by remember(session.id) { mutableStateOf(session.title) }
-        AlertDialog(
-            onDismissRequest = { pendingRename = null },
-            title = { Text(stringResource(R.string.chat_rename_session)) },
-            text = {
-                AppTextField(
-                    value = renameText,
-                    onValueChange = { renameText = it },
-                    singleLine = true,
-                    label = stringResource(R.string.chat_session_name),
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = dialogTextFieldColors()
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        onRename(session, renameText)
-                        pendingRename = null
-                    },
-                    enabled = renameText.isNotBlank() && renameText != session.title
-                ) { Text(stringResource(R.string.common_rename)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingRename = null }) { Text(stringResource(R.string.common_cancel)) }
-            }
-        )
-    }
+        },
+        onDismissBatchDelete = { showBatchDeleteConfirm = false },
+        pendingRename = pendingRename,
+        onConfirmRename = { session, renameText ->
+            onRename(session, renameText)
+            pendingRename = null
+        },
+        onDismissRename = { pendingRename = null }
+    )
 }
 
 /**
@@ -747,232 +681,6 @@ private fun SessionListContent(
     }
 }
 
-/** 搜索结果区：加载中 / 无结果 / 命中列表三态。 */
-@Composable
-private fun ChatSearchResults(
-    state: ChatSearchState,
-    onOpenHit: (ChatSearchHit) -> Unit
-) {
-    when {
-        state.hits.isEmpty() && state.loading -> {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(24.dp),
-                    strokeWidth = 2.dp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-        state.hits.isEmpty() -> {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    text = stringResource(R.string.chat_search_no_result),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = Spacing.md)
-                )
-            }
-        }
-        else -> {
-            LazyColumn(modifier = Modifier.fillMaxSize()) {
-                items(state.hits, key = { it.messageId }) { hit ->
-                    ChatSearchResultRow(
-                        hit = hit,
-                        query = state.query,
-                        onClick = { onOpenHit(hit) }
-                    )
-                    SettingsDivider()
-                }
-            }
-        }
-    }
-}
-
-/** 单条搜索结果行：会话标题 + 命中片段（关键词高亮），点击跳转并定位。 */
-@Composable
-private fun ChatSearchResultRow(
-    hit: ChatSearchHit,
-    query: String,
-    onClick: () -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = Spacing.lg, vertical = Spacing.sm)
-    ) {
-        Text(
-            text = hit.sessionTitle,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-        Spacer(Modifier.height(2.dp))
-        Text(
-            text = highlightSnippet(
-                snippet = hit.snippet,
-                query = query,
-                highlight = SpanStyle(
-                    color = MaterialTheme.colorScheme.primary,
-                    fontWeight = FontWeight.SemiBold
-                )
-            ),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurface,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis
-        )
-    }
-}
-
-/** 会话行尾的子代理展开开关：显示数量与箭头，自己消费点击，不触发整行选中。 */
-@Composable
-private fun SubAgentExpandToggle(
-    expanded: Boolean,
-    count: Int,
-    onToggle: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(Radius.pill))
-            .clickable(onClick = onToggle)
-            .padding(horizontal = Spacing.sm, vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = count.toString(),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Icon(
-            imageVector = if (expanded) FeatherIcons.ChevronDown else FeatherIcons.ChevronRight,
-            contentDescription = stringResource(
-                if (expanded) R.string.drawer_collapse_subagents else R.string.drawer_expand_subagents
-            ),
-            modifier = Modifier.size(16.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-    }
-}
-
-
-
-/**
- * 会话行长按弹出的功能菜单：置顶 / 重命名 / 导出 / 删除。底部 sheet 样式参照 git 分支的 RefActionSheet。
- */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun SessionActionSheet(
-    session: ChatSession,
-    onTogglePin: () -> Unit,
-    onRename: () -> Unit,
-    onExport: () -> Unit,
-    onBatchSelect: () -> Unit,
-    onDelete: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    val sheetState = rememberModalBottomSheetState()
-    AdaptiveModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = Spacing.xl)
-        ) {
-            Text(
-                text = session.title,
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .padding(horizontal = Spacing.lg)
-                    .padding(bottom = Spacing.md)
-            )
-            SheetActionRow(
-                icon = Icons.Outlined.PushPin,
-                label = stringResource(if (session.isPinned) R.string.chat_unpin_session else R.string.chat_pin_session),
-                tint = MaterialTheme.colorScheme.onSurface,
-                onClick = {
-                    onDismiss()
-                    onTogglePin()
-                }
-            )
-            SheetActionRow(
-                icon = FeatherIcons.Edit2,
-                label = stringResource(R.string.common_rename),
-                tint = MaterialTheme.colorScheme.onSurface,
-                onClick = {
-                    onDismiss()
-                    onRename()
-                }
-            )
-            SheetActionRow(
-                icon = FeatherIcons.Download,
-                label = stringResource(R.string.chat_export_session),
-                tint = MaterialTheme.colorScheme.onSurface,
-                onClick = {
-                    onDismiss()
-                    onExport()
-                }
-            )
-            SheetActionRow(
-                icon = FeatherIcons.CheckSquare,
-                label = stringResource(R.string.chat_batch_select),
-                tint = MaterialTheme.colorScheme.onSurface,
-                onClick = {
-                    onDismiss()
-                    onBatchSelect()
-                }
-            )
-            SheetActionRow(
-                icon = FeatherIcons.Trash2,
-                label = stringResource(R.string.common_delete),
-                tint = MaterialTheme.colorScheme.error,
-                onClick = {
-                    onDismiss()
-                    onDelete()
-                }
-            )
-        }
-    }
-}
-
-@Composable
-internal fun SheetActionRow(
-    icon: ImageVector,
-    label: String,
-    tint: Color,
-    onClick: () -> Unit
-) {
-    Surface(onClick = onClick, color = Color.Transparent) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = Spacing.lg, vertical = Spacing.md),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                modifier = Modifier.size(20.dp),
-                tint = tint
-            )
-            Spacer(Modifier.width(Spacing.lg))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.bodyLarge,
-                color = tint
-            )
-        }
-    }
-}
-
 /** 侧边栏会话分组：同一时间组（今天 / 昨天 / 7天内 / 30天内 / 月份）内的会话，按最后回复时间降序。 */
 internal data class SessionGroup(
     val groupKey: String,
@@ -1019,60 +727,5 @@ internal fun sessionGroupKey(updatedAt: Long, now: Long): String {
         days <= 7L -> "7d"
         days <= 30L -> "30d"
         else -> YearMonth.from(day).toString()
-    }
-}
-
-/**
- * 文件夹行：展开箭头 + 文件夹名 + 会话数。当前所在的文件夹用主色高亮，
- * 与 `ChatSessionRow` 的选中态呼应，让人一眼看出「现在在哪」。
- */
-@Composable
-private fun FolderHeader(
-    name: String,
-    sessionCount: Int,
-    isCurrent: Boolean,
-    expanded: Boolean,
-    onToggle: () -> Unit
-) {
-    val tint = if (isCurrent) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onToggle)
-            .padding(horizontal = Spacing.md, vertical = Spacing.sm),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(
-            imageVector = if (expanded) FeatherIcons.ChevronDown else FeatherIcons.ChevronRight,
-            contentDescription = null,
-            tint = tint,
-            modifier = Modifier.size(16.dp)
-        )
-        Spacer(Modifier.width(Spacing.xs))
-        Icon(
-            imageVector = FeatherIcons.Folder,
-            contentDescription = null,
-            tint = tint,
-            modifier = Modifier.size(16.dp)
-        )
-        Spacer(Modifier.width(Spacing.xs))
-        Text(
-            text = name,
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
-        Text(
-            text = sessionCount.toString(),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
     }
 }

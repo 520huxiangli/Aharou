@@ -3,13 +3,10 @@ package com.aharou.feature.plugin.runtime
 import com.aharou.feature.agent.domain.model.AgentImage
 import com.aharou.feature.agent.domain.model.AgentMessage
 import com.aharou.feature.agent.domain.provider.AIProvider
-import com.aharou.feature.agent.domain.provider.AIResponse
 import com.aharou.feature.agent.domain.provider.AIStreamChunk
-import com.aharou.feature.agent.domain.provider.AllKeysFailedException
+import com.aharou.feature.agent.domain.provider.AIResponse
 import com.aharou.feature.agent.domain.provider.ProviderInstanceFactory
-import com.aharou.feature.agent.domain.provider.StreamApiException
 import com.aharou.feature.agent.domain.tool.AgentTool
-import com.aharou.feature.agent.domain.tool.ToolCall
 import com.aharou.feature.agent.domain.tool.ToolRegistry
 import com.aharou.feature.agent.domain.workflow.ContextTokenEstimator
 import com.aharou.feature.plugin.domain.InstalledPlugin
@@ -42,7 +39,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -51,12 +47,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 
 /**
@@ -109,12 +101,6 @@ class PluginModelService internal constructor(
         scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     )
 
-    private data class ModelParams(
-        val reasoningEffort: String? = null,
-        val maxOutputTokens: Int? = null,
-        val temperature: Float? = null
-    )
-
     private data class InstallRevision(
         val version: String,
         val installRevision: String?,
@@ -130,7 +116,7 @@ class PluginModelService internal constructor(
         val model: String,
         val name: String?,
         val systemPrompt: String?,
-        val params: ModelParams,
+        val params: PluginModelParams,
         val createdAt: Long
     )
 
@@ -203,11 +189,11 @@ class PluginModelService internal constructor(
         val providerId = PluginHostPaths.requireString(params, "providerId").trim()
         val config = requireProvider(providerId)
         val modelIds = configuredModels(config)
-        val listed = modelIds.take(MAX_MODELS)
+        val listed = modelIds.take(PluginModelJsonCodec.MAX_MODELS)
         val metadata = modelMetadataService.resolveAll(config.id, config.type, listed)
         return buildJsonObject {
             put("providerId", config.id)
-            put("models", JsonArray(listed.map { id -> modelJson(metadata.getValue(id)) }))
+            put("models", JsonArray(listed.map { id -> PluginModelJsonCodec.modelJson(metadata.getValue(id)) }))
             if (modelIds.size > listed.size) put("truncated", true)
         }
     }
@@ -218,7 +204,7 @@ class PluginModelService internal constructor(
             ensureAccess(pluginId) to (pluginCloseRevisions[pluginId] ?: 0L)
         }
         val providerId = PluginHostPaths.requireString(params, "providerId").trim()
-        if (providerId.isEmpty()) throw paramInvalid("providerId is blank")
+        if (providerId.isEmpty()) throw PluginModelJsonCodec.paramInvalid("providerId is blank")
         if (PluginProviderIds.pluginIdOf(providerId) == pluginId) {
             throw PluginHostException(
                 "SELF_PROVIDER_FORBIDDEN",
@@ -227,17 +213,23 @@ class PluginModelService internal constructor(
         }
         val config = requireProvider(providerId)
         ensureProviderUsable(config)
-        val model = resolveModel(config, optionalString(params, "model"))
+        val model = resolveModel(config, PluginModelJsonCodec.optionalString(params, "model"))
         val metadata = modelMetadataService.resolve(config.id, config.type, model)
         ensureChatModel(metadata)
-        val systemPrompt = optionalString(params, "systemPrompt")?.also {
-            if (it.length > MAX_SYSTEM_PROMPT_CHARS) throw paramInvalid("systemPrompt too long")
+        val systemPrompt = PluginModelJsonCodec.optionalString(params, "systemPrompt")?.also {
+            if (it.length > PluginModelJsonCodec.MAX_SYSTEM_PROMPT_CHARS) {
+                throw PluginModelJsonCodec.paramInvalid("systemPrompt too long")
+            }
         }
-        val modelParams = parseParams(params["params"])
-        validateParams(modelParams, metadata)
-        val name = optionalString(params, "name")?.trim()
+        val modelParams = PluginModelJsonCodec.parseParams(params["params"])
+        PluginModelJsonCodec.validateParams(modelParams, metadata)
+        val name = PluginModelJsonCodec.optionalString(params, "name")?.trim()
             ?.takeIf { it.isNotEmpty() }
-            ?.also { if (it.length > MAX_HANDLE_NAME_CHARS) throw paramInvalid("name too long") }
+            ?.also {
+                if (it.length > PluginModelJsonCodec.MAX_HANDLE_NAME_CHARS) {
+                    throw PluginModelJsonCodec.paramInvalid("name too long")
+                }
+            }
         val handle = Handle(
             id = UUID.randomUUID().toString(),
             pluginId = pluginId,
@@ -275,7 +267,7 @@ class PluginModelService internal constructor(
     suspend fun start(pluginId: String, params: JsonObject, origin: String): JsonElement {
         ensureAccess(pluginId)
         cleanupStale()
-        if (params.toString().length > MAX_START_REQUEST_CHARS) {
+        if (params.toString().length > PluginModelJsonCodec.MAX_START_REQUEST_CHARS) {
             throw PluginHostException("REQUEST_TOO_LARGE", "start request is too large")
         }
         val handleId = PluginHostPaths.requireString(params, "handleId").trim()
@@ -287,22 +279,25 @@ class PluginModelService internal constructor(
             workspaceRoot = ::workspaceRoot,
             pluginId = pluginId
         )
-        val messages = parseMessages(params["messages"], hostPaths)
+        val messages = PluginModelJsonCodec.parseMessages(params["messages"], hostPaths)
         if (messages.all { it.textContent().isBlank() && it.imagesOf().isEmpty() }) {
-            throw paramInvalid("messages are empty")
+            throw PluginModelJsonCodec.paramInvalid("messages are empty")
         }
-        val tools = parseTools(params["tools"])
-        val systemPrompt = optionalString(params, "systemPrompt") ?: handle.systemPrompt
-        if (systemPrompt != null && systemPrompt.length > MAX_SYSTEM_PROMPT_CHARS) {
-            throw paramInvalid("systemPrompt too long")
+        val tools = PluginModelJsonCodec.parseTools(params["tools"], toolRegistry, gson)
+        val systemPrompt = PluginModelJsonCodec.optionalString(params, "systemPrompt") ?: handle.systemPrompt
+        if (systemPrompt != null && systemPrompt.length > PluginModelJsonCodec.MAX_SYSTEM_PROMPT_CHARS) {
+            throw PluginModelJsonCodec.paramInvalid("systemPrompt too long")
         }
-        val modelParams = mergeParams(handle.params, parseParams(params["params"]))
+        val modelParams = PluginModelJsonCodec.mergeParams(
+            handle.params,
+            PluginModelJsonCodec.parseParams(params["params"])
+        )
         val config = requireProvider(handle.providerId)
         ensureProviderUsable(config)
         val model = resolveModel(config, handle.model)
         val metadata = modelMetadataService.resolve(config.id, config.type, model)
         ensureChatModel(metadata)
-        validateParams(modelParams, metadata)
+        PluginModelJsonCodec.validateParams(modelParams, metadata)
         val estimated = ContextTokenEstimator.estimate(systemPrompt.orEmpty(), messages, tools)
         val budget = ModelContextPolicy.effectiveInputBudget(metadata)
         if (estimated >= budget) {
@@ -319,7 +314,7 @@ class PluginModelService internal constructor(
         }
         modelParams.maxOutputTokens?.let { requested ->
             provider.maxOutputTokens = requested.coerceAtMost(
-                metadata.outputTokens?.takeIf { it > 0 } ?: MAX_OUTPUT_TOKENS
+                metadata.outputTokens?.takeIf { it > 0 } ?: PluginModelJsonCodec.MAX_OUTPUT_TOKENS
             )
         }
         modelParams.temperature?.let { provider.temperature = it }
@@ -364,11 +359,11 @@ class PluginModelService internal constructor(
         val streamId = PluginHostPaths.requireString(params, "streamId").trim()
         val stream = streams[streamId]?.takeIf { it.pluginId == pluginId }
             ?: throw PluginHostException("STREAM_NOT_FOUND", "model stream not found: $streamId")
-        val cursor = optionalInt(params, "cursor") ?: 0
-        if (cursor < 0) throw paramInvalid("cursor must be >= 0")
-        val maxEvents = (optionalInt(params, "maxEvents") ?: DEFAULT_READ_EVENTS)
+        val cursor = PluginModelJsonCodec.optionalInt(params, "cursor") ?: 0
+        if (cursor < 0) throw PluginModelJsonCodec.paramInvalid("cursor must be >= 0")
+        val maxEvents = (PluginModelJsonCodec.optionalInt(params, "maxEvents") ?: DEFAULT_READ_EVENTS)
             .coerceIn(1, MAX_READ_EVENTS)
-        val waitMs = (optionalLong(params, "waitMs") ?: DEFAULT_READ_WAIT_MS)
+        val waitMs = (PluginModelJsonCodec.optionalLong(params, "waitMs") ?: DEFAULT_READ_WAIT_MS)
             .coerceIn(MIN_READ_WAIT_MS, MAX_READ_WAIT_MS)
         return stream.readLock.withLock {
             val deadline = System.currentTimeMillis() + waitMs
@@ -420,7 +415,7 @@ class PluginModelService internal constructor(
         systemPrompt: String,
         messages: List<AgentMessage>,
         tools: List<AgentTool>,
-        params: ModelParams,
+        params: PluginModelParams,
         secretValues: List<String>
     ) {
         val startedAt = System.currentTimeMillis()
@@ -438,7 +433,7 @@ class PluginModelService internal constructor(
             var offset = 0
             while (offset < text.length) {
                 val end = minOf(offset + MAX_TEXT_EVENT_CHARS, text.length)
-                emit(stream, textEvent(type, text.substring(offset, end)))
+                emit(stream, PluginModelJsonCodec.textEvent(type, text.substring(offset, end)))
                 offset = end
             }
         }
@@ -485,7 +480,7 @@ class PluginModelService internal constructor(
                                 }
                                 is AIStreamChunk.Retrying -> {
                                     flushDelta()
-                                    emit(stream, retryEvent(chunk))
+                                    emit(stream, PluginModelJsonCodec.retryEvent(chunk))
                                 }
                                 is AIStreamChunk.KeySwitched -> {
                                     flushDelta()
@@ -525,7 +520,7 @@ class PluginModelService internal constructor(
                 stream.done = true
                 stream.status = "error"
                 stream.doneAt = System.currentTimeMillis()
-                stream.error = errorJson(
+                stream.error = PluginModelJsonCodec.errorJson(
                     "STREAM_BUFFER_OVERFLOW",
                     "stream buffer overflow; read the stream more frequently"
                 )
@@ -576,7 +571,7 @@ class PluginModelService internal constructor(
     }
 
     private fun finishSuccess(stream: Stream, response: AIResponse, durationMs: Long) {
-        val final = responseJson(response, durationMs)
+        val final = PluginModelJsonCodec.responseJson(response, durationMs)
         synchronized(stream.bufferLock) {
             if (stream.done) return
             stream.done = true
@@ -603,13 +598,15 @@ class PluginModelService internal constructor(
         partial: String,
         secretValues: List<String>
     ) {
-        val (code, message) = mapError(error)
+        val (code, message) = PluginModelJsonCodec.mapError(error)
         val payload = buildJsonObject {
             put("code", code)
-            put("message", sanitizeMessage(message, secretValues))
+            put("message", PluginModelJsonCodec.sanitizeMessage(message, secretValues))
             if (partial.isNotBlank()) {
-                put("partialContent", partial.take(MAX_ERROR_PARTIAL_CHARS))
-                if (partial.length > MAX_ERROR_PARTIAL_CHARS) put("partialContentTruncated", true)
+                put("partialContent", partial.take(PluginModelJsonCodec.MAX_ERROR_PARTIAL_CHARS))
+                if (partial.length > PluginModelJsonCodec.MAX_ERROR_PARTIAL_CHARS) {
+                    put("partialContentTruncated", true)
+                }
             }
         }
         synchronized(stream.bufferLock) {
@@ -714,26 +711,6 @@ class PluginModelService internal constructor(
         }
     }
 
-    private fun validateParams(params: ModelParams, metadata: ModelMetadata) {
-        params.maxOutputTokens?.let {
-            if (it <= 0 || it > MAX_OUTPUT_TOKENS) {
-                throw paramInvalid("maxOutputTokens must be in 1..$MAX_OUTPUT_TOKENS")
-            }
-        }
-        if (params.temperature != null && !metadata.supportsCustomTemperature) {
-            throw PluginHostException(
-                "PARAM_UNSUPPORTED",
-                "model does not accept custom temperature: ${metadata.id}"
-            )
-        }
-    }
-
-    private fun mergeParams(base: ModelParams, overrideParams: ModelParams): ModelParams = ModelParams(
-        reasoningEffort = overrideParams.reasoningEffort ?: base.reasoningEffort,
-        maxOutputTokens = overrideParams.maxOutputTokens ?: base.maxOutputTokens,
-        temperature = overrideParams.temperature ?: base.temperature
-    )
-
     private fun enforceHandleLimit(pluginId: String) {
         cleanupStale()
         if (handles.values.count { it.pluginId == pluginId } >= MAX_HANDLES_PER_PLUGIN) {
@@ -751,176 +728,6 @@ class PluginModelService internal constructor(
         }
         if (active >= MAX_STREAMS_TOTAL) {
             throw PluginHostException("STREAM_LIMIT", "too many active model streams")
-        }
-    }
-
-    private fun parseMessages(raw: JsonElement?, hostPaths: PluginHostPaths): List<AgentMessage> {
-        val array = raw as? JsonArray
-            ?: throw paramInvalid("messages must be an array")
-        if (array.isEmpty()) throw paramInvalid("messages must not be empty")
-        if (array.size > MAX_MESSAGES) throw paramInvalid("too many messages")
-        val images = PluginModelImageCodec(hostPaths)
-        val toolCallIds = mutableSetOf<String>()
-        var totalChars = 0
-        return array.mapIndexed { index, element ->
-            val item = element as? JsonObject
-                ?: throw paramInvalid("messages[$index] must be an object")
-            val role = (item["role"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-                ?.trim()?.lowercase(Locale.ROOT)
-                ?: throw paramInvalid("messages[$index].role is required")
-            val content = (item["content"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-                ?: throw paramInvalid("messages[$index].content is required")
-            if (content.length > MAX_MESSAGE_CHARS) {
-                throw paramInvalid("messages[$index].content too long")
-            }
-            totalChars += content.length
-            if (totalChars > MAX_MESSAGES_CHARS) throw paramInvalid("messages too large")
-            when (role) {
-                "user" -> AgentMessage.UserMessage(
-                    content = content,
-                    images = images.parse(item["images"], index)
-                )
-                "assistant" -> {
-                    val toolCalls = parseToolCalls(item["toolCalls"], index)
-                    val reasoning = optionalString(item, "reasoning") ?: ""
-                    if (reasoning.length > MAX_REASONING_CHARS) {
-                        throw paramInvalid("messages[$index].reasoning too long")
-                    }
-                    val providerState = parseProviderState(item["providerState"], index)
-                    toolCalls.forEach { toolCallIds += it.id }
-                    AgentMessage.AssistantMessage(
-                        content = content,
-                        toolCalls = toolCalls,
-                        reasoning = reasoning,
-                        signature = providerState.signature,
-                        thinkingBlocksJson = providerState.thinkingBlocksJson
-                    )
-                }
-                "tool" -> {
-                    val toolCallId = (item["toolCallId"] as? JsonPrimitive)
-                        ?.takeIf { it.isString }?.content?.trim()
-                        ?.takeIf { it.isNotEmpty() }
-                        ?: throw paramInvalid("messages[$index].toolCallId is required")
-                    if (toolCallId !in toolCallIds) {
-                        throw paramInvalid(
-                            "messages[$index].toolCallId does not match a preceding assistant toolCalls"
-                        )
-                    }
-                    val name = (item["name"] as? JsonPrimitive)
-                        ?.takeIf { it.isString }?.content?.trim()
-                        ?.takeIf { it.isNotEmpty() }
-                        ?: throw paramInvalid("messages[$index].name is required")
-                    AgentMessage.ToolResultMessage(
-                        id = toolCallId,
-                        toolName = name,
-                        result = content,
-                        images = images.parse(item["images"], index)
-                    )
-                }
-                else -> throw paramInvalid("messages[$index].role must be user, assistant or tool")
-            }
-        }
-    }
-
-    private fun parseToolCalls(raw: JsonElement?, messageIndex: Int): List<ToolCall> {
-        if (raw == null || raw is JsonNull) return emptyList()
-        val array = raw as? JsonArray
-            ?: throw paramInvalid("messages[$messageIndex].toolCalls must be an array")
-        if (array.size > MAX_TOOL_CALLS) {
-            throw paramInvalid("messages[$messageIndex].toolCalls has too many entries")
-        }
-        var totalArgs = 0
-        return array.mapIndexed { callIndex, element ->
-            val label = "messages[$messageIndex].toolCalls[$callIndex]"
-            val item = element as? JsonObject ?: throw paramInvalid("$label must be an object")
-            val id = (item["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
-                ?.takeIf { it.isNotEmpty() }
-                ?: throw paramInvalid("$label.id is required")
-            val name = (item["name"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
-                ?.takeIf { it.isNotEmpty() }
-                ?: throw paramInvalid("$label.name is required")
-            val arguments = item["arguments"] as? JsonObject
-                ?: throw paramInvalid("$label.arguments must be an object")
-            totalArgs += arguments.toString().length
-            if (totalArgs > MAX_TOOL_CALL_ARGS_CHARS) throw paramInvalid("$label.arguments too large")
-            ToolCall(id = id, name = name, arguments = arguments)
-        }
-    }
-
-    private class ProviderState(val signature: String, val thinkingBlocksJson: String)
-
-    private fun parseProviderState(raw: JsonElement?, messageIndex: Int): ProviderState {
-        if (raw == null || raw is JsonNull) return ProviderState("", "")
-        val item = raw as? JsonObject
-            ?: throw paramInvalid("messages[$messageIndex].providerState must be an object")
-        val signature = optionalString(item, "signature") ?: ""
-        val thinkingBlocksJson = optionalString(item, "thinkingBlocksJson") ?: ""
-        if (signature.length + thinkingBlocksJson.length > MAX_PROVIDER_STATE_CHARS) {
-            throw paramInvalid("messages[$messageIndex].providerState too long")
-        }
-        return ProviderState(signature, thinkingBlocksJson)
-    }
-
-    private fun parseTools(raw: JsonElement?): List<AgentTool> {
-        if (raw == null || raw is JsonNull) return emptyList()
-        val array = raw as? JsonArray ?: throw paramInvalid("tools must be an array")
-        if (array.size > MAX_TOOLS) throw paramInvalid("too many tools")
-        val names = mutableSetOf<String>()
-        var totalSchemaChars = 0
-        return array.mapIndexed { index, element ->
-            val item = element as? JsonObject ?: throw paramInvalid("tools[$index] must be an object")
-            val type = (item["type"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-                ?.trim()?.lowercase(Locale.ROOT)
-                ?: throw paramInvalid("tools[$index].type is required")
-            val name = (item["name"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
-                ?.takeIf { it.isNotEmpty() }
-                ?: throw paramInvalid("tools[$index].name is required")
-            if (!names.add(name)) throw paramInvalid("duplicate tool name: $name")
-            when (type) {
-                "app" -> {
-                    if (name.startsWith(PLUGIN_TOOL_PREFIX)) {
-                        throw PluginHostException(
-                            "TOOL_NOT_ALLOWED",
-                            "plugin tools cannot be referenced: $name"
-                        )
-                    }
-                    val tool = toolRegistry.getTool(name)
-                        ?: throw PluginHostException("TOOL_NOT_FOUND", "tool not found: $name")
-                    totalSchemaChars += gson.toJson(tool.toJsonSchema()).length
-                    if (totalSchemaChars > MAX_TOOL_SCHEMAS_CHARS) {
-                        throw paramInvalid("tool schemas are too large")
-                    }
-                    tool
-                }
-                "custom" -> {
-                    if (!CUSTOM_TOOL_NAME_REGEX.matches(name)) {
-                        throw paramInvalid("tools[$index].name is invalid")
-                    }
-                    val description = optionalString(item, "description")?.trim() ?: ""
-                    if (description.length > MAX_CUSTOM_TOOL_DESCRIPTION_CHARS) {
-                        throw paramInvalid("tools[$index].description too long")
-                    }
-                    val inputSchema = when (val schema = item["inputSchema"]) {
-                        null, is JsonNull -> EMPTY_TOOL_SCHEMA
-                        is JsonObject -> schema
-                        else -> throw paramInvalid("tools[$index].inputSchema must be an object")
-                    }
-                    val schemaChars = inputSchema.toString().length
-                    if (schemaChars > MAX_TOOL_SCHEMA_CHARS) {
-                        throw paramInvalid("tools[$index].inputSchema too large")
-                    }
-                    totalSchemaChars += schemaChars
-                    if (totalSchemaChars > MAX_TOOL_SCHEMAS_CHARS) {
-                        throw paramInvalid("tool schemas are too large")
-                    }
-                    PluginModelToolDefinition(
-                        name = name,
-                        description = description,
-                        inputSchema = inputSchema
-                    )
-                }
-                else -> throw paramInvalid("tools[$index].type must be app or custom")
-            }
         }
     }
 
@@ -944,211 +751,16 @@ class PluginModelService internal constructor(
             homeResolver.home().trimEnd('/') + "/workspace"
         }
 
-    private fun parseParams(raw: JsonElement?): ModelParams {
-        if (raw == null || raw is JsonNull) return ModelParams()
-        val obj = raw as? JsonObject ?: throw paramInvalid("params must be an object")
-        val reasoningEffort = optionalString(obj, "reasoningEffort")?.trim()
-            ?.takeIf { it.isNotEmpty() }
-            ?.also { if (it.length > MAX_REASONING_EFFORT_CHARS) throw paramInvalid("reasoningEffort too long") }
-        val maxOutputTokens = optionalInt(obj, "maxOutputTokens")
-        val temperature = optionalDouble(obj, "temperature")?.also {
-            if (it < 0.0 || it > 2.0) throw paramInvalid("temperature must be in 0..2")
-        }?.toFloat()
-        return ModelParams(
-            reasoningEffort = reasoningEffort,
-            maxOutputTokens = maxOutputTokens,
-            temperature = temperature
-        )
-    }
-
-    private fun modelJson(metadata: ModelMetadata): JsonObject = buildJsonObject {
-        put("id", metadata.id)
-        put("displayName", metadata.displayName)
-        put("contextTokens", metadata.contextTokens)
-        put("inputTokens", metadata.inputTokens)
-        put("outputTokens", metadata.outputTokens)
-        put("supportsTools", metadata.supportsTools)
-        put("supportsVision", metadata.supportsVision)
-        put("supportsReasoning", metadata.supportsReasoning)
-        put("supportsCustomTemperature", metadata.supportsCustomTemperature)
-        put("supportsImageOutput", metadata.supportsImageOutput)
-        put("modelType", metadata.modelType.name.lowercase(Locale.ROOT))
-        metadata.reasoningEffortOptions?.takeIf { it.isNotEmpty() }?.let { levels ->
-            put("reasoningLevels", JsonArray(levels.map { JsonPrimitive(it) }))
-        }
-        metadata.inputCostUsdPerM?.let { put("inputCostUsdPerM", it) }
-        metadata.outputCostUsdPerM?.let { put("outputCostUsdPerM", it) }
-        metadata.cacheReadCostUsdPerM?.let { put("cacheReadCostUsdPerM", it) }
-        metadata.cacheWriteCostUsdPerM?.let { put("cacheWriteCostUsdPerM", it) }
-        put("source", metadata.source.name.lowercase(Locale.ROOT))
-    }
-
     private fun handleJson(handle: Handle): JsonObject = buildJsonObject {
         put("id", handle.id)
         put("providerId", handle.providerId)
         put("model", handle.model)
         handle.name?.let { put("name", it) }
-        put("params", paramsJson(handle.params))
+        put("params", PluginModelJsonCodec.paramsJson(handle.params))
         put("createdAt", handle.createdAt)
     }
 
-    private fun paramsJson(params: ModelParams): JsonObject = buildJsonObject {
-        params.reasoningEffort?.let { put("reasoningEffort", it) }
-        params.maxOutputTokens?.let { put("maxOutputTokens", it) }
-        params.temperature?.let { put("temperature", it) }
-    }
-
-    private fun textEvent(type: String, text: String): JsonObject = buildJsonObject {
-        put("type", type)
-        put("text", text)
-    }
-
-    private fun retryEvent(chunk: AIStreamChunk.Retrying): JsonObject = buildJsonObject {
-        put("type", "retry")
-        put("attempt", chunk.attempt)
-        put("maxRetries", chunk.maxRetries)
-        put("error", buildJsonObject {
-            put("code", chunk.error.kind.name.lowercase(Locale.ROOT))
-            chunk.error.statusCode?.let { put("statusCode", it) }
-        })
-    }
-
-    private fun responseJson(response: AIResponse, durationMs: Long): JsonObject = buildJsonObject {
-        val content = response.content
-        put("content", content.take(MAX_FINAL_CONTENT_CHARS))
-        if (content.length > MAX_FINAL_CONTENT_CHARS) put("contentTruncated", true)
-        response.reasoning?.takeIf { it.isNotBlank() }?.let { reasoning ->
-            put("reasoning", reasoning.take(MAX_FINAL_REASONING_CHARS))
-            if (reasoning.length > MAX_FINAL_REASONING_CHARS) put("reasoningTruncated", true)
-        }
-        if (response.toolCalls.isNotEmpty()) {
-            var totalArgs = 0
-            var toolCallsTruncated = response.toolCalls.size > MAX_FINAL_TOOL_CALLS
-            val calls = response.toolCalls.take(MAX_FINAL_TOOL_CALLS).mapNotNull { call ->
-                val arguments = JsonObject(call.arguments)
-                val encoded = arguments.toString()
-                if (totalArgs + encoded.length > MAX_FINAL_TOOL_ARGS_TOTAL_CHARS) {
-                    toolCallsTruncated = true
-                    return@mapNotNull null
-                }
-                totalArgs += encoded.length
-                buildJsonObject {
-                    put("id", call.id)
-                    put("name", call.name)
-                    if (encoded.length <= MAX_TOOL_ARGS_CHARS) {
-                        put("arguments", arguments)
-                    } else {
-                        put("arguments", encoded.take(MAX_TOOL_ARGS_CHARS))
-                        put("argumentsTruncated", true)
-                    }
-                }
-            }
-            put("toolCalls", JsonArray(calls))
-            if (toolCallsTruncated) put("toolCallsTruncated", true)
-        }
-        response.stopReason?.let { put("stopReason", it) }
-        response.stopDetail?.let { put("stopDetail", it.take(MAX_STOP_DETAIL_CHARS)) }
-        val providerState = buildJsonObject {
-            response.signature?.takeIf { it.isNotEmpty() }?.let { put("signature", it) }
-            response.thinkingBlocksJson?.takeIf { it.isNotEmpty() }
-                ?.let { put("thinkingBlocksJson", it) }
-        }
-        if (providerState.isNotEmpty()) put("providerState", providerState)
-        if (response.images.isNotEmpty()) put("imageCount", response.images.size)
-        val images = PluginModelImageCodec.encodeOutput(response.images)
-        if (images.array.isNotEmpty()) put("images", images.array)
-        if (images.truncated) put("imagesTruncated", true)
-        put("usage", buildJsonObject {
-            put("input", response.inputTokens)
-            put("output", response.outputTokens)
-            put("cachedInput", response.cachedInputTokens)
-            put("cacheCreation", response.cacheCreationTokens)
-        })
-        put("durationMs", durationMs)
-    }
-
-    private fun mapError(error: Throwable): Pair<String, String> = when (error) {
-        is PluginHostException -> error.code to error.message
-        is AllKeysFailedException -> "ALL_KEYS_FAILED" to (error.message ?: "all keys failed")
-        is StreamApiException -> "MODEL_ERROR" to (error.message ?: "model request failed")
-        else -> "MODEL_ERROR" to (error.message ?: error.javaClass.simpleName)
-    }
-
-    private fun sanitizeMessage(message: String, secretValues: List<String>): String {
-        var result = message
-        secretValues.filter { it.isNotBlank() }.forEach { secret ->
-            result = result.replace(secret, "***")
-        }
-        result = result.filterNot { it.isISOControl() && it != '\n' }
-        return result.take(MAX_ERROR_MESSAGE_CHARS)
-    }
-
-    private fun errorJson(code: String, message: String): JsonObject = buildJsonObject {
-        put("code", code)
-        put("message", message.take(MAX_ERROR_MESSAGE_CHARS))
-    }
-
-    private fun optionalString(params: JsonObject, key: String): String? {
-        val raw = params[key] ?: return null
-        if (raw is JsonNull) return null
-        return (raw as? JsonPrimitive)?.takeIf { it.isString }?.content
-            ?: throw paramInvalid("$key must be a string")
-    }
-
-    private fun optionalInt(params: JsonObject, key: String): Int? {
-        val raw = params[key] ?: return null
-        if (raw is JsonNull) return null
-        val value = (raw as? JsonPrimitive)?.longOrNull
-            ?: throw paramInvalid("$key must be a number")
-        if (value < Int.MIN_VALUE || value > Int.MAX_VALUE) {
-            throw paramInvalid("$key is out of range")
-        }
-        return value.toInt()
-    }
-
-    private fun optionalLong(params: JsonObject, key: String): Long? {
-        val raw = params[key] ?: return null
-        if (raw is JsonNull) return null
-        return (raw as? JsonPrimitive)?.longOrNull
-            ?: throw paramInvalid("$key must be a number")
-    }
-
-    private fun optionalDouble(params: JsonObject, key: String): Double? {
-        val raw = params[key] ?: return null
-        if (raw is JsonNull) return null
-        return (raw as? JsonPrimitive)?.doubleOrNull
-            ?: throw paramInvalid("$key must be a number")
-    }
-
-    private fun paramInvalid(message: String): PluginHostException =
-        PluginHostException("PARAM_INVALID", message)
-
     private companion object {
-        const val MAX_MODELS = 500
-        const val MAX_MESSAGES = 200
-        const val MAX_MESSAGE_CHARS = 128 * 1024
-        const val MAX_MESSAGES_CHARS = 512 * 1024
-        const val MAX_TOOL_CALLS = 32
-        const val MAX_TOOL_CALL_ARGS_CHARS = 64 * 1024
-        const val MAX_REASONING_CHARS = 64 * 1024
-        const val MAX_PROVIDER_STATE_CHARS = 256 * 1024
-        const val MAX_TOOLS = 64
-        const val MAX_START_REQUEST_CHARS = 3 * 1024 * 1024
-        const val MAX_CUSTOM_TOOL_DESCRIPTION_CHARS = 600
-        const val MAX_TOOL_SCHEMA_CHARS = 64 * 1024
-        const val MAX_TOOL_SCHEMAS_CHARS = 256 * 1024
-        const val PLUGIN_TOOL_PREFIX = "plugin__"
-        val CUSTOM_TOOL_NAME_REGEX = Regex("^[A-Za-z0-9_-]{1,64}$")
-        val EMPTY_TOOL_SCHEMA = JsonObject(
-            mapOf(
-                "type" to JsonPrimitive("object"),
-                "properties" to JsonObject(emptyMap())
-            )
-        )
-        const val MAX_SYSTEM_PROMPT_CHARS = 64 * 1024
-        const val MAX_HANDLE_NAME_CHARS = 64
-        const val MAX_REASONING_EFFORT_CHARS = 32
-        const val MAX_OUTPUT_TOKENS = 65_536
         const val MAX_HANDLES_PER_PLUGIN = 16
         const val MAX_HANDLES_TOTAL = 128
         const val MAX_STREAMS_PER_PLUGIN = 8
@@ -1165,14 +777,6 @@ class PluginModelService internal constructor(
         const val DELTA_FLUSH_INTERVAL_MS = 50L
         const val MAX_BUFFERED_EVENTS = 1_024
         const val MAX_BUFFERED_CHARS = 2L * 1024 * 1024
-        const val MAX_FINAL_CONTENT_CHARS = 256 * 1024
-        const val MAX_FINAL_REASONING_CHARS = 64 * 1024
-        const val MAX_FINAL_TOOL_CALLS = 32
-        const val MAX_TOOL_ARGS_CHARS = 64 * 1024
-        const val MAX_FINAL_TOOL_ARGS_TOTAL_CHARS = 256 * 1024
-        const val MAX_STOP_DETAIL_CHARS = 4_000
-        const val MAX_ERROR_MESSAGE_CHARS = 4_000
-        const val MAX_ERROR_PARTIAL_CHARS = 32 * 1024
 
         const val STREAM_IDLE_MS = 5 * 60_000L
         const val DONE_TTL_MS = 5 * 60_000L
