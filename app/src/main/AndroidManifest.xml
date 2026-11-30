@@ -110,7 +110,7 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode|fontScale|density"
             android:launchMode="singleTask"
             android:theme="@style/Theme.AICode.Splash"
             android:windowSoftInputMode="adjustResize">

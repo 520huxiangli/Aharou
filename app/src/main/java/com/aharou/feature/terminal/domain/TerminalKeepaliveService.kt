@@ -68,6 +68,8 @@ class TerminalKeepaliveService : Service() {
     }
 
     override fun onDestroy() {
+        foregroundStarted = false
+        lastForegroundText = null
         serviceScope.cancel()
         releaseWifiLocks()
         keepaliveStatus.markStopped()
@@ -136,6 +138,8 @@ class TerminalKeepaliveService : Service() {
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
         FileLogger.w(TAG, "Foreground service timed out (type=$fgsType), stopping")
+        foregroundStarted = false
+        lastForegroundText = null
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf(startId)
     }
@@ -161,6 +165,13 @@ class TerminalKeepaliveService : Service() {
         .distinct()
         .joinToString("、")
 
+    /**
+     * 进前台时保持静默刷新：已处于前台且通知文案没变时不重复调用 startForeground，
+     * 防止每次切回 App 或新会话触发保活时反复弹通知提醒；同时带上 setOnlyAlertOnce(true)。
+     */
+    private var lastForegroundText: String? = null
+    private var foregroundStarted = false
+
     private fun ensureForeground() {
         val label = workspaceLabel()
         val text = when {
@@ -171,6 +182,10 @@ class TerminalKeepaliveService : Service() {
                 getString(R.string.notification_keepalive_running_sessions, sessionCount) +
                     if (label.isBlank()) "" else " · $label"
             else -> getString(R.string.notification_keepalive_enabled)
+        }
+        if (foregroundStarted && text == lastForegroundText && keepaliveStatus.running.value) {
+            acquireWifiLocks()
+            return
         }
         val openAppIntent = PendingIntent.getActivity(
             this,
@@ -186,6 +201,7 @@ class TerminalKeepaliveService : Service() {
             .setContentText(text)
             .setContentIntent(openAppIntent)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFERRED)
             .build()
@@ -198,6 +214,8 @@ class TerminalKeepaliveService : Service() {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             )
         }.onSuccess {
+            lastForegroundText = text
+            foregroundStarted = true
             acquireWifiLocks()
             keepaliveStatus.markRunning()
         }
