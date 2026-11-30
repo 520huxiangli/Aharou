@@ -67,9 +67,9 @@ class ImChannelCapabilitiesTest {
     }
 
     @Test
-    fun weixin_onlySupportsMedia() {
-        assertEquals("微信用 iLink 不能改消息也不能带按钮，实际是 ${weixin.capabilities}",
-            mediaOnly, weixin.capabilities)
+    fun weixin_onlySupportsAttachmentDownload() {
+        assertEquals("微信用 iLink 不能改消息、带按钮或发媒体，实际是 ${weixin.capabilities}",
+            ImChannelCapabilities(downloadAttachment = true), weixin.capabilities)
     }
 
     @Test

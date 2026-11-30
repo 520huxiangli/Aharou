@@ -3150,7 +3150,8 @@
     <string name="im_cmd_status">세션 %1$s · 모델 %2$s · %3$s</string>
     <string name="im_cmd_status_busy">처리 중</string>
     <string name="im_cmd_status_idle">대기 중</string>
-    <string name="im_cmd_stop_unavailable">이 채널에서는 아직 실행 중인 작업을 중지할 수 없어요. 잠시 후 다시 시도해 주세요.</string>
+    <string name="im_cmd_stop_requested">현재 단계가 끝난 후 작업을 중지합니다.</string>
+    <string name="im_cmd_stop_idle">현재 실행 중인 작업이 없습니다.</string>
     <string name="im_telegram_service_channel">Telegram 봇</string>
     <string name="im_weixin_service_title">WeChat 봇</string>
     <string name="im_weixin_service_running">WeChat에 연결하는 중…</string>

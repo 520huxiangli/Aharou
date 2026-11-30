@@ -4,6 +4,8 @@ import android.app.Application
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.aharou.R
+import com.aharou.feature.agent.domain.notification.AgentNotificationCenter
+import com.aharou.feature.agent.domain.notification.AgentNotificationKind
 import com.aharou.feature.agent.domain.permission.PermissionChoice
 import com.aharou.feature.agent.domain.runner.AgentTurnRequest
 import com.aharou.feature.agent.domain.runner.AgentTurnRunner
@@ -112,9 +114,13 @@ class ImBotBridgeTest {
         val runner = mockk<AgentTurnRunner>()
         val sessions = mockk<SessionUseCase>()
         val owners = mockk<ImOwnerStore>()
+        val notifications = AgentNotificationCenter()
         val calls = CopyOnWriteArrayList<AgentTurnRequest>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val bridge = ImBotBridge(id, client, settings, runner, sessions, permissions, context, owners)
+        val bridge = ImBotBridge(
+            id, client, settings, runner, sessions, permissions, context, owners,
+            agentNotificationCenter = notifications
+        )
         var turn: suspend (AgentTurnRequest) -> Unit = { }
         init {
             coEvery { owners.owners(any()) } returns setOf("chat", "other")
@@ -472,6 +478,48 @@ class ImBotBridgeTest {
             until { f.settings.saved == "3" }
             assertEquals(listOf("first", "second"), f.calls.map { it.bodyText() })
         } finally { f.stop() }
+    }
+
+    @Test fun `slash stop enqueues soft interrupt for active turn and reports idle otherwise`(): Unit = runBlocking {
+        val f = Fixture()
+        val running = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        f.turn = {
+            running.complete(Unit)
+            finish.await()
+        }
+        try {
+            f.start()
+            f.push(message(1, "/stop"))
+            until { f.client.sent.any { it.second == context.getString(R.string.im_cmd_stop_idle) } }
+            assertTrue(f.notifications.peek("im-qq-chat").isEmpty())
+
+            f.push(message(2, "long task"))
+            withTimeout(5_000) { running.await() }
+            f.push(message(3, "/stop"))
+            until { f.client.sent.any { it.second == context.getString(R.string.im_cmd_stop_requested) } }
+            val items = f.notifications.peek("im-qq-chat")
+            assertEquals(1, items.size)
+            assertEquals(AgentNotificationKind.USER_INTERRUPT, items.single().kind)
+            finish.complete(Unit)
+            until { f.settings.saved == "4" }
+        } finally {
+            finish.complete(Unit)
+            f.stop()
+        }
+    }
+
+    @Test fun `send and attachment failures record operation diagnostic`(): Unit = runBlocking {
+        val f = Fixture()
+        f.client.failAllSends = true
+        try {
+            f.start()
+            f.push(message(1, "body", attachments = listOf(attachment("bad.bin"))))
+            until { f.settings.saved == "2" }
+            assertEquals(ImStage.SEND, f.bridge.lastOperationDiagnostic?.stage)
+        } finally {
+            f.stop()
+        }
     }
 
     @Test fun telegramInboxSurvivesReopenAndSeparatesAccounts() {

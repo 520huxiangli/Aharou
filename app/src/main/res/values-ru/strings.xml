@@ -3150,7 +3150,8 @@
     <string name="im_cmd_status">Сессия %1$s · Модель %2$s · %3$s</string>
     <string name="im_cmd_status_busy">обработка</string>
     <string name="im_cmd_status_idle">свободна</string>
-    <string name="im_cmd_stop_unavailable">В этом канале пока нельзя остановить выполняющуюся задачу — попробуйте позже.</string>
+    <string name="im_cmd_stop_requested">Текущая задача будет остановлена после завершения этого шага.</string>
+    <string name="im_cmd_stop_idle">Сейчас нет выполняющихся задач.</string>
     <string name="im_telegram_service_channel">Бот Telegram</string>
     <string name="im_weixin_service_title">Бот WeChat</string>
     <string name="im_weixin_service_running">Подключение к WeChat…</string>

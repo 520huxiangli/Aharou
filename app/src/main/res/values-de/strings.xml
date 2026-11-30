@@ -3150,7 +3150,8 @@
     <string name="im_cmd_status">Sitzung %1$s · Modell %2$s · %3$s</string>
     <string name="im_cmd_status_busy">In Bearbeitung</string>
     <string name="im_cmd_status_idle">Leerlauf</string>
-    <string name="im_cmd_stop_unavailable">Die laufende Aufgabe kann über diesen Kanal noch nicht gestoppt werden – versuchen Sie es später erneut.</string>
+    <string name="im_cmd_stop_requested">Die aktuelle Aufgabe wird nach Abschluss dieses Schritts angehalten.</string>
+    <string name="im_cmd_stop_idle">Derzeit wird keine Aufgabe ausgeführt.</string>
     <string name="im_telegram_service_channel">Telegram-Bot</string>
     <string name="im_weixin_service_title">WeChat-Bot</string>
     <string name="im_weixin_service_running">Verbindung zu WeChat wird hergestellt…</string>

@@ -1,6 +1,7 @@
 package com.aharou.feature.im.di
 
 import android.content.Context
+import com.aharou.feature.agent.domain.notification.AgentNotificationCenter
 import com.aharou.feature.agent.domain.runner.AgentTurnRunner
 import com.aharou.feature.agent.domain.session.SessionUseCase
 import com.aharou.feature.agent.domain.tool.ToolPermissionManager
@@ -51,10 +52,12 @@ object ImBridgeModule {
         sessionUseCase: SessionUseCase,
         permissions: ToolPermissionManager,
         workspaceResolver: ImWorkspaceResolver,
+        notificationCenter: AgentNotificationCenter,
         @ApplicationContext context: Context
     ): ImBotBridge =
         ImBotBridge("telegram", channel, settings, runner, sessionUseCase, permissions, context,
-            fallbackWorkspacePath = { workspaceResolver.fallbackPath() })
+            fallbackWorkspacePath = { workspaceResolver.fallbackPath() },
+            agentNotificationCenter = notificationCenter)
 
     @Provides
     @Singleton
@@ -66,10 +69,12 @@ object ImBridgeModule {
         sessionUseCase: SessionUseCase,
         permissions: ToolPermissionManager,
         workspaceResolver: ImWorkspaceResolver,
+        notificationCenter: AgentNotificationCenter,
         @ApplicationContext context: Context
     ): ImBotBridge =
         ImBotBridge("weixin", channel, settings, runner, sessionUseCase, permissions, context,
-            fallbackWorkspacePath = { workspaceResolver.fallbackPath() })
+            fallbackWorkspacePath = { workspaceResolver.fallbackPath() },
+            agentNotificationCenter = notificationCenter)
 
     @Provides
     @Singleton
@@ -81,10 +86,12 @@ object ImBridgeModule {
         sessionUseCase: SessionUseCase,
         permissions: ToolPermissionManager,
         workspaceResolver: ImWorkspaceResolver,
+        notificationCenter: AgentNotificationCenter,
         @ApplicationContext context: Context
     ): ImBotBridge =
         ImBotBridge("feishu", channel, settings, runner, sessionUseCase, permissions, context,
-            fallbackWorkspacePath = { workspaceResolver.fallbackPath() })
+            fallbackWorkspacePath = { workspaceResolver.fallbackPath() },
+            agentNotificationCenter = notificationCenter)
 
     @Provides
     @Singleton
@@ -98,12 +105,14 @@ object ImBridgeModule {
         workspaceResolver: ImWorkspaceResolver,
         owners: ImOwnerStore,
         botMode: BotModeState,
+        notificationCenter: AgentNotificationCenter,
         @ApplicationContext context: Context
     ): ImBotBridge = ImBotBridge(
         "qq_napcat", channel, settings, runner, sessionUseCase, permissions, context,
         owners = owners, policy = NapCatMessagePolicy(),
         fallbackWorkspacePath = { workspaceResolver.fallbackPath() },
         botMode = botMode,
+        agentNotificationCenter = notificationCenter,
     )
 
     @Provides
@@ -116,10 +125,12 @@ object ImBridgeModule {
         sessionUseCase: SessionUseCase,
         permissions: ToolPermissionManager,
         workspaceResolver: ImWorkspaceResolver,
+        notificationCenter: AgentNotificationCenter,
         @ApplicationContext context: Context
     ): ImBotBridge =
         ImBotBridge("qq", channel, settings, runner, sessionUseCase, permissions, context,
-            fallbackWorkspacePath = { workspaceResolver.fallbackPath() })
+            fallbackWorkspacePath = { workspaceResolver.fallbackPath() },
+            agentNotificationCenter = notificationCenter)
 
     @Provides
     @Singleton
@@ -131,10 +142,12 @@ object ImBridgeModule {
         sessionUseCase: SessionUseCase,
         permissions: ToolPermissionManager,
         workspaceResolver: ImWorkspaceResolver,
+        notificationCenter: AgentNotificationCenter,
         @ApplicationContext context: Context
     ): ImBotBridge =
         ImBotBridge("dingtalk", channel, settings, runner, sessionUseCase, permissions, context,
-            fallbackWorkspacePath = { workspaceResolver.fallbackPath() })
+            fallbackWorkspacePath = { workspaceResolver.fallbackPath() },
+            agentNotificationCenter = notificationCenter)
 
     @Provides
     @Singleton
@@ -146,8 +159,10 @@ object ImBridgeModule {
         sessionUseCase: SessionUseCase,
         permissions: ToolPermissionManager,
         workspaceResolver: ImWorkspaceResolver,
+        notificationCenter: AgentNotificationCenter,
         @ApplicationContext context: Context
     ): ImBotBridge =
         ImBotBridge("wecom", channel, settings, runner, sessionUseCase, permissions, context,
-            fallbackWorkspacePath = { workspaceResolver.fallbackPath() })
+            fallbackWorkspacePath = { workspaceResolver.fallbackPath() },
+            agentNotificationCenter = notificationCenter)
 }

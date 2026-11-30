@@ -2,6 +2,10 @@ package com.aharou.feature.im.domain
 
 import android.content.Context
 import com.aharou.core.util.FileLogger
+import com.aharou.feature.agent.domain.notification.AgentNotificationCenter
+import com.aharou.feature.agent.domain.notification.AgentNotificationKind
+import com.aharou.feature.agent.domain.notification.NotificationOutcome
+import com.aharou.feature.agent.domain.notification.PendingNotification
 import com.aharou.feature.agent.domain.permission.PermissionChoice
 import com.aharou.feature.agent.presentation.AgentAttachment
 import com.aharou.feature.agent.domain.runner.AgentTurnRequest
@@ -65,7 +69,8 @@ class ImBotBridge (
     private val owners: ImOwnerStore = ImOwnerStore(context),
     private val policy: ImBridgePolicy = ImBridgePolicy.Default,
     private val fallbackWorkspacePath: suspend () -> String = { "" },
-    private val botMode: BotModeState = BotModeState()
+    private val botMode: BotModeState = BotModeState(),
+    private val agentNotificationCenter: AgentNotificationCenter = AgentNotificationCenter(),
 ) {
     /** 设置界面的 ViewModel 拿它读写本渠道的配对记录。 */
     val id: String get() = channelId
@@ -109,6 +114,13 @@ class ImBotBridge (
      */
     private val chatGenerations = ConcurrentHashMap<String, Int>()
 
+    /** 每个聊天当前正在跑 agent 的会话 id：`/stop` 直接往这个精准会话投递软打断。 */
+    private val activeSessions = ConcurrentHashMap<String, String>()
+
+    /** 最近一次非连接/轮询阶段（如发送或附件处理）的诊断，供排障与状态查询。 */
+    @Volatile private var latestOperationDiagnostic: ImChannelDiagnostic? = null
+    val lastOperationDiagnostic: ImChannelDiagnostic? get() = latestOperationDiagnostic
+
     /** 最近一次有消息进来的聊天：工具调用时拿不到 chatId，靠它定位回哪个聊天。 */
     @Volatile private var lastActiveChat: String? = null
 
@@ -125,6 +137,8 @@ class ImBotBridge (
                     identity = ""
                     activeConfig = null
                     lastActiveChat = null
+                    latestOperationDiagnostic = null
+                    activeSessions.clear()
                     chatOfSession.clear()
                     chatOfApproval.clear()
                     pendingApprovals.clear()
@@ -141,9 +155,11 @@ class ImBotBridge (
                         throw e
                     } catch (e: Throwable) {
                         FileLogger.e(TAG, "[$channelId] 连接异常退出", e)
+                        val diagnostic = ImChannelDiagnostic.of(channelId, ImStage.CONNECT, e) { channel.redact(it, cfg) }
+                        latestOperationDiagnostic = diagnostic
                         _state.value = ImChannelState.Error(
                             channel.redact(e.message.orEmpty(), cfg),
-                            ImChannelDiagnostic.of(channelId, ImStage.CONNECT, e) { channel.redact(it, cfg) },
+                            diagnostic,
                         )
                     } finally {
                         channel.disconnect()
@@ -266,7 +282,8 @@ class ImBotBridge (
             channel.sendMedia(cfg, chatId, file, kind, caption)?.isNotBlank() == true
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            recordOperationDiagnostic(ImStage.SEND, "发送媒体", e, cfg)
             false
         }
     }
@@ -290,7 +307,8 @@ class ImBotBridge (
             channel.sendMedia(cfg, origin.chatId, file, kind, caption)?.isNotBlank() == true
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            recordOperationDiagnostic(ImStage.SEND, "发送会话媒体", e, cfg)
             false
         }
     }
@@ -345,9 +363,11 @@ class ImBotBridge (
                 throw e
             } catch (e: Throwable) {
                 val msg = channel.redact(e.message ?: e::class.java.simpleName, cfg)
+                val diagnostic = ImChannelDiagnostic.of(channelId, ImStage.POLL, e) { channel.redact(it, cfg) }
+                latestOperationDiagnostic = diagnostic
                 _state.value = ImChannelState.Error(
                     msg,
-                    ImChannelDiagnostic.of(channelId, ImStage.POLL, e) { channel.redact(it, cfg) },
+                    diagnostic,
                 )
                 FileLogger.w(TAG, "[$channelId] 轮询失败，${delayMs}ms 后重试：$msg")
                 delay(delayMs)
@@ -363,7 +383,7 @@ class ImBotBridge (
                 pendingUpdates.containsKey(update.updateId)) false
             else { pendingUpdates[update.updateId] = false; true }
         }
-        if (fresh) (if (isApprovalControl(update)) controls else inbox).send(update)
+        if (fresh) (if (isImmediateControl(update)) controls else inbox).send(update)
     }
 
     private suspend fun handleUpdate(cfg: ImChannelConfig, update: ImUpdate): Boolean =
@@ -446,17 +466,19 @@ class ImBotBridge (
         else -> null
     }
 
-    private fun isApprovalControl(update: ImUpdate): Boolean = when (update) {
+    private fun isImmediateControl(update: ImUpdate): Boolean = when (update) {
         is ImUpdate.Callback -> callbackParts(update.callback.data)?.let { parts ->
             chatOfApproval[parts[2]]?.let { origin ->
                 origin.chatId == update.callback.chatId && origin.pending.single == (parts[0] == "a")
             }
         } == true
-        is ImUpdate.Message -> pendingApprovals.containsKey(update.msg.chatId) &&
-            approvalChoice(stripMention(update.msg.text)) != null &&
-            update.msg.attachments.isEmpty() && activeConfig?.let {
-                policy.accepts(it, update.msg) && policy.directed(it, update.msg)
-            } == true
+        is ImUpdate.Message -> update.msg.attachments.isEmpty() && activeConfig?.let { cfg ->
+            policy.accepts(cfg, update.msg) && policy.directed(cfg, update.msg) && (
+                (pendingApprovals.containsKey(update.msg.chatId) &&
+                    approvalChoice(stripMention(update.msg.text)) != null) ||
+                    parseSlashCommand(stripMention(update.msg.text)) == "/stop"
+                )
+        } == true
     }
 
     private suspend fun handleMessage(cfg: ImChannelConfig, msg: ImInboundMessage): Boolean {
@@ -522,24 +544,44 @@ class ImBotBridge (
      * IM 内的斜杠命令。只认整条消息就是一个命令：`/new 顺便干嘛` 的多余参数忽略，
      * 大小写与前导空格不敏感；其余一律交回正常对话。
      *
-     * `/stop` 只回一句不可用：软打断是往会话投一条 USER_INTERRUPT 通知，而那个单例拿不到本类，
-     * 用 `cancel()` 顶着实现会把会话停在半截（已落库的消息与半截回合对不上）。
+     * `/stop` 走软打断：当前有任务在跑时向会话投递 `USER_INTERRUPT`，让工作流在当前步收尾并停下，
+     * 不强杀协程（与聊天页短按停止一致）。
      *
      * @return true 表示已由命令处理完毕，不再进 agent。
      */
-    private suspend fun handleSlashCommand(cfg: ImChannelConfig, chatId: String, text: String): Boolean {
+    private fun parseSlashCommand(text: String): String? {
         val command = text.trim().takeWhile { !it.isWhitespace() }.substringBefore('@').lowercase()
-        if (!command.startsWith("/")) return false
+        return command.takeIf { it.startsWith("/") }
+    }
+
+    private suspend fun handleSlashCommand(cfg: ImChannelConfig, chatId: String, text: String): Boolean {
+        val command = parseSlashCommand(text) ?: return false
         when (command) {
             "/new" -> {
                 startNewSession(chatId)
                 sendNotice(cfg, chatId, imText("im_cmd_new_session"))
             }
             "/status" -> sendNotice(cfg, chatId, statusLine(chatId))
-            "/stop" -> sendNotice(cfg, chatId, imText("im_cmd_stop_unavailable"))
+            "/stop" -> sendNotice(cfg, chatId, stopCurrentTurn(chatId))
             else -> return false
         }
         return true
+    }
+
+    /** 对指定聊天的当前会话发起软打断；空闲时只返回状态提示，不误投通知。 */
+    private fun stopCurrentTurn(chatId: String): String {
+        val sessionId = activeSessions[chatId] ?: return imText("im_cmd_stop_idle")
+        agentNotificationCenter.enqueue(
+            sessionId,
+            PendingNotification(
+                kind = AgentNotificationKind.USER_INTERRUPT,
+                sourceId = "im:$channelId",
+                title = imText("agent_stopped_by_user"),
+                outcome = NotificationOutcome.STOPPED,
+            )
+        )
+        FileLogger.i(TAG, "[$channelId] 收到 /stop，已投递用户软打断 sid=$sessionId")
+        return imText("im_cmd_stop_requested")
     }
 
     /** 让这个聊天的下一条消息落到新会话：老会话与其历史原样留着，不迁移也不删目录。 */
@@ -588,16 +630,33 @@ class ImBotBridge (
         } catch (e: CancellationException) {
             throw e
         } catch (e: SocketTimeoutException) {
+            recordOperationDiagnostic(ImStage.SEND, "发送消息", e, cfg)
             ImSendResult.Unknown(channel.redact(e.message.orEmpty(), cfg))
         } catch (e: ConnectException) {
+            recordOperationDiagnostic(ImStage.SEND, "发送消息", e, cfg)
             ImSendResult.Failed(channel.redact(e.message.orEmpty(), cfg))
         } catch (e: UnknownHostException) {
+            recordOperationDiagnostic(ImStage.SEND, "发送消息", e, cfg)
             ImSendResult.Failed(channel.redact(e.message.orEmpty(), cfg))
         } catch (e: IOException) {
+            recordOperationDiagnostic(ImStage.SEND, "发送消息", e, cfg)
             ImSendResult.Unknown(channel.redact(e.message.orEmpty(), cfg))
         } catch (e: Exception) {
+            recordOperationDiagnostic(ImStage.SEND, "发送消息", e, cfg)
             ImSendResult.Failed(channel.redact(e.message.orEmpty(), cfg))
         }
+
+    private fun recordOperationDiagnostic(
+        stage: ImStage,
+        what: String,
+        error: Throwable,
+        cfg: ImChannelConfig
+    ): ImChannelDiagnostic {
+        val diagnostic = ImChannelDiagnostic.of(channelId, stage, error) { channel.redact(it, cfg) }
+        latestOperationDiagnostic = diagnostic
+        FileLogger.w(TAG, "[$channelId] ${what}失败（参考号 ${diagnostic.referenceId}）：${diagnostic.reason}")
+        return diagnostic
+    }
 
     /** 失败与「结果未知」分开记：排障时要能分辨「没发出去」和「不知道发没发出去」。 */
     private fun logSendFailure(what: String, result: ImSendResult) {
@@ -650,7 +709,7 @@ class ImBotBridge (
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            FileLogger.w(TAG, "[$channelId] 发送审批失败：${channel.redact(e.message.orEmpty(), cfg)}")
+            recordOperationDiagnostic(ImStage.SEND, "发送审批", e, cfg)
         }
     }
 
@@ -693,7 +752,12 @@ class ImBotBridge (
             val sessionId = ensureSession(cfg, chatId) ?: return
             // 记下会话→聊天的映射，审批请求只有 sessionId 没有 chatId
             chatOfSession[sessionId] = SessionOrigin(chatId, cfg)
-            streamTurn(cfg, message, sessionId, text)
+            activeSessions[chatId] = sessionId
+            try {
+                streamTurn(cfg, message, sessionId, text)
+            } finally {
+                activeSessions.remove(chatId, sessionId)
+            }
         }
     }
 
@@ -710,13 +774,22 @@ class ImBotBridge (
                 channel.downloadAttachment(cfg, att).also { currentCoroutineContext().ensureActive() }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Throwable) {
+            } catch (e: Throwable) {
+                recordOperationDiagnostic(ImStage.ATTACHMENT, "下载附件", e, cfg)
                 null
             }
             val name = channel.redact(att.fileName, cfg).takeUnless { it.contains("://") }
                 ?.substringBefore('?')?.substringAfterLast('/')?.substringAfterLast('\\')
                 ?.replace(Regex("[\\p{Cntrl}]"), "_")?.take(160)?.ifBlank { null } ?: "#${index + 1}"
             if (file == null || !file.isFile) {
+                if (latestOperationDiagnostic?.stage != ImStage.ATTACHMENT) {
+                    recordOperationDiagnostic(
+                        ImStage.ATTACHMENT,
+                        "接收附件",
+                        IOException("附件下载返回空或文件无效：$name"),
+                        cfg
+                    )
+                }
                 failed.add(name)
                 return@forEachIndexed
             }
@@ -869,7 +942,7 @@ class ImBotBridge (
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                FileLogger.w(TAG, "[$channelId] 流式回写失败：${channel.redact(e.message.orEmpty(), cfg)}")
+                recordOperationDiagnostic(ImStage.SEND, "流式回写", e, cfg)
             }
         }
 
@@ -883,7 +956,7 @@ class ImBotBridge (
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                FileLogger.w(TAG, "[$channelId] 最终编辑失败：${channel.redact(e.message.orEmpty(), cfg)}")
+                recordOperationDiagnostic(ImStage.SEND, "最终编辑", e, cfg)
             }
             when (val blockedResult = blocked) {
                 // 确定没发出去：收尾时补一份完整正文是安全的

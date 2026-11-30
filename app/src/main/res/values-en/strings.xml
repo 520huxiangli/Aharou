@@ -3332,7 +3332,8 @@
     <string name="im_cmd_status">Session %1$s · Model %2$s · %3$s</string>
     <string name="im_cmd_status_busy">working</string>
     <string name="im_cmd_status_idle">idle</string>
-    <string name="im_cmd_stop_unavailable">Can\'t stop the running task from this channel yet — try again later.</string>
+    <string name="im_cmd_stop_requested">Stopping the current task after this step finishes.</string>
+    <string name="im_cmd_stop_idle">No task is currently running.</string>
     <string name="im_telegram_service_channel">Telegram bot</string>
     <string name="im_weixin_service_title">WeChat bot</string>
     <string name="im_weixin_service_running">Connecting to WeChat…</string>

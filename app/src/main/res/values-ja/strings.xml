@@ -3150,7 +3150,8 @@
     <string name="im_cmd_status">セッション %1$s · モデル %2$s · %3$s</string>
     <string name="im_cmd_status_busy">処理中</string>
     <string name="im_cmd_status_idle">アイドル</string>
-    <string name="im_cmd_stop_unavailable">このチャネルからは実行中のタスクをまだ停止できません。しばらくしてから再試行してください。</string>
+    <string name="im_cmd_stop_requested">現在のタスクは、このステップの完了後に停止します。</string>
+    <string name="im_cmd_stop_idle">現在実行中のタスクはありません。</string>
     <string name="im_telegram_service_channel">Telegram ボット</string>
     <string name="im_weixin_service_title">WeChat ボット</string>
     <string name="im_weixin_service_running">WeChat に接続中…</string>

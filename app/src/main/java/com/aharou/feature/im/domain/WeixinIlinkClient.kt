@@ -67,7 +67,7 @@ class WeixinIlinkClient @Inject constructor(
 
     override val id: String = "weixin"
 
-    override val capabilities = ImChannelCapabilities(sendMedia = true, downloadAttachment = true)
+    override val capabilities = ImChannelCapabilities(sendMedia = false, downloadAttachment = true)
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -77,6 +77,10 @@ class WeixinIlinkClient @Inject constructor(
 
     @Volatile private var cachedClient: OkHttpClient? = null
     @Volatile private var cachedProxyKey: String? = null
+
+    /** 最近一次扫码登录失败的诊断（QR_BEGIN / QR_POLL），供排障与日志对齐。 */
+    @Volatile private var qrDiagnostic: ImChannelDiagnostic? = null
+    val lastQrDiagnostic: ImChannelDiagnostic? get() = qrDiagnostic
 
     override fun disconnect() {
         contextTokens.clear()
@@ -309,7 +313,8 @@ class WeixinIlinkClient @Inject constructor(
      * `GET /ilink/bot/get_bot_qrcode?bot_type=3`，带 `iLink-App-ClientVersion` 头。
      * 返回字段名在客户端侧被混淆过，这里不绑 data class，按候选键宽松取。
      */
-    suspend fun requestQrCode(cfg: WeixinConfig): QrTicket? = runCatching {
+    suspend fun requestQrCode(cfg: WeixinConfig): QrTicket? = try {
+        qrDiagnostic = null
         val client = clientFor(cfg)
         val url = cfg.baseUrl.trimEnd('/').ifBlank { WeixinConfig.DEFAULT_BASE_URL } + Paths.QR_CODE +
             "?bot_type=3"
@@ -322,32 +327,38 @@ class WeixinIlinkClient @Inject constructor(
             .build()
         val (status, raw) = execute(client, request)
         if (status !in 200..299) {
-            FileLogger.w(TAG, "扫码取码失败：HTTP $status ${raw.take(200)}")
-            return null
+            recordQrDiagnostic(ImStage.QR_BEGIN, WeixinApiException("HTTP $status ${raw.take(200)}"), cfg)
+            null
+        } else {
+            val root = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+            if (root == null) {
+                recordQrDiagnostic(ImStage.QR_BEGIN, WeixinApiException("响应不是 JSON：${raw.take(200)}"), cfg)
+                null
+            } else {
+                val code = pick(root, "qrcode", "qr_code")
+                if (code == null) {
+                    recordQrDiagnostic(ImStage.QR_BEGIN, WeixinApiException("响应缺少 qrcode：${raw.take(200)}"), cfg)
+                    null
+                } else {
+                    // JSON 键是蛇形（qrcode_img_content），驼峰只当兼容兑底
+                    val image = pick(
+                        root,
+                        "qrcode_img_content",
+                        "qrcodeImgContent",
+                        "qrcode_url"
+                    )
+                    QrTicket(qrcode = code, display = image ?: code)
+                }
+            }
         }
-        val root = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
-        if (root == null) {
-            FileLogger.w(TAG, "扫码取码响应不是 JSON：${raw.take(300)}")
-            return null
-        }
-        val code = pick(root, "qrcode", "qr_code")
-        if (code == null) {
-            FileLogger.w(TAG, "扫码取码响应里没有 qrcode：${raw.take(300)}")
-            return null
-        }
-        // JSON 键是蛇形（qrcode_img_content），驼峰只当兼容兑底
-        val image = pick(
-            root,
-            "qrcode_img_content",
-            "qrcodeImgContent",
-            "qrcode_url"
-        )
-        return QrTicket(qrcode = code, display = image ?: code)
-    }.onFailure { e ->
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
         // execute() 自己会抛（连不上、超时、TLS 失败），这里不捕就会静默返回 null，
         // 界面只显示「拿二维码失败」，日志里一点线索都没有。
-        FileLogger.w(TAG, "扫码取码异常：${e.javaClass.simpleName}: ${e.message}")
-    }.getOrNull()
+        recordQrDiagnostic(ImStage.QR_BEGIN, e, cfg)
+        null
+    }
 
     /**
      * 扫码第二步：查状态。
@@ -365,9 +376,21 @@ class WeixinIlinkClient @Inject constructor(
             .header(HEADER_CHANNEL_VERSION, CHANNEL_VERSION)
             .get()
             .build()
-        val (_, raw) = execute(client, request)
-        val root = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
-            ?: return QrLoginState.Unknown("unparseable")
+        val (statusCode, raw) = try {
+            execute(client, request)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            recordQrDiagnostic(ImStage.QR_POLL, e, cfg)
+            throw e
+        }
+        if (statusCode !in 200..299) {
+            recordQrDiagnostic(ImStage.QR_POLL, WeixinApiException("HTTP $statusCode ${raw.take(200)}"), cfg)
+        }
+        val root = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: run {
+            recordQrDiagnostic(ImStage.QR_POLL, WeixinApiException("响应不是 JSON：${raw.take(200)}"), cfg)
+            return QrLoginState.Unknown("unparseable")
+        }
         val status = pick(root, "status").orEmpty().lowercase()
         return when (status) {
             // 真实状态值：wait / scaned / confirmed / expired（没有 success）
@@ -379,13 +402,21 @@ class WeixinIlinkClient @Inject constructor(
                 val token = pick(root, "bot_token")
                 val uid = pick(root, "ilink_user_id")
                 if (token.isNullOrBlank() || uid.isNullOrBlank()) {
+                    recordQrDiagnostic(ImStage.QR_POLL, WeixinApiException("confirmed_without_credentials"), cfg)
                     QrLoginState.Unknown("confirmed_without_credentials")
                 } else {
+                    qrDiagnostic = null
                     QrLoginState.Done(token, uid, pick(root, "baseurl"))
                 }
             }
             else -> QrLoginState.Unknown(status.ifBlank { "empty" })
         }
+    }
+
+    private fun recordQrDiagnostic(stage: ImStage, error: Throwable, cfg: WeixinConfig) {
+        val d = ImChannelDiagnostic.of(id, stage, error) { redact(it, cfg) }
+        qrDiagnostic = d
+        FileLogger.w(TAG, "[$id] ${stage.name} 失败（参考号 ${d.referenceId}）：${d.reason}")
     }
 
     /** 按候选键名依次尝试，第一个非空即返回。 */
@@ -429,20 +460,8 @@ class WeixinIlinkClient @Inject constructor(
         )
     }
 
-    /**
-     * 发媒体：**暂不支持**。
-     *
-     * iLink 的上传是先把 `getUploadUrl` 返回的 `uploadParam` 交给 CDN，再在 `item_list` 里引用；
-     * 这两处的具体形状都没有公开文档，BotHub 里也被混淆到挖不出来。
-     * 与其按猜的形状发请求（必然失败，还可能被风控），不如明确不支持，等实测后补。
-     */
-    override suspend fun sendMedia(
-        cfg: ImChannelConfig,
-        chatId: String,
-        file: File,
-        kind: ImAttachment.Kind,
-        caption: String
-    ): String? = null
+    // 发媒体暂不支持：iLink 的上传需要先 getUploadUrl 再交给 CDN 并写入 item_list，
+    // 这两处载荷格式没有公开文档，直接继承 ImChannel.sendMedia 默认返回 null。
 
     /**
      * 解析 item_list 里的一份附件。

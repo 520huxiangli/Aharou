@@ -3150,7 +3150,8 @@
     <string name="im_cmd_status">Conversación %1$s · Modelo %2$s · %3$s</string>
     <string name="im_cmd_status_busy">procesando</string>
     <string name="im_cmd_status_idle">inactivo</string>
-    <string name="im_cmd_stop_unavailable">Este canal aún no puede detener la tarea en ejecución; intenta de nuevo más tarde.</string>
+    <string name="im_cmd_stop_requested">Deteniendo la tarea actual al finalizar este paso.</string>
+    <string name="im_cmd_stop_idle">No hay ninguna tarea en ejecución.</string>
     <string name="im_telegram_service_channel">Bot de Telegram</string>
     <string name="im_weixin_service_title">Bot de WeChat</string>
     <string name="im_weixin_service_running">Conectando con WeChat…</string>
