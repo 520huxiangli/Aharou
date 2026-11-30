@@ -424,15 +424,20 @@ class McpManager @Inject constructor(
         }
 
     /** 仅重连活动工作区的单个 server（保存/启用开关/编辑刷新用）。 */
-    suspend fun reloadServer(name: String) = reloadMutex.withLock {
-        val path = activeWorkspace.ifBlank { return@withLock }
-        val cfg = configRepository.getEffectiveServersFor(path).firstOrNull { it.name == name } ?: return@withLock
+    suspend fun reloadServer(name: String) = reloadServer(activeWorkspace, name)
+
+    /** 重连指定工作区（留空则回退活动工作区）的单个 server，供工具按会话工作区重连。 */
+    suspend fun reloadServer(workspacePath: String, name: String): Boolean = reloadMutex.withLock {
+        val path = workspacePath.ifBlank { activeWorkspace }.ifBlank { return@withLock false }
+        val cfg = configRepository.getEffectiveServersFor(path).firstOrNull { it.name == name }
+            ?: return@withLock false
         withContext(Dispatchers.IO) { teardownServerLocked(path, name) }
         if (!cfg.enabled) {
             updateStatus(path, McpServerStatus(name, McpServerStatus.State.DISABLED))
-            return@withLock
+            return@withLock true
         }
         reconnectOne(cfg, path)
+        true
     }
 
     /** 仅重连活动工作区里未连接的 server（新会话兜底）。 */

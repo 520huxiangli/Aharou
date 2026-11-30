@@ -1,5 +1,7 @@
 package com.aharou.feature.agent.presentation.component
 
+import android.content.ComponentCallbacks2
+import com.aharou.core.util.MemoryTrimmer
 import org.jsoup.parser.Parser
 import java.util.Base64
 
@@ -25,7 +27,21 @@ internal object MarkdownPreprocessor {
         itemWeight = { key, value -> key.length + value.length },
     )
 
+    init {
+        MemoryTrimmer.register { level -> trim(level) }
+    }
+
     internal fun cachedEntryCount(): Int = cache.size()
+
+    fun trim(level: Int) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE) {
+            cache.clear()
+        } else if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            cache.trimHalf()
+        }
+    }
+
+    fun clear() = cache.clear()
 
     fun process(raw: String, cacheEnabled: Boolean = true): String {
         if (raw.isEmpty()) return raw

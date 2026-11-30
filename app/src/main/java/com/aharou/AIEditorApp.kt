@@ -14,6 +14,7 @@ import com.aharou.core.net.AppProxy
 import com.aharou.core.util.AILogger
 import com.aharou.core.util.CrashRecorder
 import com.aharou.core.util.FileLogger
+import com.aharou.core.util.MemoryTrimmer
 import com.aharou.core.util.TombstoneParser
 import com.aharou.core.util.WorkManagerFileLogger
 import net.schmizz.sshj.common.SecurityUtils
@@ -175,106 +176,35 @@ class AIEditorApp : Application(), Configuration.Provider {
     @Inject
     lateinit var editorLspManager: EditorLspManager
 
-    /** 应用设置字段注册（语言等）：Agent 经配置通道即可改动，无需任何系统权限。 */
-    @Inject
-    lateinit var configAppFields: com.aharou.feature.settings.data.ConfigAppFields
-
-    /** 外观 / 编辑器 / 终端 / 声音 / 保活字段注册。 */
-    @Inject
-    lateinit var configAppearanceFields: com.aharou.feature.settings.data.ConfigAppearanceFields
-
-    /** 全局代理与远程同步偏好字段注册。 */
-    @Inject
-    lateinit var configNetworkFields: com.aharou.feature.settings.data.ConfigNetworkFields
-
-    /** 容器选择字段注册。 */
-    @Inject
-    lateinit var configContainerFields: com.aharou.feature.settings.data.ConfigContainerFields
-
-    /** AI 供应商集合注册（动态子路径 + 增删）。 */
-    @Inject
-    lateinit var configProviderFields: com.aharou.feature.settings.data.ConfigProviderFields
-
-    /** 远程连接与挂载集合注册。 */
-    @Inject
-    lateinit var configRemoteFields: com.aharou.feature.workspace.data.ConfigRemoteFields
-
-    /** 各角色模型选择字段注册。 */
-    @Inject
-    lateinit var configModelRoleFields: com.aharou.feature.settings.data.ConfigModelRoleFields
-
-    /** 环境变量集合注册。 */
-    @Inject
-    lateinit var configEnvFields: com.aharou.feature.settings.data.ConfigEnvFields
-
+    @Inject lateinit var configAppFields: com.aharou.feature.settings.data.ConfigAppFields
+    @Inject lateinit var configAppearanceFields: com.aharou.feature.settings.data.ConfigAppearanceFields
+    @Inject lateinit var configNetworkFields: com.aharou.feature.settings.data.ConfigNetworkFields
+    @Inject lateinit var configContainerFields: com.aharou.feature.settings.data.ConfigContainerFields
+    @Inject lateinit var configProviderFields: com.aharou.feature.settings.data.ConfigProviderFields
+    @Inject lateinit var configRemoteFields: com.aharou.feature.workspace.data.ConfigRemoteFields
+    @Inject lateinit var configModelRoleFields: com.aharou.feature.settings.data.ConfigModelRoleFields
+    @Inject lateinit var configEnvFields: com.aharou.feature.settings.data.ConfigEnvFields
     @Inject lateinit var configScheduledTaskFields: com.aharou.feature.agent.data.ConfigScheduledTaskFields
     @Inject lateinit var configDeviceReadQuotaFields: com.aharou.feature.agent.data.ConfigDeviceReadQuotaFields
     @Inject lateinit var configRuleFields: com.aharou.feature.agent.data.ConfigRuleFields; @Inject lateinit var configReminderFields: com.aharou.feature.agent.data.ConfigReminderFields
-    /** 语音合成（TTS）字段注册。 */
-    @Inject
-    lateinit var configVoiceFields: com.aharou.feature.settings.data.ConfigVoiceFields
-
-    /** 聊天气泡外观字段注册。 */
-    @Inject
-    lateinit var configChatFields: com.aharou.feature.agent.data.ConfigChatFields
-
-    /** 浏览器偏好（UA / 视口 / 标签回收 / 页内开发者工具）字段注册。 */
-    @Inject
-    lateinit var configBrowserFields: com.aharou.feature.browser.data.ConfigBrowserFields
-
-    /** Telegram 机器人字段注册。 */
-    @Inject
-    lateinit var configImFields: com.aharou.feature.im.data.ConfigImFields
-
-    @Inject
-    lateinit var configStewardFields: com.aharou.feature.agent.data.ConfigStewardFields
-
-    @Inject
-    lateinit var configSubAgentFields: com.aharou.feature.agent.data.ConfigSubAgentFields
-
-    /** 冷启动时按开关重新拉起 IM 前台服务（否则每次进 App 都要手动关再开）。 */
-    @Inject
-    lateinit var imServiceRestore: com.aharou.feature.im.ImServiceRestore
-
-    /** 跨设备协作字段注册（开关/端口/配对码/已配对设备）。 */
-    @Inject
-    lateinit var configRemoteDeviceFields: com.aharou.feature.remotedevice.data.ConfigRemoteDeviceFields
-
-    /** 记忆同步字段注册（仓库地址 / 分支 / 上次结果与时间）。 */
-    @Inject
-    lateinit var configMemorySyncFields: com.aharou.feature.agent.data.ConfigMemorySyncFields
-
-    /** 凭据类字段注册（GitHub 令牌 / 自动注入 / SSH 登录密钥 / 凭据库）。 */
-    @Inject
-    lateinit var configCredentialFields: com.aharou.feature.settings.data.ConfigCredentialFields
-
-    /** 备份导出范围字段注册。 */
-    @Inject
-    lateinit var configBackupFields: com.aharou.feature.settings.data.ConfigBackupFields
-
-    /** FTP 服务器字段注册。 */
-    @Inject
-    lateinit var configFtpFields: com.aharou.feature.settings.data.ConfigFtpFields
-
-    /** 记忆的 AI 蒸馏：启动时后台判一次「是否到点」，到点才调模型。 */
-    @Inject
-    lateinit var memoryDistiller: com.aharou.feature.agent.domain.memory.MemoryDistiller
-
-    /** 备份恢复：启动时清掉上次进程被杀时残留的解密暂存文件。 */
-    @Inject
-    lateinit var backupManager: com.aharou.feature.backup.domain.BackupManager
-
-    /** MCP 服务器集合注册。 */
-    @Inject
-    lateinit var configMcpFields: com.aharou.feature.agent.data.ConfigMcpFields
-
-    /** 技能启停集合注册。 */
-    @Inject
-    lateinit var configSkillFields: com.aharou.feature.agent.data.ConfigSkillFields
-
-    /** 技能市场自定义源集合注册。 */
-    @Inject
-    lateinit var configSkillMarketFields: com.aharou.feature.agent.data.ConfigSkillMarketFields
+    @Inject lateinit var configVoiceFields: com.aharou.feature.settings.data.ConfigVoiceFields
+    @Inject lateinit var configChatFields: com.aharou.feature.agent.data.ConfigChatFields
+    @Inject lateinit var configBrowserFields: com.aharou.feature.browser.data.ConfigBrowserFields
+    @Inject lateinit var configImFields: com.aharou.feature.im.data.ConfigImFields
+    @Inject lateinit var configStewardFields: com.aharou.feature.agent.data.ConfigStewardFields
+    @Inject lateinit var configSubAgentFields: com.aharou.feature.agent.data.ConfigSubAgentFields
+    @Inject lateinit var imServiceRestore: com.aharou.feature.im.ImServiceRestore
+    @Inject lateinit var configRemoteDeviceFields: com.aharou.feature.remotedevice.data.ConfigRemoteDeviceFields
+    @Inject lateinit var configMemorySyncFields: com.aharou.feature.agent.data.ConfigMemorySyncFields
+    @Inject lateinit var configCredentialFields: com.aharou.feature.settings.data.ConfigCredentialFields
+    @Inject lateinit var configBackupFields: com.aharou.feature.settings.data.ConfigBackupFields
+    @Inject lateinit var configFtpFields: com.aharou.feature.settings.data.ConfigFtpFields
+    @Inject lateinit var memoryDistiller: com.aharou.feature.agent.domain.memory.MemoryDistiller
+    @Inject lateinit var backupManager: com.aharou.feature.backup.domain.BackupManager
+    @Inject lateinit var configMcpFields: com.aharou.feature.agent.data.ConfigMcpFields
+    @Inject lateinit var configSkillFields: com.aharou.feature.agent.data.ConfigSkillFields
+    @Inject lateinit var configSkillMarketFields: com.aharou.feature.agent.data.ConfigSkillMarketFields
+    @Inject lateinit var configPluginFields: com.aharou.feature.plugin.data.ConfigPluginFields
 
     /** MCP 配置仓库：启动即监听 mcp.json 外部直接编辑，改动数秒内刷新列表并触发重连。 */
     @Inject
@@ -416,6 +346,7 @@ class AIEditorApp : Application(), Configuration.Provider {
         configMcpFields.registerInto(configRegistry)
         configSkillFields.registerInto(configRegistry)
         configSkillMarketFields.registerInto(configRegistry)
+        configPluginFields.registerInto(configRegistry)
         configVoiceFields.registerInto(configRegistry)
         configChatFields.registerInto(configRegistry)
         configBrowserFields.registerInto(configRegistry)
@@ -629,6 +560,15 @@ class AIEditorApp : Application(), Configuration.Provider {
         // MainActivity 继承 ComponentActivity（非 AppCompatActivity），
         // AppCompatDelegate.setApplicationLocales 的自动 recreate 不生效，
         // 且两者同时设置 locale 会竞争导致偶发语言错乱。
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (isCrashProcess(this)) return
+        // 首次触发时确保已加载缓存单例完成注册，再统一按压力级别裁剪。
+        com.aharou.feature.agent.presentation.ThumbnailCache
+        com.aharou.feature.agent.presentation.component.MarkdownPreprocessor
+        MemoryTrimmer.trimAll(level)
     }
 
     /** 记录设备/版本信息：用户报「某系统版本上容器起不来」时，日志里得先有系统与 ABI 上下文。 */

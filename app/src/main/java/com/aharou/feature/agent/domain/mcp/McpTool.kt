@@ -1,5 +1,6 @@
 package com.aharou.feature.agent.domain.mcp
 
+import com.aharou.core.pure.buildMcpNamespacedToolName
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.model.AgentImage
 import com.aharou.feature.agent.domain.tool.AgentTool
@@ -17,7 +18,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.longOrNull
-import java.security.MessageDigest
 
 /**
  * 把一个 MCP server 工具适配成应用内的 [AgentTool]，注册进 ToolRegistry 后即可被 Agent 循环复用。
@@ -45,23 +45,8 @@ class McpTool(
          * 拼接命名空间名并清洗成 function-calling 合法字符（^[a-zA-Z0-9_-]{1,64}$）。
          * 只能按 ASCII 判定——[Char.isLetterOrDigit] 会把中文等 Unicode 字母当成合法字符放行。
          */
-        internal fun buildNamespacedName(server: String, tool: String): String {
-            val raw = "${NAME_PREFIX}__${sanitize(server)}__${sanitize(tool)}"
-            if (raw.length <= 64) return raw
-
-            val hash = sha1(raw).take(8)
-            val suffix = "__$hash"
-            return raw.take(64 - suffix.length).trimEnd('_', '-') + suffix
-        }
-
-        private fun sanitize(s: String): String = s.map {
-            if (it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '_' || it == '-') it else '_'
-        }.joinToString("")
-
-        private fun sha1(value: String): String {
-            val digest = MessageDigest.getInstance("SHA-1").digest(value.toByteArray(Charsets.UTF_8))
-            return digest.joinToString("") { "%02x".format(it) }
-        }
+        internal fun buildNamespacedName(server: String, tool: String): String =
+            buildMcpNamespacedToolName(server, tool)
     }
 
     /** server 上的原始工具名，tools/call 必须用它。 */

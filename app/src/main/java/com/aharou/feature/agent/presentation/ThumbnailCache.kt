@@ -1,8 +1,10 @@
 package com.aharou.feature.agent.presentation
 
+import android.content.ComponentCallbacks2
 import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import com.aharou.core.ui.decodeSampledBitmap
+import com.aharou.core.util.MemoryTrimmer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -26,9 +28,23 @@ internal object ThumbnailCache {
         override fun sizeOf(key: String, value: ImageBitmap): Int = value.width * value.height * 4
     }
 
+    init {
+        MemoryTrimmer.register { level -> trim(level) }
+    }
+
     fun get(path: String, maxEdge: Int): ImageBitmap? = cache.get(key(path, maxEdge))
 
     fun put(path: String, maxEdge: Int, bitmap: ImageBitmap) = cache.put(key(path, maxEdge), bitmap)
+
+    fun trim(level: Int) {
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE -> cache.evictAll()
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> cache.trimToSize(MAX_BYTES / 2)
+            level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> cache.trimToSize(MAX_BYTES / 2)
+        }
+    }
+
+    fun clear() = cache.evictAll()
 }
 
 /**

@@ -146,8 +146,11 @@ class StatefulAgentWorkflow @Inject constructor(
     private val ocrEngine: TesseractOcrEngine,
     private val vault: VaultRepository, private val reminderEngine: com.aharou.feature.agent.domain.reminder.ReminderEngine,
     private val memoryCompactor: Lazy<MemoryCompactor>, // Lazy 断环：MemoryCompactor 自己依赖 AgentWorkflow
-    private val idempotencyStore: ToolCallIdempotencyStore
+    private val idempotencyStore: ToolCallIdempotencyStore,
+    private val evidenceLedger: com.aharou.feature.agent.domain.verify.EvidenceLedger = com.aharou.feature.agent.domain.verify.EvidenceLedger()
 ) : AgentWorkflow {
+
+    private val verificationHook = com.aharou.feature.agent.domain.verify.TurnVerificationHook(evidenceLedger)
 
     /** 卡死提示文案：从 prompts 文件读一次并缓存，用户可编辑该文件定制。 */
     private val stuckNudgeText: String by lazy { promptProvider.resolvePrompt(STUCK_NUDGE_FILE) }
@@ -546,6 +549,7 @@ class StatefulAgentWorkflow @Inject constructor(
             telemetry.fail(it, state.errorCode, state.iterations)
             emit(AgentEvent.Failed(it, state.errorCode))
         }
+        verificationHook.checkTurnEnd(currentContext.sessionId, state.messages, state.error != null)
         if (state.error == null) telemetry.end(state.iterations, state.totalToolCalls)
         emit(AgentEvent.Completed)
     }
@@ -1039,6 +1043,7 @@ class StatefulAgentWorkflow @Inject constructor(
         toolCalls.forEachIndexed { index, toolCall ->
             val runResult = runResults.getOrNull(index)
                 ?: ToolRunResult(toolError(toolCall, "工具未执行", "TOOL_NOT_EXECUTED"), true)
+            verificationHook.recordToolResult(currentContext.sessionId, toolCall, runResult.raw)
             var rawResult = runResult.raw
             var isError = runResult.isError
             // 写入成功后记录内容摘要，供回退时判断文件是否被检查点之外的操作改过
@@ -1450,14 +1455,7 @@ class StatefulAgentWorkflow @Inject constructor(
         AgentMode.BUILD -> null
     }
 
-    /**
-     * 把待送通知注入工具结果：优先作为 transport JSON 顶层的 `notifications` 字段，结果仍是合法 JSON，
-     * UI 的 formatToolResult（只读 data/message）与各类结构化解析不受影响。
-     * raw 已被模式切换提示等纯文本追加过、不再是合法 JSON 时，退化为文本追加。
-     */
-    /**
-     * 取本次应注入的模式提醒：仅当模式与上次注入时不同（含首次）才返回文本并记录，否则为 null。
-     */
+    /** 把待送通知注入工具结果（已移至 eventInjector）。取本次应注入的模式提醒：仅当模式与上次注入时不同才返回。 */
     private fun takeModeReminderIfChanged(sessionId: String?, mode: AgentMode): String? {
         if (sessionId == null) return buildModeReminder(mode)
         if (lastInjectedMode[sessionId] == mode) return null

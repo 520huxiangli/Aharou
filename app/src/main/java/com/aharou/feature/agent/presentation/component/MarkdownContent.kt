@@ -1,6 +1,8 @@
 package com.aharou.feature.agent.presentation.component
 
 import android.content.ClipData
+import android.content.ComponentCallbacks2
+import com.aharou.core.util.MemoryTrimmer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -116,6 +118,24 @@ internal class WeightedLruCache<K, V>(
 
     @Synchronized
     fun size(): Int = entries.size
+
+    @Synchronized
+    fun clear() {
+        entries.clear()
+        weight = 0
+    }
+
+    @Synchronized
+    fun trimHalf() {
+        val targetCount = entries.size / 2
+        val targetWeight = weight / 2
+        val iter = entries.entries.iterator()
+        while (iter.hasNext() && (entries.size > targetCount || weight > targetWeight)) {
+            val eldest = iter.next()
+            weight -= itemWeight(eldest.key, eldest.value)
+            iter.remove()
+        }
+    }
 }
 
 internal const val MARKDOWN_CACHE_MAX_ENTRIES = 80
@@ -208,6 +228,13 @@ internal class MarkdownRenderCache(
             parsedStates.put(trimmed, state)
         }
     }
+
+    fun trim(level: Int) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE) parsedStates.clear()
+        else if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) parsedStates.trimHalf()
+    }
+
+    fun clear() = parsedStates.clear()
 }
 
 internal fun formatTokenCount(tokens: Long): String = when {
@@ -473,6 +500,14 @@ private object CodeHighlightCache {
     private const val MAX = 128
     private val cache = object : LinkedHashMap<Key, AnnotatedString>(MAX, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, AnnotatedString>?): Boolean = size > MAX
+    }
+
+    init {
+        MemoryTrimmer.register { level ->
+            if (level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE) {
+                synchronized(cache) { cache.clear() }
+            }
+        }
     }
 
     fun get(code: String, language: String?, dark: Boolean): AnnotatedString? =

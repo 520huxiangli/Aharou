@@ -105,10 +105,13 @@ class EvidenceLedger {
         private const val TAG = "EvidenceLedger"
 
         /** 单条工具结果压成可检索的片段；不超上限时原样返回。 */
-        fun excerptOf(text: String): String {
-            if (text.length <= MAX_EXCERPT_CHARS) return text
-            return text.take(HEAD_CHARS) + ELLIPSIS + text.takeLast(TAIL_CHARS)
-        }
+        fun excerptOf(text: String): String =
+            com.aharou.core.pure.truncateEvidenceExcerpt(
+                text = text,
+                maxChars = MAX_EXCERPT_CHARS,
+                headChars = HEAD_CHARS,
+                tailChars = TAIL_CHARS,
+            )
 
         /** 参数预览压成单行：换行和缩进在比对里没有意义，却会让日志与展示很脏。 */
         private fun String.toSingleLine(maxChars: Int): String {

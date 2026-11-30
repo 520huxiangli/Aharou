@@ -1,5 +1,8 @@
 package com.aharou.feature.settings.domain.model
 
+import com.aharou.core.pure.estimateTextTokensPure
+import com.aharou.core.pure.estimateTokensFromChars
+
 object ModelContextPolicy {
     const val DEFAULT_CONTEXT_TOKENS = 128_000
     const val MIN_PRESERVE_RECENT_TOKENS = 2_000
@@ -16,15 +19,9 @@ object ModelContextPolicy {
             maxOf(MAX_PRESERVE_RECENT_TOKENS, usableTokens / 10)
         )
 
-    fun estimateTokens(chars: Int): Int =
-        chars / CHARS_PER_TOKEN + if (chars % CHARS_PER_TOKEN == 0) 0 else 1
+    fun estimateTokens(chars: Int): Int = estimateTokensFromChars(chars)
 
-    fun estimateTextTokens(text: String): Int {
-        var ascii = 0
-        var other = 0
-        text.forEach { if (it.code < 128) ascii++ else other++ }
-        return estimateTokens(ascii) + other
-    }
+    fun estimateTextTokens(text: String): Int = estimateTextTokensPure(text)
 
     fun outputReserveTokens(metadata: ModelMetadata): Int {
         val context = metadata.contextTokens.takeIf { it > 0 } ?: DEFAULT_CONTEXT_TOKENS

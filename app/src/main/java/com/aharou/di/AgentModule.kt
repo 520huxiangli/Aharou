@@ -521,6 +521,11 @@ object AgentModule {
 
     @Provides
     @Singleton
+    fun provideEvidenceLedger(): com.aharou.feature.agent.domain.verify.EvidenceLedger =
+        com.aharou.feature.agent.domain.verify.EvidenceLedger()
+
+    @Provides
+    @Singleton
     fun provideAgentWorkflow(
         toolRegistry: ToolRegistry,
         aiProviderRepository: AIProviderRepository,
@@ -555,7 +560,8 @@ object AgentModule {
         ocrEngine: TesseractOcrEngine,
         vault: VaultRepository,
         reminderEngine: com.aharou.feature.agent.domain.reminder.ReminderEngine,
-        idempotencyStore: ToolCallIdempotencyStore
+        idempotencyStore: ToolCallIdempotencyStore,
+        evidenceLedger: com.aharou.feature.agent.domain.verify.EvidenceLedger
     ): AgentWorkflow {
         return StatefulAgentWorkflow(
             toolRegistry,
@@ -591,7 +597,8 @@ object AgentModule {
             vault,
             reminderEngine,
             memoryCompactor,
-            idempotencyStore
+            idempotencyStore,
+            evidenceLedger
         )
     }
 }

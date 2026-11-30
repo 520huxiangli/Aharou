@@ -1,5 +1,9 @@
 package com.aharou.feature.settings.data.repository
 
+import com.aharou.core.pure.WeightedKeyCandidate
+import com.aharou.core.pure.isKeyCoolingDown
+import com.aharou.core.pure.maskSecretKeyTail
+import com.aharou.core.pure.selectWeightedRoundRobin
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.settings.domain.model.AIProviderConfig
 import com.aharou.feature.settings.domain.model.KeyRotationStrategy
@@ -158,37 +162,19 @@ class ProviderKeyRotator @Inject constructor() {
      */
     private fun weightedRoundRobin(providerId: String, participants: List<ProviderKey>): String {
         val current = weightedState.getOrPut(providerId) { mutableMapOf() }
-        var total = 0L
-        var best = participants.first()
-        var bestWeight = Long.MIN_VALUE
-        for (candidate in participants) {
-            val next = (current[candidate.value] ?: 0L) + candidate.weight
-            current[candidate.value] = next
-            total += candidate.weight
-            if (next > bestWeight) {
-                bestWeight = next
-                best = candidate
-            }
-        }
-        current[best.value] = (current[best.value] ?: 0L) - total
-        return best.value
+        val candidates = participants.map { WeightedKeyCandidate(it.value, it.weight) }
+        return selectWeightedRoundRobin(candidates, current)
     }
 
-    private fun isCoolingDown(providerId: String, key: String): Boolean {
-        val until = cooldownUntil[stateKey(providerId, key)] ?: return false
-        if (System.currentTimeMillis() >= until) {
-            cooldownUntil.remove(stateKey(providerId, key))
-            return false
-        }
-        return true
-    }
+    private fun isCoolingDown(providerId: String, key: String): Boolean =
+        isKeyCoolingDown(cooldownUntil, stateKey(providerId, key), System.currentTimeMillis())
 
     private fun stateKey(providerId: String, key: String) = "$providerId\u0000$key"
 
     private fun sessionBinding(providerId: String, sessionId: String) = "$providerId\u0000$sessionId"
 
     /** 日志脱敏：只留末 4 位，避免把完整 Key 写进日志文件。 */
-    private fun String.masked(): String = if (length <= 4) "****" else "****${takeLast(4)}"
+    private fun String.masked(): String = maskSecretKeyTail(this)
 
     private companion object {
         const val TAG = "ProviderKeyRotator"

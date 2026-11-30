@@ -4,6 +4,9 @@ import com.aharou.core.memory.MemoryTraceLog
 import com.aharou.core.memory.MemoryUsageStore
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.memory.Memory
+import com.aharou.feature.agent.domain.memory.MemoryCompactReport
+import com.aharou.feature.agent.domain.memory.MemoryCompactor
+import com.aharou.feature.agent.domain.memory.MemoryDistiller
 import com.aharou.feature.agent.domain.memory.MemoryEdit
 import com.aharou.feature.agent.domain.memory.MemoryEditResult
 import com.aharou.feature.agent.domain.memory.MemoryRepository
@@ -43,6 +46,9 @@ class MemoryTool @Inject constructor(
     private val memorySyncManager: MemorySyncManager,
     private val memorySyncSettings: MemorySyncSettings,
     private val memoryUsageStore: MemoryUsageStore,
+    // 用 Lazy 断环：MemoryCompactor / MemoryDistiller 依赖 AgentWorkflow，而工作流依赖 ToolRegistry -> 本工具。
+    private val memoryCompactor: dagger.Lazy<MemoryCompactor>,
+    private val memoryDistiller: dagger.Lazy<MemoryDistiller>,
 ) : AbstractContextualTool() {
     private companion object {
         const val TAG = "MemoryTool"
@@ -78,15 +84,16 @@ class MemoryTool @Inject constructor(
 
     override fun effectiveCapabilities(args: Map<String, JsonElement>): Set<ToolCapability> {
         return when (args["action"]?.jsonPrimitive?.contentOrNull) {
-            "read", "list", "search" -> setOf(ToolCapability.READ_AGENT_CONFIG)
-            "stats" -> setOf(ToolCapability.READ_AGENT_CONFIG)
+            "read", "list", "search", "stats", "recall_test" -> setOf(ToolCapability.READ_AGENT_CONFIG)
             else -> capabilities
         }
     }
     override val description =
         "管理 AI 的长期记忆（read/save/edit/delete/list；log=每日日志；fact=事实库；mindstream=心流；core=读/写核心档案；" +
             "sync=立刻把记忆同步到用户配置的仓库（返回收上的文件清单与跳过/失败分类）；" +
-            "stats=使用统计、冷记忆清单与常驻正文预算占用；undo=回滚到最近一次归档）。发现新的用户偏好、项目约定或架构决策时主动记录。" +
+            "stats=使用统计、冷记忆清单与常驻正文预算占用；undo=回滚到最近一次归档；" +
+            "compact=整理合并同主题碎片记忆；distill=立刻执行一次记忆蒸馏；recall_test=只读测试某句话会召回哪些记忆及是否常驻）。" +
+            "发现新的用户偏好、项目约定或架构决策时主动记录。" +
             "覆盖已有条目前必须带上 read 返回的 version（乐观锁）：版本不一致会拒绝写入并回你最新正文，合并后重试。"
 
     /** edits 数组单个元素的结构，供 function-calling 的 items schema，语义与 editFile 一致。 */
@@ -113,8 +120,9 @@ class MemoryTool @Inject constructor(
         "action" to ToolParameter(
             name = "action",
             type = ParameterType.STRING,
-            description = "操作类型：read=读取记忆正文；save=保存（创建或全量覆盖）；edit=局部编辑已有正文；delete=删除；list=列出所有记忆摘要",
-            enum = listOf("read", "save", "edit", "delete", "list", "search", "log", "fact", "mindstream", "core", "sync", "stats", "undo"),
+            description = "操作类型：read=读取记忆正文；save=保存（创建或全量覆盖）；edit=局部编辑已有正文；delete=删除；list=列出所有记忆摘要；" +
+                "search=关键词检索；log/fact/mindstream/core=写入或读写档案；sync=同步；stats=统计；undo=回滚；compact=整理合并；distill=立即蒸馏；recall_test=召回测试",
+            enum = listOf("read", "save", "edit", "delete", "list", "search", "log", "fact", "mindstream", "core", "sync", "stats", "undo", "compact", "distill", "recall_test"),
             required = true
         ),
         "name" to ToolParameter(
@@ -218,6 +226,9 @@ class MemoryTool @Inject constructor(
                 "sync" -> handleSync()
                 "stats" -> handleStats(context.projectRoot, requestedScope)
                 "undo" -> handleUndo(memoryName, scope, context.projectRoot)
+                "compact" -> handleCompact(context.projectRoot, requestedScope)
+                "distill" -> handleDistill()
+                "recall_test" -> handleRecallTest(args, context.projectRoot)
                 else -> ToolResult.Error("不支持的操作: $action", "UNSUPPORTED_ACTION")
             }
         } catch (e: Exception) {
@@ -472,6 +483,71 @@ class MemoryTool @Inject constructor(
             ?: return ToolResult.Error("「$name」没有可回滚的归档快照（或恢复失败）", "UNDO_UNAVAILABLE")
         return ToolResult.Success(JsonPrimitive("已把「$name」回滚到最近一次归档（$restored）。" +
             "本次只反滚这一个文件，同名条目的其它归档快照仍保留（要更早的版本就在归档列表里选）。"))
+    }
+
+    private suspend fun handleCompact(projectRoot: String?, requestedScope: MemoryScope?): ToolResult {
+        if (requestedScope == MemoryScope.PROJECT && projectRoot.isNullOrBlank()) {
+            return ToolResult.Error("当前未选择工作区，无法整理项目级记忆。", "NO_WORKSPACE")
+        }
+        val compactor = memoryCompactor.get()
+        val report = when (requestedScope) {
+            MemoryScope.GLOBAL -> compactor.compact(null, MemoryScope.GLOBAL)
+            MemoryScope.PROJECT -> compactor.compact(projectRoot, MemoryScope.PROJECT)
+            null -> {
+                val global = compactor.compact(null, MemoryScope.GLOBAL)
+                val project = if (!projectRoot.isNullOrBlank()) {
+                    compactor.compact(projectRoot, MemoryScope.PROJECT)
+                } else {
+                    MemoryCompactReport()
+                }
+                MemoryCompactReport(
+                    clusters = global.clusters + project.clusters,
+                    merged = global.merged + project.merged,
+                    archived = global.archived + project.archived,
+                    skipped = global.skipped + project.skipped,
+                )
+            }
+        }
+        return ToolResult.Success(JsonPrimitive(
+            "记忆整理完成：识别同类簇 ${report.clusters} 个，合并 ${report.merged} 组，" +
+                "归档旧条目 ${report.archived} 条，跳过 ${report.skipped} 组。"
+        ))
+    }
+
+    private suspend fun handleDistill(): ToolResult {
+        val wrote = memoryDistiller.get().distillIfDue(force = true)
+        return ToolResult.Success(JsonPrimitive(
+            if (wrote) "记忆蒸馏完成，已提炼并写入新的长期记忆条目。"
+            else "记忆蒸馏已执行，本次没有需要新写入的条目（可能暂无新流水素材、记忆开关未开或模型未配置）。"
+        ))
+    }
+
+    private fun handleRecallTest(args: Map<String, JsonElement>, projectRoot: String?): ToolResult {
+        val query = (args["query"] ?: args["name"])?.jsonPrimitive?.contentOrNull?.trim()
+        if (query.isNullOrEmpty()) return ToolResult.Error("recall_test 操作需要 query 参数", "MISSING_QUERY")
+        val limit = (args["limit"] as? JsonPrimitive)?.intOrNull ?: 10
+        if (limit !in 1..50 || (args.containsKey("limit") && (args["limit"] as? JsonPrimitive)?.intOrNull == null)) {
+            return ToolResult.Error("limit 必须为 1–50 的整数", "INVALID_LIMIT")
+        }
+        val normalized = query.lowercase()
+        val inlinedNames = MemoryPromptRenderer.inlineBudgetReport(
+            memoryRepository.listMemoriesForPrompt(projectRoot, query, limit = Int.MAX_VALUE)
+        ).inlined.toSet()
+        val items = memoryRepository.listMemoriesForPrompt(projectRoot, query).take(limit)
+        if (items.isEmpty()) {
+            return ToolResult.Success(JsonPrimitive("召回测试「$query」：当前没有任何可注入的记忆条目。"))
+        }
+        val lines = items.mapIndexed { index, memory ->
+            val hitFields = buildList {
+                if (memory.keywords.any { kw -> memoryRepository.termsOf(kw).any { it in normalized } }) add("关键词")
+                if (memoryRepository.termsOf(memory.name).any { it in normalized }) add("名称")
+                if (memoryRepository.termsOf(memory.description).any { it in normalized }) add("摘要")
+            }
+            val hitLabel = if (hitFields.isEmpty()) "未直接词面命中（按排序入选）" else "命中: ${hitFields.joinToString("/")}"
+            val inlineLabel = if (memory.name in inlinedNames) "常驻全文" else "仅摘要索引"
+            "${index + 1}. ${memory.name} (${memory.scope.name.lowercase()}/${memory.type.key}, $inlineLabel, $hitLabel): ${memory.description}"
+        }.joinToString("\n")
+        return ToolResult.Success(JsonPrimitive("召回测试「$query」（展示前 ${items.size} 条，只读未计数）：\n$lines"))
     }
 
     private fun handleRead(name: String?, scope: MemoryScope?, projectRoot: String?): ToolResult {

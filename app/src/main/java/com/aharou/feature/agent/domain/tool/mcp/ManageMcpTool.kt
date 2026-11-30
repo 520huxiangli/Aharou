@@ -35,13 +35,13 @@ class ManageMcpTool @Inject constructor(
     }
 
     override val name = "manageMcp"
-    override val description = "管理 Model Context Protocol (MCP) 服务器。支持添加、删除与列表查询。添加/删除会修改 Agent 配置，不会自动安装 Node/Python 等运行时。"
+    override val description = "管理 Model Context Protocol (MCP) 服务器。支持添加、删除、列表查询与立即重连。添加/删除会修改 Agent 配置，不会自动安装 Node/Python 等运行时。"
     override val permissionPolicy = ToolPermissionPolicy.ASK
     override val capabilities = setOf(ToolCapability.MODIFY_AGENT_CONFIG)
 
     override fun effectiveCapabilities(args: Map<String, JsonElement>): Set<ToolCapability> {
         return when (args["action"]?.jsonPrimitive?.contentOrNull) {
-            "list" -> setOf(ToolCapability.READ_AGENT_CONFIG)
+            "list", "reconnect" -> setOf(ToolCapability.READ_AGENT_CONFIG)
             else -> capabilities
         }
     }
@@ -50,13 +50,13 @@ class ManageMcpTool @Inject constructor(
         "action" to ToolParameter(
             name = "action",
             type = ParameterType.STRING,
-            description = "操作类型：list=列出服务器；add_stdio=添加本地 stdio 服务；add_http=添加远程 HTTP 服务；remove=移除服务器",
-            enum = listOf("list", "add_stdio", "add_http", "remove")
+            description = "操作类型：list=列出服务器；add_stdio=添加本地 stdio 服务；add_http=添加远程 HTTP 服务；remove=移除服务器；reconnect=立即重连单个或当前工作区全部服务器",
+            enum = listOf("list", "add_stdio", "add_http", "remove", "reconnect")
         ),
         "server_name" to ToolParameter(
             name = "server_name",
             type = ParameterType.STRING,
-            description = "MCP 服务器名称（操作非 list 时必填），只能含 ASCII 字母、数字、下划线与连字符",
+            description = "MCP 服务器名称（add_stdio/add_http/remove 必填；reconnect 可选，省略则重载当前工作区），只能含 ASCII 字母、数字、下划线与连字符",
             required = false
         ),
         "keep_alive" to ToolParameter(
@@ -106,6 +106,7 @@ class ManageMcpTool @Inject constructor(
             "add_stdio" -> "添加本地 MCP server: $server ($scopeLabel)"
             "add_http" -> "添加 HTTP MCP server: $server ($scopeLabel)"
             "remove" -> "移除 MCP server: $server ($scopeLabel)"
+            "reconnect" -> "重连 MCP server: ${args["server_name"]?.jsonPrimitive?.contentOrNull ?: "当前工作区全部"}"
             "list" -> "列出 MCP server ($scopeLabel)"
             else -> "管理 MCP server"
         }
@@ -232,6 +233,31 @@ class ManageMcpTool @Inject constructor(
                     if (outcome != McpUpdateOutcome.OK) return outcomeFailure(outcome)
                     
                     ToolResult.Success(JsonPrimitive("成功添加 $scopeLabel HTTP MCP server: $name. 配置将在下一次会话生效。"))
+                }
+                "reconnect" -> {
+                    val manager = mcpManager.get()
+                    val serverName = args["server_name"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    val effectiveWs = targetWorkspace ?: manager.activeWorkspacePath
+                    if (serverName != null) {
+                        val found = manager.reloadServer(effectiveWs, serverName)
+                        if (!found) return ToolResult.Error("未找到 MCP server: $serverName", "MCP_SERVER_NOT_FOUND")
+                        val status = manager.statusesFor(effectiveWs).firstOrNull { it.name == serverName }
+                        val detail = status?.let { s ->
+                            val err = s.error?.takeIf { it.isNotBlank() }?.let { "——$it" }.orEmpty()
+                            "状态：${s.state}（工具数 ${s.toolCount}）$err"
+                        } ?: "已触发重连"
+                        ToolResult.Success(JsonPrimitive("已重连 MCP server「$serverName」（工作区 $effectiveWs）：$detail"))
+                    } else {
+                        manager.reload()
+                        val live = manager.statusesFor(manager.activeWorkspacePath).joinToString("；") { s ->
+                            val err = s.error?.takeIf { it.isNotBlank() }?.let { "——$it" }.orEmpty()
+                            "${s.name}=${s.state}(${s.toolCount})$err"
+                        }
+                        ToolResult.Success(JsonPrimitive(
+                            "已重载工作区 ${manager.activeWorkspacePath} 的 MCP 服务" +
+                                if (live.isNotBlank()) "：$live" else "（无已配置服务）"
+                        ))
+                    }
                 }
                 else -> ToolResult.Error("未知的 action: $action")
             }

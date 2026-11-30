@@ -1,6 +1,7 @@
 package com.aharou.feature.agent.domain.container
 
 import android.content.Context
+import com.aharou.core.pure.posixShellQuote
 import java.io.File
 
 /**
@@ -71,8 +72,7 @@ internal fun buildTawcrootArgv(
 }
 
 /** POSIX 单引号转义：引号内除单引号本身外一切原样，单引号写成 `'\''`。 */
-internal fun shellQuote(value: String): String =
-    "'" + value.replace("'", "'\\''") + "'"
+internal fun shellQuote(value: String): String = posixShellQuote(value)
 
 /**
  * tawcroot 只收 `源:目标` 形式，不认 proot 那种单路径简写（原地绑定）；
