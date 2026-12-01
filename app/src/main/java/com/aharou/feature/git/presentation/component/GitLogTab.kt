@@ -93,12 +93,15 @@ internal fun LogTab(
     commitFiles: Map<String, List<GitFileChange>>,
     loadingCommit: String?,
     graphLoadingMore: Boolean,
+    isShallowRepo: Boolean = false,
+    unshallowing: Boolean = false,
     listState: LazyListState,
     detailHash: String?,
     onOpenCommit: (String) -> Unit,
     onCloseCommit: () -> Unit,
     onFileDiff: (String, String) -> Unit,
     onLoadMore: () -> Unit,
+    onUnshallow: () -> Unit = {},
     onCreateBranchAtCommit: (String, String) -> Unit = { _, _ -> },
     onCreateTagAtCommit: (String, String) -> Unit = { _, _ -> },
     onResetToCommit: (String, String) -> Unit = { _, _ -> }
@@ -146,6 +149,40 @@ internal fun LogTab(
     }
     val cardColor = MaterialTheme.semanticColors.cardSurface
     Column(modifier = Modifier.fillMaxSize()) {
+        if (isShallowRepo) {
+            Surface(
+                color = MaterialTheme.semanticColors.mutedSurface,
+                shape = RoundedCornerShape(Radius.md),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Spacing.lg, vertical = Spacing.xs)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = Spacing.md, vertical = Spacing.xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = stringResource(R.string.git_clone_shallow_graph_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f).padding(end = Spacing.sm)
+                    )
+                    TextButton(
+                        onClick = onUnshallow,
+                        enabled = !unshallowing
+                    ) {
+                        if (unshallowing) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 1.8.dp)
+                            Spacer(Modifier.width(Spacing.xs))
+                        }
+                        Text(stringResource(R.string.git_clone_unshallow))
+                    }
+                }
+            }
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()

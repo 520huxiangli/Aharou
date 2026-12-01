@@ -2,6 +2,7 @@ package com.aharou.core.net
 
 import java.io.File
 import java.nio.file.Files
+import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -23,6 +24,18 @@ class GitHubDnsFallbackTest {
 
     /** 192.0.2.1 属 RFC5737 的 TEST-NET-1，保证连不上。 */
     private val deadIp = "192.0.2.1"
+
+    @After
+    fun resetHooks() {
+        GitHubDnsFallback.reachableProber = GitHubDnsFallback::class.java
+            .getDeclaredMethod("isReachable", String::class.java)
+            .let { m ->
+                m.isAccessible = true
+                { ip: String -> m.invoke(GitHubDnsFallback, ip) as Boolean }
+            }
+        GitHubDnsFallback.candidateCollector = null
+        GitHubDnsFallback.clearTestCaches()
+    }
 
     private fun rootfsWithBlock(stamp: Long, vararg entries: Pair<String, String>): File {
         val rootfs = Files.createTempDirectory("dns-fallback-test").toFile()
@@ -58,5 +71,34 @@ class GitHubDnsFallbackTest {
         assertFalse("失效 IP 不该继续留在块里", text.contains(deadIp))
         assertTrue("重注入后仍要覆盖默认域名", text.contains("github.com"))
         assertTrue("块外原有条目不能被清掉", text.contains("127.0.0.1 localhost"))
+    }
+
+    @Test
+    fun picksFastestIpDuringSpeedProbeAndFallsBackWhenBytesAreZero() {
+        GitHubDnsFallback.clearTestCaches()
+        val slowIp = "1.1.1.1"
+        val fastIp = "8.8.8.8"
+        val deadCandidate = "9.9.9.9"
+        GitHubDnsFallback.candidateCollector = { host ->
+            when (host) {
+                "github.com" -> listOf(slowIp, fastIp, deadCandidate)
+                else -> listOf(fastIp)
+            }
+        }
+        GitHubDnsFallback.reachableProber = { ip -> ip != deadCandidate }
+        GitHubDnsFallback.speedProber = { host, ip ->
+            when (ip) {
+                slowIp -> GitHubDnsFallback.SpeedProbeResult(ip, reachable = true, bytesRead = 10_000, elapsedMs = 500)
+                fastIp -> GitHubDnsFallback.SpeedProbeResult(ip, reachable = true, bytesRead = 65_536, elapsedMs = 100)
+                else -> GitHubDnsFallback.SpeedProbeResult(ip, reachable = false, bytesRead = 0, elapsedMs = 1500)
+            }
+        }
+
+        val rootfs = Files.createTempDirectory("dns-speed-test").toFile()
+        val injected = GitHubDnsFallback.ensureResolvable(rootfs, forceRefresh = true)
+        assertNotNull(injected)
+        val text = hostsText(rootfs)
+        assertTrue("应选中速度最快的 IP", text.contains("$fastIp github.com"))
+        assertFalse("慢 IP 不应被写入 github.com", text.contains("$slowIp github.com"))
     }
 }

@@ -40,8 +40,9 @@ class DelegatingCommandEngine @Inject constructor(
     override fun runCommandStream(
         command: String,
         projectPath: String?,
-        timeoutMs: Long
-    ): Flow<CommandEvent> = delegate(projectPath).runCommandStream(command, projectPath, timeoutMs)
+        timeoutMs: Long,
+        idleTimeoutMs: Long?
+    ): Flow<CommandEvent> = delegate(projectPath).runCommandStream(command, projectPath, timeoutMs, idleTimeoutMs)
 
     override suspend fun runCommandSync(
         command: String,

@@ -57,6 +57,12 @@ object AppProxy {
         providerRegistry = registry
     }
 
+    /** 是否已启用且配置完整的全局代理（供 Git 克隆决定直连优先还是国内加速镜像优先）。 */
+    fun isGlobalProxyActive(): Boolean {
+        val cfg = config()
+        return cfg.enabled && cfg.valid
+    }
+
     private fun config(): ProxyConfig {
         val ctx = appContext ?: return ProxyConfig()
         return ProxySettingsRepository.readConfig(ctx)

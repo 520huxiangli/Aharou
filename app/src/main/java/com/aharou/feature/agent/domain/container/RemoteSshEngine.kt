@@ -178,28 +178,48 @@ class RemoteSshEngine @Inject constructor(
     override fun runCommandStream(
         command: String,
         projectPath: String?,
-        timeoutMs: Long
+        timeoutMs: Long,
+        idleTimeoutMs: Long?
     ): Flow<CommandEvent> = flow {
         ensureConnectedFor(projectPath)
-        emitAll(streamExec(command, projectPath, timeoutMs))
+        emitAll(streamExec(command, projectPath, timeoutMs, idleTimeoutMs))
     }.flowOn(Dispatchers.IO)
 
     private fun streamExec(
         command: String,
         projectPath: String?,
-        timeoutMs: Long
+        timeoutMs: Long,
+        idleTimeoutMs: Long? = null
     ): Flow<CommandEvent> = channelFlow {
         val effectiveTimeout = timeoutMs.coerceIn(1L, CommandEngine.MAX_TIMEOUT_MS)
-        FileLogger.d(TAG, "执行命令(远程流式) cwd=$projectPath timeout=${effectiveTimeout}ms: ${sanitizeCommandForLog(command)}")
+        val effectiveIdle = idleTimeoutMs?.coerceIn(1L, CommandEngine.MAX_TIMEOUT_MS)
+        FileLogger.d(TAG, "执行命令(远程流式) cwd=$projectPath timeout=${effectiveTimeout}ms idle=${effectiveIdle}ms: ${sanitizeCommandForLog(command)}")
         val session = connection.startExecSession(buildCdCommand(command, projectPath))
         val timedOut = AtomicBoolean(false)
+        val lastProgressAt = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
         val watchScope = CoroutineScope(Dispatchers.IO + Job())
         val watchdog = watchScope.launch {
-            delay(effectiveTimeout)
-            if (session.isOpen) {
-                timedOut.set(true)
-                FileLogger.w(TAG, "命令超时(${effectiveTimeout}ms)已终止: ${sanitizeCommandForLog(command)}")
-                runCatching { session.close() }
+            if (effectiveIdle != null) {
+                val startedAt = System.currentTimeMillis()
+                while (session.isOpen) {
+                    val now = System.currentTimeMillis()
+                    val remainingTotal = effectiveTimeout - (now - startedAt)
+                    val remainingIdle = effectiveIdle - (now - lastProgressAt.get())
+                    if (remainingTotal <= 0L || remainingIdle <= 0L) {
+                        timedOut.set(true)
+                        FileLogger.w(TAG, "远程流式命令超时已终止(total=${now - startedAt}ms, idle=${now - lastProgressAt.get()}ms): ${sanitizeCommandForLog(command)}")
+                        runCatching { session.close() }
+                        return@launch
+                    }
+                    delay(minOf(remainingTotal, remainingIdle, 5_000L).coerceAtLeast(500L))
+                }
+            } else {
+                delay(effectiveTimeout)
+                if (session.isOpen) {
+                    timedOut.set(true)
+                    FileLogger.w(TAG, "命令超时(${effectiveTimeout}ms)已终止: ${sanitizeCommandForLog(command)}")
+                    runCatching { session.close() }
+                }
             }
         }
         // 取消监听挂在当前 job 下、用 awaitCancellation 挂起：父 job 一取消就立刻走到 finally。
@@ -218,7 +238,10 @@ class RemoteSshEngine @Inject constructor(
         try {
             // stdout 与 stderr 并发逐行 emit：本地引擎 redirectErrorStream(true) 是合并语义，
             // 远程 exec 通道两路分离，不读 stderr 会丢掉 `command not found`、编译错误、--progress 等。
-            pumpMergedOutput(session) { send(CommandEvent.Line(it)) }
+            pumpMergedOutput(session) {
+                lastProgressAt.set(System.currentTimeMillis())
+                send(CommandEvent.Line(it))
+            }
             // sshj 的 exitStatus 在流 EOF 后未必就绪，close 后才保证有值（与同步路径一致）
             runCatching { session.close() }
             val exitCode = session.exitStatus

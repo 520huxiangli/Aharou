@@ -9,7 +9,12 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 /**
  * 容器内域名解析兜底。
@@ -45,13 +50,14 @@ object GitHubDnsFallback {
 
     private const val DOH_ENDPOINT = "https://223.5.5.5/resolve"
     private const val CONNECT_TIMEOUT_MS = 2500L
-    private const val PROBE_TIMEOUT_MS = 1000
+    private const val PROBE_TIMEOUT_MS = 1800
+    private const val SPEED_READ_TIMEOUT_MS = 3000
 
     /**
-     * 探测总预算。调用链（buildContainerEnv → buildSession）不是 suspend，可能落在主线程，
-     * 所以卡死上限比探测精度更重要。宿主侧解析命中缓存时通常在毫秒级，正常路径远用不到这个。
+     * 探测总预算。核心下载域名会并发做轻量 HTTPS 测速，预算设到 6000ms，
+     * 通过后台线程池并发执行以避免单点拖慢。
      */
-    private const val TOTAL_BUDGET_MS = 3000L
+    private const val TOTAL_BUDGET_MS = 6000L
 
     /** 同一批域名的两次注入检查最小间隔：注入含解析与写文件，不该随每条容器命令跑。 */
     private const val CHECK_INTERVAL_MS = 5 * 60 * 1000L
@@ -59,8 +65,20 @@ object GitHubDnsFallback {
     /** 探活结果缓存有效期：与检查间隔一致，避免命令密集时反复做 TCP 探测。 */
     private const val REACHABILITY_TTL_MS = 5 * 60 * 1000L
 
-    /** 已注入内容的保留时长。过期重新解析，使站点换 IP 时能自愈。 */
-    private const val REFRESH_AFTER_MS = 7 * 24 * 3600 * 1000L
+    /** 测速结果缓存有效期：30 分钟内复用最佳测速结论，避免每条 git 命令重新测速。 */
+    private const val SPEED_CACHE_TTL_MS = 30 * 60 * 1000L
+
+    /** 已注入内容的保留时长：24 小时过期重新解析测速，慢 IP 最多影响一天。 */
+    private const val REFRESH_AFTER_MS = 24 * 3600 * 1000L
+
+    /** 并发测速最多取前几个候选公网 IP，控制探测开销。 */
+    private const val MAX_SPEED_CANDIDATES = 4
+
+    /** 测速最多读取 64 KiB 即可区分快慢节点。 */
+    private const val SPEED_PROBE_MAX_BYTES = 65536
+
+    /** 需要测速择优的核心下载域名（其余域名只做 443 可达探测）。 */
+    private val SPEED_TEST_HOSTS = setOf("github.com", "codeload.github.com")
 
     private const val BEGIN_MARKER = "# >>> Aharou DNS 兜底（解析失败时注入，整段删掉即还原）"
     private const val END_MARKER = "# <<< Aharou DNS 兜底"
@@ -104,7 +122,39 @@ object GitHubDnsFallback {
      * 会把探活放大成每秒一次 TCP 连接（线上实测一天 320 次重解析）。IP 可达性不会秒级变化，
      * 给结果加 5 分钟缓存，让重复探活归零；真失效了最坏也就多等一个周期。
      */
-    private val reachabilityCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Boolean, Long>>()
+    /** 轻量测速结果：bytesRead <= 0 表示未拿到 HTTP 响应体（可能仅 TCP 可达或超时）。 */
+    internal data class SpeedProbeResult(
+        val ip: String,
+        val reachable: Boolean,
+        val bytesRead: Int,
+        val elapsedMs: Long,
+    ) {
+        val throughputKBps: Double
+            get() = if (bytesRead > 0 && elapsedMs > 0L) bytesRead * 1000.0 / 1024.0 / elapsedMs else 0.0
+    }
+
+    private data class CachedSpeedSelection(
+        val ip: String,
+        val speedKBps: Double,
+        val elapsedMs: Long,
+        val at: Long,
+    )
+
+    private val reachabilityCache = ConcurrentHashMap<String, Pair<Boolean, Long>>()
+    private val speedSelectionCache = ConcurrentHashMap<String, CachedSpeedSelection>()
+    private val probeExecutor = Executors.newCachedThreadPool()
+
+    /** 测试可替换的探活与测速钩子，生产环境默认直连真测。 */
+    internal var reachableProber: (String) -> Boolean = ::isReachable
+    internal var speedProber: (host: String, ip: String) -> SpeedProbeResult = ::probeHttpsSpeed
+    internal var candidateCollector: ((String) -> List<String>)? = null
+
+    internal fun clearTestCaches() {
+        lastCheckAt = 0L
+        lastTargets = emptyList()
+        reachabilityCache.clear()
+        speedSelectionCache.clear()
+    }
 
     private val dohClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -119,7 +169,11 @@ object GitHubDnsFallback {
      *
      * @return 实际写入时返回写入内容，未改动返回 null。
      */
-    fun ensureResolvable(rootfs: File, extraHosts: List<String> = emptyList()): String? {
+    fun ensureResolvable(
+        rootfs: File,
+        extraHosts: List<String> = emptyList(),
+        forceRefresh: Boolean = false
+    ): String? {
         val targets = (DEFAULT_HOSTS + extraHosts)
             .map { it.trim().lowercase() }
             .filter { HOST_RE.matches(it) }
@@ -129,7 +183,7 @@ object GitHubDnsFallback {
         // 节流按「目标集合」判定：同一批域名 5 分钟内不重复检查，但换了新域名（比如从
         // github 换到 cnb.cool）要立刻处理，否则用户克隆失败后重试依然被跳过。
         val now = System.currentTimeMillis()
-        if (targets == lastTargets && now - lastCheckAt < CHECK_INTERVAL_MS) return null
+        if (!forceRefresh && targets == lastTargets && now - lastCheckAt < CHECK_INTERVAL_MS) return null
         lastTargets = targets
         lastCheckAt = now
 
@@ -139,10 +193,8 @@ object GitHubDnsFallback {
 
         // 已注入的块覆盖了本次全部目标、未过期，且里面的 IP 还连得上，才不动。新鲜度写进文件本身，
         // 进程重启后依然有效（lastCheckAt 只是进程内的节流）。
-        // 光看时间戳不够：名单里的 GitHub IP 会变差，一旦写进 hosts，容器里的 git 会一直失败到这个
-        // 块过期（REFRESH_AFTER_MS）为止，所以这里顺手探活一次（有 5 分钟节流兜着，不会每条命令都探）。
         val injected = parseBlock(existing)
-        if (injected != null && !isStale(injected.stamp, now) && targets.all { it in injected.hosts }) {
+        if (!forceRefresh && injected != null && !isStale(injected.stamp, now) && targets.all { it in injected.hosts }) {
             // 假 IP（198.18.x.x 之类）也要当成失效：它们被 VPN 接管后照样「可达」，
             // 但容器里的 git 会一直失败——不这样判，旧条目会一直续命。
             val alive = injected.entries
@@ -156,7 +208,7 @@ object GitHubDnsFallback {
             )
         }
 
-        val resolved = targets.mapNotNull { host -> pickIp(host)?.let { host to it } }
+        val resolved = targets.mapNotNull { host -> pickBestIp(host, forceRefresh)?.let { host to it } }
         if (resolved.isEmpty()) {
             FileLogger.w(TAG, "解析不出可用地址，放弃注入：${targets.joinToString()}")
             return null
@@ -166,12 +218,19 @@ object GitHubDnsFallback {
         val content = buildString {
             appendLine(BEGIN_MARKER)
             appendLine("$STAMP_PREFIX$now")
-            resolved.forEach { (host, ip) -> appendLine("$ip $host") }
+            resolved.forEach { (host, picked) -> appendLine("${picked.ip} $host") }
             appendLine(END_MARKER)
         }
         return runCatching {
             hostsFile.writeText((stripBlock(existing).trimEnd() + "\n\n" + content).trimStart('\n'))
-            FileLogger.i(TAG, "已注入 hosts：${resolved.joinToString { "${it.first}→${it.second}" }}")
+            val summary = resolved.joinToString { (host, picked) ->
+                if (picked.speedKBps > 0.0) {
+                    "$host→${picked.ip}(${"%.1f".format(picked.speedKBps)} KB/s, ${picked.elapsedMs}ms)"
+                } else {
+                    "$host→${picked.ip}"
+                }
+            }
+            FileLogger.i(TAG, "已注入 hosts：$summary")
             content
         }.onFailure {
             FileLogger.w(TAG, "写入 rootfs hosts 失败：${hostsFile.absolutePath}（${it.message}）")
@@ -216,13 +275,15 @@ object GitHubDnsFallback {
 
     private fun isStale(stamp: Long, now: Long): Boolean = now - stamp > REFRESH_AFTER_MS
 
+    private data class PickedIp(val ip: String, val speedKBps: Double = 0.0, val elapsedMs: Long = 0L)
+
     /** 带缓存的探活：同一 IP 在 [REACHABILITY_TTL_MS] 内只真正连一次。 */
     private fun isReachableCached(ip: String): Boolean {
         val now = System.currentTimeMillis()
         reachabilityCache[ip]?.let { (alive, at) ->
             if (now - at < REACHABILITY_TTL_MS) return alive
         }
-        val alive = isReachable(ip)
+        val alive = reachableProber(ip)
         reachabilityCache[ip] = alive to now
         return alive
     }
@@ -253,6 +314,117 @@ object GitHubDnsFallback {
         }
     }
 
+    /**
+     * 挑选最佳可用 IP：
+     * - 核心下载域名（github.com / codeload.github.com）对前几个候选并发做轻量 HTTPS 测速，选吞吐最快者；
+     * - 其余域名按优先级挑第一个 443 可达的公网 IP。
+     */
+    private fun pickBestIp(host: String, forceRefresh: Boolean = false): PickedIp? {
+        if (host in SPEED_TEST_HOSTS) {
+            val now = System.currentTimeMillis()
+            if (!forceRefresh) {
+                speedSelectionCache[host]?.let { cached ->
+                    if (now - cached.at < SPEED_CACHE_TTL_MS && isUsableIp(cached.ip) && isReachableCached(cached.ip)) {
+                        return PickedIp(cached.ip, cached.speedKBps, cached.elapsedMs)
+                    }
+                }
+            }
+            val candidates = collectCandidateIps(host).take(MAX_SPEED_CANDIDATES)
+            if (candidates.isNotEmpty()) {
+                val results = probeSpeedConcurrently(host, candidates)
+                val bestWithBytes = results
+                    .filter { it.reachable && it.bytesRead > 0 }
+                    .maxByOrNull { it.throughputKBps }
+                val picked = bestWithBytes ?: results.firstOrNull { it.reachable }
+                if (picked != null) {
+                    val speed = picked.throughputKBps
+                    speedSelectionCache[host] = CachedSpeedSelection(picked.ip, speed, picked.elapsedMs, now)
+                    reachabilityCache[picked.ip] = true to now
+                    FileLogger.d(
+                        TAG,
+                        "$host 候选测速: " + results.joinToString { r ->
+                            if (!r.reachable) "${r.ip}=不可达"
+                            else if (r.bytesRead > 0) "${r.ip}=${"%.1f".format(r.throughputKBps)}KB/s(${r.elapsedMs}ms)"
+                            else "${r.ip}=仅握手(${r.elapsedMs}ms)"
+                        } + " -> 选用 ${picked.ip}"
+                    )
+                    return PickedIp(picked.ip, speed, picked.elapsedMs)
+                }
+            }
+        }
+        return pickIp(host)?.let { PickedIp(it) }
+    }
+
+    private fun collectCandidateIps(host: String): List<String> {
+        candidateCollector?.let { collector ->
+            return collector(host).filter { isUsableIp(it) }.distinct()
+        }
+        val candidates = LinkedHashSet<String>()
+        resolveOnHost(host)?.takeIf { isUsableIp(it) }?.let { candidates.add(it) }
+        resolveViaDoh(host)?.takeIf { isUsableIp(it) }?.let { candidates.add(it) }
+        SEED_IPS[host]?.forEach { ip -> if (isUsableIp(ip)) candidates.add(ip) }
+        if (candidates.size < MAX_SPEED_CANDIDATES && host in DEFAULT_HOSTS) {
+            onlineSeedFor(host).forEach { ip -> if (isUsableIp(ip)) candidates.add(ip) }
+        }
+        return candidates.toList()
+    }
+
+    private fun probeSpeedConcurrently(host: String, candidates: List<String>): List<SpeedProbeResult> {
+        val tasks = candidates.map { ip -> Callable { speedProber(host, ip) } }
+        return runCatching {
+            val futures = probeExecutor.invokeAll(tasks, TOTAL_BUDGET_MS, TimeUnit.MILLISECONDS)
+            futures.mapIndexed { index, future ->
+                if (future.isDone && !future.isCancelled) {
+                    runCatching { future.get() }.getOrElse { SpeedProbeResult(candidates[index], false, 0, TOTAL_BUDGET_MS) }
+                } else {
+                    SpeedProbeResult(candidates[index], false, 0, TOTAL_BUDGET_MS)
+                }
+            }
+        }.getOrElse { emptyList() }
+    }
+
+    /**
+     * 轻量 HTTPS 测速：连上 443 后走 TLS 测真实 HTTP 吞吐（读最多 64 KiB 计时）。
+     *
+     * 对 `github.com` 直接测 `/git/git/info/refs?service=git-upload-pack`（与实际 `git clone` 同一路由），
+     * 避免出现「`/robots.txt` 秒通但 `git-upload-pack` 节点卡死」的假阳性；
+     * 连接超时与读取超时分开设置，防止 TLS 握手略慢就把读包时间全吃光。
+     */
+    private fun probeHttpsSpeed(host: String, ip: String): SpeedProbeResult {
+        val started = System.currentTimeMillis()
+        var tlsReached = false
+        var total = 0
+        val probePath = if (host == "github.com") "/git/git/info/refs?service=git-upload-pack" else "/robots.txt"
+        return runCatching {
+            Socket().use { raw ->
+                raw.soTimeout = SPEED_READ_TIMEOUT_MS
+                raw.connect(InetSocketAddress(ip, 443), PROBE_TIMEOUT_MS)
+                val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                (factory.createSocket(raw, host, 443, true) as SSLSocket).use { ssl ->
+                    ssl.soTimeout = SPEED_READ_TIMEOUT_MS
+                    ssl.startHandshake()
+                    tlsReached = true
+                    val req = "GET $probePath HTTP/1.1\r\nHost: $host\r\nUser-Agent: git/2.40\r\nConnection: close\r\n\r\n"
+                    val out = ssl.outputStream
+                    out.write(req.toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                    val inp = ssl.inputStream
+                    val buf = ByteArray(8192)
+                    while (total < SPEED_PROBE_MAX_BYTES) {
+                        val n = inp.read(buf, 0, minOf(buf.size, SPEED_PROBE_MAX_BYTES - total))
+                        if (n <= 0) break
+                        total += n
+                    }
+                    val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+                    SpeedProbeResult(ip, reachable = true, bytesRead = total, elapsedMs = elapsed)
+                }
+            }
+        }.getOrElse {
+            val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+            SpeedProbeResult(ip, reachable = tlsReached, bytesRead = total, elapsedMs = elapsed)
+        }
+    }
+
     /** 按优先级挑一个 443 实测可达的真实 IP；超出总预算就放弃。 */
     private fun pickIp(host: String): String? {
         val deadline = System.currentTimeMillis() + TOTAL_BUDGET_MS
@@ -267,14 +439,14 @@ object GitHubDnsFallback {
         SEED_IPS[host]?.let { seeds ->
             for (ip in seeds) {
                 if (System.currentTimeMillis() >= deadline) break
-                if (isUsableIp(ip) && isReachable(ip)) return ip
+                if (isUsableIp(ip) && isReachableCached(ip)) return ip
             }
         }
         // 前面全落空才拉在线列表：它有网给开销，不能拖慢每一条命令
         if (host in DEFAULT_HOSTS) {
             for (ip in onlineSeedFor(host)) {
                 if (System.currentTimeMillis() >= deadline) break
-                if (isUsableIp(ip) && isReachable(ip)) return ip
+                if (isUsableIp(ip) && isReachableCached(ip)) return ip
             }
         }
         return null

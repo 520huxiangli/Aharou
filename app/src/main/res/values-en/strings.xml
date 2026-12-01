@@ -1358,6 +1358,16 @@
     <string name="git_clone_workspace_failed">Could not create workspace "%1$s"</string>
     <string name="git_cloning_hint">Cloning repository, please wait…</string>
     <string name="git_cloning_progress">Cloning repository… %1$d%%</string>
+    <string name="git_clone_shallow_label">Full history (slower)</string>
+    <string name="git_clone_shallow_desc">Shallow clone fetches the latest commit only for much faster cloning; enable or unshallow later if you need full history</string>
+    <string name="git_clone_shallow_graph_hint">Shallow clone: only the latest commit is shown</string>
+    <string name="git_clone_unshallow">Fetch full history</string>
+    <string name="git_clone_external_storage_hint">This workspace is on external phone storage (FUSE), so checking out small files will be noticeably slower than internal storage</string>
+    <string name="git_clone_phase_counting">Counting objects…</string>
+    <string name="git_clone_phase_compressing">Compressing objects…</string>
+    <string name="git_clone_phase_receiving">Receiving</string>
+    <string name="git_clone_phase_resolving">Resolving deltas</string>
+    <string name="git_clone_phase_checkout">Checking out</string>
     <string name="git_commit_dialog_title">Commit Changes</string>
     <string name="git_commit_message">Commit message</string>
     <string name="git_tracking_branch">Tracking %1$s</string>

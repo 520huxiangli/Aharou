@@ -43,12 +43,15 @@ interface CommandEngine {
      * 流式执行命令：每读到一行就 emit 一个 [CommandEvent.Line]，命令结束 emit [CommandEvent.Exit]。
      * 首次调用可能触发后端初始化（本地会解压 rootfs）。
      *
-     * [timeoutMs] 为命令最长执行时间（毫秒），超时后强制终止并追加超时提示。
+     * [timeoutMs] 为命令最长总执行时间（毫秒），超时后强制终止并追加超时提示；
+     * [idleTimeoutMs] 非 null 时启用无进展看门狗：只要持续有输出就续期，连续静默超过该时长才终止，
+     * 避免大仓库克隆在正常下载途中被固定超时误杀。
      */
     fun runCommandStream(
         command: String,
         projectPath: String? = null,
-        timeoutMs: Long = DEFAULT_TIMEOUT_MS
+        timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+        idleTimeoutMs: Long? = null
     ): Flow<CommandEvent>
 
     /**

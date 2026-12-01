@@ -182,8 +182,13 @@ class LinuxContainerEngine @Inject constructor(
             .distinct()
             .toList()
         if (hosts.isEmpty()) return
+        val isClone = command.contains(" clone ")
         runCatching {
-            com.aharou.core.net.GitHubDnsFallback.ensureResolvable(containerInstaller.rootfsDirFor(profile), hosts)
+            com.aharou.core.net.GitHubDnsFallback.ensureResolvable(
+                containerInstaller.rootfsDirFor(profile),
+                hosts,
+                forceRefresh = isClone,
+            )
         }.onFailure { FileLogger.d(TAG, "域名兑底失败：${it.message}") }
     }
 
@@ -204,7 +209,8 @@ class LinuxContainerEngine @Inject constructor(
     override fun runCommandStream(
         command: String,
         projectPath: String?,
-        timeoutMs: Long
+        timeoutMs: Long,
+        idleTimeoutMs: Long?
     ): Flow<CommandEvent> = flow {
         // 本次执行用的容器：按工作区覆盖解析（没配覆盖即全局默认）。
         val profile = profileResolver.forWorkspace(projectPath)
@@ -214,7 +220,7 @@ class LinuxContainerEngine @Inject constructor(
             emit(CommandEvent.Exit(null))
             return@flow
         }
-        emitAll(streamExecNoInstall(command, projectPath, timeoutMs, profile))
+        emitAll(streamExecNoInstall(command, projectPath, timeoutMs, profile, idleTimeoutMs))
     }.flowOn(Dispatchers.IO)
     /**
      * 在容器内流式执行命令的「裸」实现：每读到一行就 emit [CommandEvent.Line]，命令结束 emit
@@ -232,10 +238,12 @@ class LinuxContainerEngine @Inject constructor(
         command: String,
         projectPath: String?,
         timeoutMs: Long,
-        profile: ContainerProfile
+        profile: ContainerProfile,
+        idleTimeoutMs: Long? = null
     ): Flow<CommandEvent> = flow {
         val effectiveTimeout = timeoutMs.coerceIn(1L, MAX_TIMEOUT_MS)
-        FileLogger.d(TAG, "执行命令(流式) cwd=$projectPath profile=${profile.id} timeout=${effectiveTimeout}ms: ${sanitizeCommandForLog(command)}")
+        val effectiveIdle = idleTimeoutMs?.coerceIn(1L, MAX_TIMEOUT_MS)
+        FileLogger.d(TAG, "执行命令(流式) cwd=$projectPath profile=${profile.id} timeout=${effectiveTimeout}ms idle=${effectiveIdle}ms: ${sanitizeCommandForLog(command)}")
         // 先记下当前已有的子进程，启动后取差集：这是不依赖 Process.pid() 的兜底定位手段
         val childrenBefore = ProcessIdentity.childPids()
         val process = startContainerProcess(command, projectPath, profile)
@@ -243,10 +251,22 @@ class LinuxContainerEngine @Inject constructor(
             ?: ProcessIdentity.childPids().minus(childrenBefore).minOrNull()?.let { ProcessIdentity.Handle(it, null) }
         identity?.let { runtimeProcessStore.record(it.pid, it.startTimeTicks, command) }
         val timedOut = AtomicBoolean(false)
+        val lastProgressAt = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
         // 看门狗跑在独立 scope（独立 Job）上：若放进包裹 emit 的 coroutineScope 里，emit 的
         // Job 与 flow 收集者不一致会触发「Flow invariant is violated」。这里仅用它在超时时杀进程。
         val watchScope = CoroutineScope(Dispatchers.IO + Job())
-        val watchdog = launchKillWatchdog(watchScope, process, identity, effectiveTimeout, timedOut, command)
+        val watchdog = ContainerCommandWatchdog.launch(
+            watchScope,
+            process,
+            identity,
+            effectiveTimeout,
+            timedOut,
+            command,
+            credentialPromptInFlight,
+            runtimeProcessStore,
+            effectiveIdle,
+            lastProgressAt,
+        )
         // 取消监听挂在当前 job 下、用 awaitCancellation 挂起：父 job 一取消它就立刻走到 finally。
         // 不能用 invokeOnCompletion——默认重载只在 job 完成时回调，而命令卡在阻塞的 readLine 上时
         // 协程不响应取消、job 停在 cancelling 永不完成，钩子便永远不触发、进程也就杀不掉。
@@ -264,6 +284,7 @@ class LinuxContainerEngine @Inject constructor(
         try {
             while (true) {
                 val line = reader.readLine() ?: break
+                lastProgressAt.set(System.currentTimeMillis())
                 emit(CommandEvent.Line(if (line.truncated) "${line.text}\n$LINE_TRUNCATED_NOTE" else line.text))
             }
             val exitCode = process.waitFor()
@@ -416,7 +437,9 @@ class LinuxContainerEngine @Inject constructor(
             var exitCode: Int? = null
             try {
                 coroutineScope {
-                    val watchdog = launchKillWatchdog(this, process, identity, effectiveTimeout, timedOut, command)
+                    val watchdog = ContainerCommandWatchdog.launch(
+                        this, process, identity, effectiveTimeout, timedOut, command, credentialPromptInFlight, runtimeProcessStore
+                    )
                     val reader = BoundedLineReader(InputStreamReader(process.inputStream))
                     try {
                         while (true) {
@@ -462,62 +485,8 @@ class LinuxContainerEngine @Inject constructor(
      * 在途则宽限一段（1min）再查，直至不在途才杀；绝对上限 [MAX_TIMEOUT_MS]（30min）即便在途
      * 也兜底杀，避免事实无限等待。终端 PTY 路径不经 watchdog（[TerminalSessionManager] 裸 tty），天然最耐等。
      */
-    private fun launchKillWatchdog(
-        scope: CoroutineScope,
-        process: Process,
-        identity: ProcessIdentity.Handle?,
-        timeoutMs: Long,
-        timedOut: AtomicBoolean,
-        command: String
-    ): Job = scope.launch {
-        var remaining = timeoutMs
-        var totalWaited = 0L
-        while (true) {
-            delay(remaining)
-            if (!process.isAlive) return@launch
-            totalWaited += remaining
-            val inflight = credentialPromptInFlight.get()
-            if (inflight > 0 && totalWaited < MAX_TIMEOUT_MS) {
-                // 凭据弹窗在途：宽限 1min（不超过绝对上限），再回查。
-                FileLogger.i(TAG, "凭据弹窗在途(${inflight})，watchdog 暂缓，再等 60000ms: ${sanitizeCommandForLog(command)}")
-                remaining = minOf(60_000L, MAX_TIMEOUT_MS - totalWaited)
-                continue
-            }
-            // 不在途，或已达 30min 绝对上限：正常超时终止。
-            timedOut.set(true)
-            FileLogger.w(TAG, "命令执行超过 ${timeoutMs}ms（累计等待 ${totalWaited}ms，inflight=${inflight}），终止进程: ${sanitizeCommandForLog(command)}")
-            terminateTree(process, identity, command)
-            return@launch
-        }
-    }
-
-    /**
-     * 终止命令进程树，返回是否确认根进程已消失。
-     *
-     * 原先只对直接子进程 `destroy/destroyForcibly`：PRoot 忽略 SIGTERM，其 `--kill-on-exit`
-     * 靠 atexit 生效、又被 SIGKILL 绕过，于是只杀 proot 会把容器里的 shell 与任务留成孤儿。
-     * 改为按 [ProcessIdentity] 的代次核验收敛整棵树；拿不到 pid 时退化为原行为。
-     */
     private fun terminateTree(process: Process, identity: ProcessIdentity.Handle?, command: String) {
-        FileLogger.i(
-            TAG,
-            "终止命令进程树 alive=${process.isAlive} pid=${identity?.pid} 命令=${sanitizeCommandForLog(command)}"
-        )
-        // 不拿 Process.isAlive 做早退：Java 层的判断可能与内核不一致（实测遇到过进程还在而
-        // 信号始终没发出去），一律交给 pid 代次核验决定
-        if (identity == null) {
-            FileLogger.w(TAG, "拿不到命令进程 pid，退化为直接 destroy: ${sanitizeCommandForLog(command)}")
-            if (process.isAlive) {
-                runCatching { process.destroy() }
-                runCatching { process.destroyForcibly() }
-            }
-            return
-        }
-        if (ProcessIdentity.terminateTree(identity)) {
-            runtimeProcessStore.clear(identity.pid)
-        } else {
-            FileLogger.w(TAG, "进程树未确认终止（身份不可用或未观察到退出）: ${sanitizeCommandForLog(command)}")
-        }
+        ContainerCommandWatchdog.terminateTree(process, identity, command, runtimeProcessStore)
     }
 
     /** 超时提示行（拼进输出，喂回模型/展示给用户）。 */

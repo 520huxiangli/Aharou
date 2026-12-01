@@ -1357,6 +1357,16 @@
     <string name="git_clone_workspace_failed">无法创建工作区「%1$s」</string>
     <string name="git_cloning_hint">正在克隆仓库，请稍候…</string>
     <string name="git_cloning_progress">正在克隆仓库 %1$d%%</string>
+    <string name="git_clone_shallow_label">完整历史（更慢）</string>
+    <string name="git_clone_shallow_desc">默认只拉最新一次提交，克隆更快；需要完整记录时再开启或事后补全</string>
+    <string name="git_clone_shallow_graph_hint">当前是浅克隆，仅显示最新提交</string>
+    <string name="git_clone_unshallow">补全历史</string>
+    <string name="git_clone_external_storage_hint">当前工作区位于手机外部存储（FUSE），检出小文件会比内部工作区明显更慢</string>
+    <string name="git_clone_phase_counting">远端计数中…</string>
+    <string name="git_clone_phase_compressing">远端压缩中…</string>
+    <string name="git_clone_phase_receiving">接收对象</string>
+    <string name="git_clone_phase_resolving">解增量中</string>
+    <string name="git_clone_phase_checkout">检出文件</string>
     <string name="git_commit_dialog_title">提交更改</string>
     <string name="git_commit_message">提交信息</string>
     <string name="git_tracking_branch">跟踪 %1$s</string>

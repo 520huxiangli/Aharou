@@ -1,17 +1,15 @@
 package com.aharou.feature.git.presentation
 
 import android.content.Context
-import android.content.res.Configuration
 import androidx.annotation.StringRes
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.aharou.R
 import com.aharou.core.util.FileLogger
-import com.aharou.core.util.LineDiff
 import com.aharou.feature.agent.domain.session.SessionUseCase
 import com.aharou.feature.agent.domain.workflow.AgentWorkflow
+import com.aharou.feature.git.domain.CloneProgress
 import com.aharou.feature.git.domain.GitCommandFailureException
-import com.aharou.feature.git.domain.GitOutputTooLargeException
 import com.aharou.feature.git.domain.GitErrorMessage
 import com.aharou.feature.git.domain.GitRepository
 import com.aharou.feature.git.domain.model.GitBranch
@@ -22,23 +20,15 @@ import com.aharou.feature.git.domain.model.GitStash
 import com.aharou.feature.git.domain.model.GitStatus
 import com.aharou.feature.git.domain.model.GitTag
 import com.aharou.feature.git.presentation.component.DiffData
-import com.aharou.feature.git.presentation.component.DiffRow
-import com.aharou.feature.git.presentation.component.highlightCode
-import com.aharou.feature.git.presentation.component.inferSyntaxLanguage
 import com.aharou.feature.workspace.data.repository.WorkspaceRepository
-import com.aharou.feature.settings.data.repository.AppThemeMode
-import com.aharou.feature.settings.data.repository.ThemeSettingsRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -60,19 +50,15 @@ private fun GitGraph.toGitCommits() =
 class GitViewModel @Inject constructor(
     private val repository: GitRepository,
     @param:ApplicationContext private val context: Context,
-    private val themeSettings: ThemeSettingsRepository,
     private val agentWorkflow: AgentWorkflow,
     private val workspaceRepository: WorkspaceRepository,
-    private val sessionUseCase: SessionUseCase,
     private val preCommitController: PreCommitCheckController,
+    private val cloneController: GitCloneController,
+    private val diffCalculator: GitDiffCalculator,
 ) : ViewModel() {
 
     private companion object {
         const val TAG = "GitViewModel"
-        /** diff 行数上限：超过则跳过 LCS，避免移动端 O(n·m) 内存压力。与 FileTools 对齐。 */
-        const val MAX_DIFF_LINES = 2000
-        /** 单行长度上限：超长单行（如压缩的 JSON）渲染会撑爆 Compose Constraints，直接降级提示。 */
-        const val MAX_DIFF_LINE_LENGTH = 2000
         /** diff 两侧内容的来源标记，只进 [DiffData.oldRef]/[DiffData.newRef] 供排查，不展示给用户。 */
         const val REF_WORKTREE = "worktree"
         const val REF_INDEX = "index"
@@ -91,10 +77,15 @@ class GitViewModel @Inject constructor(
         val busy: Boolean = false,
         val toast: String? = null,
         /**
-         * 克隆进度（0–100）。git 只在 clone 期间汇报阶段百分比，故仅克隆写操作中非 null，
-         * 供 Git 页画出真实进度而不是只有一个转圈。各阶段会从 0 重数，写入时取大值保证只前进。
+         * 结构化克隆进度（阶段、加权百分比、已接收字节与速率）。仅克隆写操作中非 null。
          */
-        val cloneProgress: Int? = null,
+        val cloneProgress: CloneProgress? = null,
+        /** 当前选中的仓库是否为浅克隆（用于在提交图提示并展示「补全历史」按钮）。 */
+        val isShallowRepo: Boolean = false,
+        /** 正在执行 `git fetch --unshallow` 补全历史。 */
+        val unshallowing: Boolean = false,
+        /** 当前工作区是否位于外部手机存储（FUSE），用于在克隆对话框内提示可能偏慢。 */
+        val isExternalWorkspace: Boolean = false,
         /** 是否已配置远程仓库，控制拉取/推送按钮可用性。 */
         val hasRemote: Boolean = false,
         /** 是否已配置全局署名 user.name（git config --global），控制提交按钮可用性；无署名提交会成为失败提交。 */
@@ -156,18 +147,20 @@ class GitViewModel @Inject constructor(
         val graph: GitGraph,
         val hasRemote: Boolean,
         val hasIdentity: Boolean = false,
+        val isShallow: Boolean = false,
         val untrackedDirFiles: Map<String, List<String>> = emptyMap()
     )
 
-    /** 并发拉取轻量快照：status + graph(本地 refs) + remote + 可选 identity。 */
+    /** 并发拉取轻量快照：status + graph(本地 refs) + remote + 可选 identity/shallow。 */
     private suspend fun loadSnapshot(includeIdentity: Boolean): RepoSnapshot = coroutineScope {
         val s = async { repository.status() }
         val localRefs = async { repository.localRefsOnly() }
         val r = async { repository.hasRemote() }
         val id = async { if (includeIdentity) repository.getUserName().isNotBlank() else false }
+        val shallow = async { repository.isShallowRepository() }
         val g = async { repository.graph(refs = localRefs.await()) }
         val status = s.await()
-        RepoSnapshot(status, g.await(), r.await(), id.await(), reloadExpandedUntrackedDirs(status))
+        RepoSnapshot(status, g.await(), r.await(), id.await(), shallow.await(), reloadExpandedUntrackedDirs(status))
     }
 
     /**
@@ -246,14 +239,42 @@ class GitViewModel @Inject constructor(
                 repository.setRepoPath(effectiveRepo)
                 if (effectiveRepo == null) {
                     _state.update {
-                        it.copy(loading = false, notARepo = true, repos = repos, subdirs = subdirs, workspaceRoot = root, currentRepo = null)
+                        it.copy(
+                            loading = false,
+                            notARepo = true,
+                            repos = repos,
+                            subdirs = subdirs,
+                            workspaceRoot = root,
+                            currentRepo = null,
+                            isShallowRepo = false,
+                            isExternalWorkspace = cloneController.isCurrentWorkspaceExternal(),
+                        )
                     }
                     return@launch
                 }
                 val snap = loadSnapshot(includeIdentity = true)
                 val commits = snap.graph.toGitCommits()
                 _state.update {
-                    it.copy(loading = false, notARepo = false, status = snap.status, commits = commits, graph = snap.graph, hasRemote = snap.hasRemote, hasIdentity = snap.hasIdentity, untrackedDirFiles = snap.untrackedDirFiles, branchesLoaded = false, branchesLoading = false, branches = emptyList(), tags = emptyList(), repos = repos, subdirs = subdirs, workspaceRoot = root, currentRepo = effectiveRepo)
+                    it.copy(
+                        loading = false,
+                        notARepo = false,
+                        status = snap.status,
+                        commits = commits,
+                        graph = snap.graph,
+                        hasRemote = snap.hasRemote,
+                        hasIdentity = snap.hasIdentity,
+                        isShallowRepo = snap.isShallow,
+                        isExternalWorkspace = cloneController.isCurrentWorkspaceExternal(),
+                        untrackedDirFiles = snap.untrackedDirFiles,
+                        branchesLoaded = false,
+                        branchesLoading = false,
+                        branches = emptyList(),
+                        tags = emptyList(),
+                        repos = repos,
+                        subdirs = subdirs,
+                        workspaceRoot = root,
+                        currentRepo = effectiveRepo,
+                    )
                 }
                 // 页面已打开：后台拉取全量分支/标签，用户切到 BRANCHES tab 时无需再等。
                 loadBranches()
@@ -318,7 +339,21 @@ class GitViewModel @Inject constructor(
                 if (repository.isRepo()) {
                     val snap = loadSnapshot(includeIdentity = false)
                     val commits = snap.graph.toGitCommits()
-                    _state.update { it.copy(busy = false, cloneProgress = null, status = snap.status, commits = commits, graph = snap.graph, hasRemote = snap.hasRemote, untrackedDirFiles = snap.untrackedDirFiles, notARepo = false, toast = msg, setupGuide = guideKind ?: it.setupGuide) }
+                    _state.update {
+                        it.copy(
+                            busy = false,
+                            cloneProgress = null,
+                            status = snap.status,
+                            commits = commits,
+                            graph = snap.graph,
+                            hasRemote = snap.hasRemote,
+                            isShallowRepo = snap.isShallow,
+                            untrackedDirFiles = snap.untrackedDirFiles,
+                            notARepo = false,
+                            toast = msg,
+                            setupGuide = guideKind ?: it.setupGuide,
+                        )
+                    }
                     refreshBranchesIfLoaded()
                     onComplete?.invoke()
                 } else {
@@ -480,37 +515,141 @@ class GitViewModel @Inject constructor(
      * 成功之后——失败时当前会话与挂载点均不受影响。
      * 目标目录同时作为本次命令的挂载点，于是 `git clone <url> .` 落进目标目录而非别处。
      */
-    fun cloneRepo(workspaceName: String, url: String) = runAction(
-        R.string.git_action_clone,
-        {
-            val onProgress: (Int) -> Unit = { pct ->
-                // git 按阶段各自数到 100，取大值让进度条只前进不后退。
-                _state.update { s ->
-                    val next = maxOf(s.cloneProgress ?: 0, pct)
-                    if (s.cloneProgress == next) s else s.copy(cloneProgress = next)
+    /**
+     * 克隆仓库：
+     * - 克隆期间实时更新结构化进度；
+     * - 克隆成功后只拉轻量的 status + hasRemote + shallow 立即解除 busy 进入仓库页，
+     *   提交图、分支与仓库发现异步补充，避免收尾并发 5 条 git 命令让页面多卡 10-30 秒；
+     * - 克隆失败时自动清掉残留目录/断链，保证重试不会被卡死。
+     */
+    fun cloneRepo(workspaceName: String, url: String, fullHistory: Boolean = false) {
+        if (_state.value.busy) return
+        _state.update { it.copy(busy = true, toast = null, cloneProgress = null) }
+        viewModelScope.launch {
+            val actionName = context.getString(R.string.git_action_clone)
+            var guideKind: GitSetupGuide? = null
+            var cloneSucceeded = false
+            val msg = try {
+                cloneController.executeClone(workspaceName, url, fullHistory) { progress ->
+                    _state.update { s -> if (s.cloneProgress == progress) s else s.copy(cloneProgress = progress) }
+                }
+                cloneSucceeded = true
+                context.getString(R.string.git_toast_action_success, actionName)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                FileLogger.e(TAG, "${actionName}失败", e)
+                val raw = (e as? GitCommandFailureException)?.output ?: e.message.orEmpty()
+                if (GitErrorMessage.isAuthFailure(raw)) guideKind = GitSetupGuide.CREDENTIALS
+                context.getString(R.string.git_toast_action_failed, actionName, friendlyGitMessage(raw))
+            }
+
+            if (!cloneSucceeded) {
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        cloneProgress = null,
+                        notARepo = !repository.isRepo(),
+                        toast = msg,
+                        setupGuide = guideKind ?: it.setupGuide,
+                    )
+                }
+                return@launch
+            }
+
+            // 克隆刚成功：先查 status + hasRemote + shallow 立即开放状态页，graph/分支异步补全。
+            try {
+                val (status, hasRemote, isShallow) = coroutineScope {
+                    val s = async { repository.status() }
+                    val r = async { repository.hasRemote() }
+                    val sh = async { repository.isShallowRepository() }
+                    Triple(s.await(), r.await(), sh.await())
+                }
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        cloneProgress = null,
+                        status = status,
+                        hasRemote = hasRemote,
+                        isShallowRepo = isShallow,
+                        isExternalWorkspace = cloneController.isCurrentWorkspaceExternal(),
+                        commits = emptyList(),
+                        graph = GitGraph.EMPTY,
+                        branchesLoaded = false,
+                        branchesLoading = false,
+                        branches = emptyList(),
+                        tags = emptyList(),
+                        notARepo = false,
+                        toast = msg,
+                    )
+                }
+                // 异步补全提交图、仓库发现与分支，不再把 busy 挂在用户眼前。
+                launch {
+                    runCatching {
+                        resyncRepoDiscovery()
+                        val localRefs = repository.localRefsOnly()
+                        val graph = repository.graph(refs = localRefs)
+                        _state.update { it.copy(graph = graph, commits = graph.toGitCommits()) }
+                        loadBranches()
+                    }.onFailure { FileLogger.w(TAG, "克隆后异步补全提交图失败", it) }
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        cloneProgress = null,
+                        toast = context.getString(R.string.git_toast_action_refresh_failed, msg)
+                    )
                 }
             }
-            val current = workspaceRepository.currentPath()
-            if (workspaceRepository.isDirEmpty(current)) {
-                repository.cloneRepo(url, current, onProgress)
-            } else {
-                val target = workspaceRepository.createUniqueWorkspace(workspaceName)
-                    ?: throw GitCommandFailureException(
-                        context.getString(R.string.git_clone_workspace_failed, workspaceName)
-                    )
-                val output = repository.cloneRepo(url, target.path, onProgress)
-                // 克隆成功才落会话，失败时不在侧边栏留一个空壳；标题用真实工作区名（撞名时带后缀）。
-                sessionUseCase.upsertSession(
-                    sessionUseCase.newSessionEntity(target.path).copy(title = target.name)
-                )
-                workspaceRepository.switchToNewWorkspace(target.path)
-                // 工作区已换：旧工作区里选中的仓库路径作废，否则后续 git 命令会在旧仓库里跑。
-                repository.setRepoPath(null)
-                output
+        }
+    }
+
+    /** 补全浅克隆仓库的完整历史（`git fetch --unshallow`）。 */
+    fun unshallowRepo() {
+        if (_state.value.busy || _state.value.unshallowing) return
+        _state.update { it.copy(unshallowing = true, toast = null) }
+        viewModelScope.launch {
+            val actionName = context.getString(R.string.git_clone_unshallow)
+            val msg = try {
+                repository.unshallow()
+                context.getString(R.string.git_toast_action_success, actionName)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                FileLogger.e(TAG, "补全完整历史失败", e)
+                val raw = (e as? GitCommandFailureException)?.output ?: e.message.orEmpty()
+                context.getString(R.string.git_toast_action_failed, actionName, friendlyGitMessage(raw))
             }
-        },
-        onComplete = { resyncRepoDiscovery() }
-    )
+            runCatching {
+                val snap = loadSnapshot(includeIdentity = false)
+                _state.update {
+                    it.copy(
+                        unshallowing = false,
+                        isShallowRepo = snap.isShallow,
+                        status = snap.status,
+                        graph = snap.graph,
+                        commits = snap.graph.toGitCommits(),
+                        hasRemote = snap.hasRemote,
+                        toast = msg,
+                    )
+                }
+                refreshBranchesIfLoaded()
+            }.onFailure {
+                _state.update { it.copy(unshallowing = false, toast = context.getString(R.string.git_toast_action_refresh_failed, msg)) }
+            }
+        }
+    }
+
+    fun formatCloneProgress(progress: CloneProgress): String {
+        val phaseLabel = context.getString(cloneController.phaseLabelRes(progress.phase))
+        val pct = progress.percent
+        if (pct == null) return phaseLabel
+        if (pct >= 100) return context.getString(R.string.git_clone_finalizing)
+        val parts = mutableListOf("$phaseLabel $pct%")
+        progress.receivedBytes?.let { parts += cloneController.formatByteSize(it) }
+        progress.speedBytesPerSec?.let { parts += "${cloneController.formatByteSize(it)}/s" }
+        return parts.joinToString(" · ")
+    }
     fun pull() {
         if (!_state.value.hasRemote) {
             _state.update { it.copy(toast = context.getString(R.string.git_toast_no_remote_pull)) }
@@ -784,7 +923,7 @@ class GitViewModel @Inject constructor(
     fun loadCommitFileDiff(hash: String, path: String) {
         openDiff(path)
         viewModelScope.launch {
-            val data = runCatching { computeDiff(path, "${hash}^", hash, repository::showFileContent) }
+            val data = runCatching { diffCalculator.computeDiff(path, "${hash}^", hash, repository::showFileContent) }
                 .getOrElse { e ->
                     FileLogger.e(TAG, "加载提交文件 diff 失败: $path", e)
                     null
@@ -830,7 +969,7 @@ class GitViewModel @Inject constructor(
         openDiff(path)
         viewModelScope.launch {
             val data = runCatching {
-                computeDiff(path, oldRef, newRef, contentProvider)
+                diffCalculator.computeDiff(path, oldRef, newRef, contentProvider)
             }.getOrElse { e ->
                 FileLogger.e(TAG, "加载 diff 失败: $path", e)
                 null
@@ -852,122 +991,5 @@ class GitViewModel @Inject constructor(
         } else {
             _state.update { it.copy(diffData = data) }
         }
-    }
-
-    /**
-     * 取旧/新两份文件内容，用 [LineDiff] 算行级差异，对每行做语法高亮，组装成 [DiffData]。
- * 二进制文件（含 NUL 字节）或超大文件（任一侧超 [MAX_DIFF_LINES]）降级处理。
- * [contentProvider] 负责按 ref 取文件内容，供提交 diff 和工作区 diff 复用。
- */
-    private suspend fun computeDiff(
-        path: String,
-        oldRef: String,
-        newRef: String,
-        contentProvider: suspend (String, String) -> String
-    ): DiffData = withContext(Dispatchers.Default) {
-        val oldContent: String
-        val newContent: String
-        try {
-            oldContent = contentProvider(oldRef, path)
-            newContent = contentProvider(newRef, path)
-        } catch (e: GitOutputTooLargeException) {
-            FileLogger.i(TAG, "文件过大，跳过 diff 内容: $path")
-            return@withContext DiffData(path, oldRef, newRef, emptyList(), 0, 0, isLarge = true)
-        }
-
-        // 二进制检测：git show 对二进制文件返回乱码，直接看是否含 NUL。
-        if (oldContent.contains('\u0000') || newContent.contains('\u0000')) {
-            return@withContext DiffData(path, oldRef, newRef, emptyList(), 0, 0, isBinary = true)
-        }
-
-        val oldLines = oldContent.split('\n')
-        val newLines = newContent.split('\n')
-        if (maxOf(oldLines.size, newLines.size) > MAX_DIFF_LINES ||
-            oldLines.any { it.length > MAX_DIFF_LINE_LENGTH } ||
-            newLines.any { it.length > MAX_DIFF_LINE_LENGTH }
-        ) {
-            return@withContext DiffData(path, oldRef, newRef, emptyList(), 0, 0, isLarge = true)
-        }
-
-        val diffLines = LineDiff.diff(oldContent, newContent)
-        val language = inferSyntaxLanguage(path)
-
-        // 对旧/新文件整体各跑一次高亮，拿到全文的 token 区间；渲染时按行偏移截取对应 SpanStyle。
-        // 语法主题跟随当前 UI 主题，避免深色模式下 light 主题的 token 色（如 = 和 {}）看不清。
-        // 两侧并行算（高亮是 diff 耗时主体），整体已在 Default 线程池，不碰主线程。
-        val darkMode = currentDarkMode()
-        val (oldHighlighted, newHighlighted) = coroutineScope {
-            val old = async { highlightCode(oldContent, language, darkMode) }
-            val new = async { highlightCode(newContent, language, darkMode) }
-            old.await() to new.await()
-        }
-
-        // 构建行号 + 高亮截取。oldLineOffsets/newLineOffsets 为每行在全文中的起始偏移。
-        val oldOffsets = lineOffsets(oldContent)
-        val newOffsets = lineOffsets(newContent)
-
-        var oldNum = 0
-        var newNum = 0
-        val rows = diffLines.map { line ->
-            val (oldN, newN) = when (line.type) {
-                LineDiff.LineType.CONTEXT -> { oldNum++; newNum++; oldNum to newNum }
-                LineDiff.LineType.REMOVE -> { oldNum++; oldNum to null }
-                LineDiff.LineType.ADD -> { newNum++; null to newNum }
-            }
-            // 截取该行在高亮全文中的 SpanStyle。行索引 = 行号 - 1（0-based）。
-            val highlighted = when (line.type) {
-                LineDiff.LineType.REMOVE -> sliceLineHighlight(oldHighlighted, oldOffsets, oldN?.let { it - 1 })
-                LineDiff.LineType.ADD -> sliceLineHighlight(newHighlighted, newOffsets, newN?.let { it - 1 })
-                LineDiff.LineType.CONTEXT -> sliceLineHighlight(oldHighlighted, oldOffsets, oldN?.let { it - 1 })
-            }
-            DiffRow(line.type, line.text, highlighted, oldN, newN)
-        }
-
-        val added = rows.count { it.type == LineDiff.LineType.ADD }
-        val removed = rows.count { it.type == LineDiff.LineType.REMOVE }
-        return@withContext DiffData(path, oldRef, newRef, rows, added, removed)
-    }
-
-    /**
-     * 当前实际深色模式：AUTO 跟随系统，与 MainActivity 里 AIEditorTheme 的 darkTheme 判定保持一致。
-     */
-    private suspend fun currentDarkMode(): Boolean {
-        val themeMode = themeSettings.themeModeFlow.first()
-        val systemDark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-            Configuration.UI_MODE_NIGHT_YES
-        return when (themeMode) {
-            AppThemeMode.AUTO -> systemDark
-            AppThemeMode.DARK -> true
-            AppThemeMode.LIGHT -> false
-        }
-    }
-
-    /**
-     * 从全文高亮 AnnotatedString 中截取某行的 SpanStyle，返回只含该行文本+样式的新 AnnotatedString。
- * lineIndex 超出范围或高亮为 null 时返回 null（降级纯文本）。
- */
-    private fun sliceLineHighlight(
-        highlighted: androidx.compose.ui.text.AnnotatedString?,
-        offsets: IntArray,
-        lineIndex: Int?
-    ): androidx.compose.ui.text.AnnotatedString? {
-        if (highlighted == null || lineIndex == null || lineIndex < 0 || lineIndex >= offsets.size) return null
-        val start = offsets[lineIndex]
-        val end = if (lineIndex + 1 < offsets.size) offsets[lineIndex + 1] - 1 else highlighted.length
-        if (start >= highlighted.length || end <= start) return null
-        return highlighted.subSequence(start, end)
-    }
-
-    /** 计算每行在全文中的起始偏移（含末行后的虚拟偏移 = 全文长度）。 */
-    private fun lineOffsets(text: String): IntArray {
-        val lines = text.split('\n')
-        val offsets = IntArray(lines.size + 1)
-        var pos = 0
-        for (i in lines.indices) {
-            offsets[i] = pos
-            pos += lines[i].length + 1 // +1 为换行符
-        }
-        offsets[lines.size] = pos
-        return offsets
     }
 }

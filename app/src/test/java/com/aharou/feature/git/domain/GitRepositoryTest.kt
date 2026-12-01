@@ -1,6 +1,7 @@
 package com.aharou.feature.git.domain
 
 import com.aharou.feature.agent.domain.container.CommandEngine
+import com.aharou.feature.agent.domain.container.CommandEvent
 import com.aharou.feature.agent.domain.container.CommandResult
 import com.aharou.feature.git.domain.model.GitBranch
 import com.aharou.feature.git.domain.model.GitCommit
@@ -14,6 +15,7 @@ import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -436,5 +438,67 @@ class GitRepositoryTest {
         val e = runCatching { repo.commit("msg") }.exceptionOrNull()
         assertTrue(e is GitCommandFailureException)
         assertEquals("git 退出码 1", e?.message)
+    }
+
+    @Test
+    fun cloneRepo_passesShallowAndFullArgsAndParsesProgress() = runTest {
+        val engine = mockk<CommandEngine>()
+        val workspace = mockk<WorkspaceRepository>()
+        every { workspace.currentPath() } returns workPath
+        val cmdSlot = slot<String>()
+        val idleSlot = slot<Long>()
+        every {
+            engine.runCommandStream(capture(cmdSlot), any(), any(), capture(idleSlot))
+        } returns flowOf(
+            CommandEvent.Line("remote: Counting objects: 100% (10/10), done."),
+            CommandEvent.Line("Receiving objects: 50% (5/10), 10.00 MiB | 2.50 MiB/s"),
+            CommandEvent.Exit(0)
+        )
+        val repo = GitRepository(engine, workspace, mockk<PreCommitChecker>(relaxed = true))
+        val progressEvents = mutableListOf<CloneProgress>()
+
+        repo.cloneRepo("https://github.com/user/repo.git", mode = CloneMode.SHALLOW) {
+            progressEvents += it
+        }
+
+        assertTrue(cmdSlot.captured.contains("fetch --progress --depth 1"))
+        assertFalse(cmdSlot.captured.contains(".aharou_clone_tmp"))
+        assertEquals(120_000L, idleSlot.captured)
+        assertEquals(2, progressEvents.size)
+        assertEquals(ClonePhase.COUNTING, progressEvents[0].phase)
+        assertEquals(ClonePhase.RECEIVING, progressEvents[1].phase)
+
+        repo.cloneRepo("https://github.com/user/repo.git", mode = CloneMode.FULL)
+        assertFalse(cmdSlot.captured.contains("--depth 1"))
+    }
+
+    @Test
+    fun cloneRepo_prefersMirrorWithoutProxyAndRestoresOrigin() = runTest {
+        val engine = mockk<CommandEngine>()
+        val workspace = mockk<WorkspaceRepository>()
+        every { workspace.currentPath() } returns workPath
+        val commands = mutableListOf<String>()
+        every {
+            engine.runCommandStream(capture(commands), any(), any(), any())
+        } answers {
+            if (commands.size == 1) {
+                flowOf(
+                    CommandEvent.Line("fatal: unable to access 'https://gh-proxy.org/...': Operation too slow"),
+                    CommandEvent.Exit(128)
+                )
+            } else {
+                flowOf(
+                    CommandEvent.Line("Receiving objects: 100% (10/10), 1.00 MiB | 1.00 MiB/s"),
+                    CommandEvent.Exit(0)
+                )
+            }
+        }
+        val repo = GitRepository(engine, workspace, mockk<PreCommitChecker>(relaxed = true))
+        repo.cloneRepo("https://github.com/user/repo.git", mode = CloneMode.SHALLOW)
+
+        assertEquals(2, commands.size)
+        assertTrue(commands[0].contains("https://gh-proxy.org/https://github.com/user/repo.git"))
+        assertTrue(commands[1].contains("https://gh-proxy.com/https://github.com/user/repo.git"))
+        assertTrue(commands[1].contains("git remote add origin https://github.com/user/repo.git"))
     }
 }

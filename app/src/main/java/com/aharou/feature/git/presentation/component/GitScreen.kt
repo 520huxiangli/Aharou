@@ -67,10 +67,12 @@ import com.aharou.core.theme.Radius
 import com.aharou.core.theme.Spacing
 import com.aharou.core.theme.GitStatusColors
 import com.aharou.core.theme.semanticColors
+import com.aharou.core.ui.AppSwitch
 import com.aharou.core.ui.AppTextField
 import com.aharou.core.ui.dialogTextFieldColors
 import com.aharou.core.ui.FloatingTabBar
 import com.aharou.core.ui.FloatingTabItem
+import com.aharou.feature.git.domain.CloneProgress
 import com.aharou.feature.settings.presentation.component.settingsPageBackground
 import com.aharou.feature.git.domain.model.GitStatus
 import com.aharou.feature.git.domain.model.GitTab
@@ -250,6 +252,8 @@ fun GitScreen(
                 state.notARepo -> NotARepoState(
                     busy = state.busy,
                     cloneProgress = state.cloneProgress,
+                    cloneProgressLabel = state.cloneProgress?.let(viewModel::formatCloneProgress),
+                    isExternalWorkspace = state.isExternalWorkspace,
                     onInit = viewModel::initRepo,
                     onClone = viewModel::cloneRepo,
                     onPickExisting = viewModel::showRepoPicker
@@ -324,12 +328,15 @@ fun GitScreen(
                             commitFiles = state.commitFiles,
                             loadingCommit = state.loadingCommit,
                             graphLoadingMore = state.graphLoadingMore,
+                            isShallowRepo = state.isShallowRepo,
+                            unshallowing = state.unshallowing,
                             listState = logListState,
                             detailHash = state.commitDetailHash,
                             onOpenCommit = viewModel::openCommitDetail,
                             onCloseCommit = viewModel::closeCommitDetail,
                             onFileDiff = viewModel::loadCommitFileDiff,
                             onLoadMore = viewModel::loadMoreCommits,
+                            onUnshallow = viewModel::unshallowRepo,
                             onCreateBranchAtCommit = { name, hash -> viewModel.createBranch(name, hash, false) },
                             onCreateTagAtCommit = { name, hash -> viewModel.createTag(name, hash) },
                             onResetToCommit = { hash, mode -> viewModel.resetToCommit(hash, mode) }
@@ -527,25 +534,25 @@ internal fun EmptyState(text: String) {
  * 这时还没有可展示的进度，所以两种形态都要留着。
  */
 @Composable
-private fun CloneProgress(progress: Int?) {
+private fun CloneProgressView(
+    progress: CloneProgress?,
+    label: String?,
+) {
+    val pct = progress?.percent
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(Spacing.sm)
     ) {
-        if (progress == null) {
+        if (pct == null) {
             CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
         } else {
             LinearProgressIndicator(
-                progress = { progress / 100f },
+                progress = { pct / 100f },
                 modifier = Modifier.width(220.dp)
             )
         }
         Text(
-            text = when {
-                progress == null -> stringResource(R.string.git_cloning_hint)
-                progress >= 100 -> stringResource(R.string.git_clone_finalizing)
-                else -> stringResource(R.string.git_cloning_progress, progress)
-            },
+            text = label ?: stringResource(R.string.git_cloning_hint),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -556,9 +563,11 @@ private fun CloneProgress(progress: Int?) {
 @Composable
 private fun NotARepoState(
     busy: Boolean,
-    cloneProgress: Int?,
+    cloneProgress: CloneProgress?,
+    cloneProgressLabel: String?,
+    isExternalWorkspace: Boolean,
     onInit: () -> Unit,
-    onClone: (workspaceName: String, url: String) -> Unit,
+    onClone: (workspaceName: String, url: String, fullHistory: Boolean) -> Unit,
     onPickExisting: () -> Unit
 ) {
     var showCloneDialog by remember { mutableStateOf(false) }
@@ -586,7 +595,7 @@ private fun NotARepoState(
             )
             if (busy) {
                 Spacer(Modifier.height(Spacing.sm))
-                CloneProgress(progress = cloneProgress)
+                CloneProgressView(progress = cloneProgress, label = cloneProgressLabel)
             } else {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(Spacing.md),
@@ -614,10 +623,11 @@ private fun NotARepoState(
 
     if (showCloneDialog) {
         CloneRepoDialog(
+            isExternalWorkspace = isExternalWorkspace,
             onDismiss = { showCloneDialog = false },
-            onConfirm = { workspaceName, url ->
+            onConfirm = { workspaceName, url, fullHistory ->
                 showCloneDialog = false
-                onClone(workspaceName, url)
+                onClone(workspaceName, url, fullHistory)
             }
         )
     }
@@ -629,12 +639,14 @@ private fun deriveWorkspaceName(url: String): String =
 
 @Composable
 private fun CloneRepoDialog(
+    isExternalWorkspace: Boolean,
     onDismiss: () -> Unit,
-    onConfirm: (workspaceName: String, url: String) -> Unit
+    onConfirm: (workspaceName: String, url: String, fullHistory: Boolean) -> Unit
 ) {
     var url by remember { mutableStateOf("") }
     var name by remember { mutableStateOf("") }
     var nameTouched by remember { mutableStateOf(false) }
+    var fullHistory by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -652,6 +664,20 @@ private fun CloneRepoDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (isExternalWorkspace) {
+                    Surface(
+                        color = MaterialTheme.semanticColors.mutedSurface,
+                        shape = RoundedCornerShape(Radius.md),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = stringResource(R.string.git_clone_external_storage_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = Spacing.sm, vertical = Spacing.xs)
+                        )
+                    }
+                }
                 AppTextField(
                     value = url,
                     onValueChange = { url = it },
@@ -673,6 +699,31 @@ private fun CloneRepoDialog(
                     singleLine = true,
                     colors = dialogTextFieldColors()
                 )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { fullHistory = !fullHistory }
+                        .padding(top = Spacing.xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = Spacing.sm)) {
+                        Text(
+                            text = stringResource(R.string.git_clone_shallow_label),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = stringResource(R.string.git_clone_shallow_desc),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    AppSwitch(
+                        checked = fullHistory,
+                        onCheckedChange = { fullHistory = it }
+                    )
+                }
             }
         },
         confirmButton = {
@@ -681,7 +732,7 @@ private fun CloneRepoDialog(
                     val trimmed = url.trim()
                     if (trimmed.isNotEmpty()) {
                         val wsName = if (nameTouched) name.trim() else deriveWorkspaceName(trimmed)
-                        onConfirm(wsName.ifBlank { deriveWorkspaceName(trimmed) }, trimmed)
+                        onConfirm(wsName.ifBlank { deriveWorkspaceName(trimmed) }, trimmed, fullHistory)
                     }
                 },
                 enabled = url.trim().isNotEmpty()
