@@ -8,8 +8,10 @@ import android.app.NotificationManager
 import android.content.Intent
 import android.os.Build
 import android.os.Process
-import androidx.work.Configuration
+import androidx.compose.foundation.ComposeFoundationFlags
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.hilt.work.HiltWorkerFactory
+import androidx.work.Configuration
 import com.aharou.core.net.AppProxy
 import com.aharou.core.util.AILogger
 import com.aharou.core.util.CrashRecorder
@@ -312,6 +314,8 @@ class AIEditorApp : Application(), Configuration.Provider {
     /** 长驻作用域：持续把持久化的日志等级同步到 FileLogger。 */
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    @OptIn(ExperimentalFoundationApi::class)
+    @Suppress("DEPRECATION")
     override fun onCreate() {
         if (isCrashProcess(this)) {
             // 崩溃错误页运行在独立 :crash 进程中。
@@ -320,6 +324,10 @@ class AIEditorApp : Application(), Configuration.Provider {
             return
         }
         super.onCreate()
+        // Compose 1.10 的「预取可暂停组合」会在列表流式更新时对同一 item 重复注册
+        // SaveableStateProvider，抛 "Key ... was used multiple times" 崩掉整个聊天页；
+        // 官方 1.10.6 已因稳定性问题默认关闭，这里在 1.10.1 上手动对齐。
+        ComposeFoundationFlags.isPausableCompositionInPrefetchEnabled = false
         logDeviceInfo()
         // 补记 Java 未捕获异常处理器覆盖不到的异常退出（native 崩溃 / ANR / 低内存被杀 / 被信号杀死）。
         appScope.launch { reportAbnormalExits() }
