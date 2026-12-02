@@ -752,7 +752,8 @@ class StatefulAgentWorkflowTest {
         override val name = "echo"
         override val description = "测试用回声工具"
         override val parameters: Map<String, ToolParameter> = emptyMap()
-        val executions = mutableListOf<Map<String, JsonElement>>()
+        // 工具批是 async 并行执行的，普通 ArrayList 并发 add 会丢元素，让本文件的执行次数断言随机变成 1。
+        val executions = java.util.concurrent.CopyOnWriteArrayList<Map<String, JsonElement>>()
 
         override suspend fun executeWithContext(
             args: Map<String, JsonElement>,
