@@ -43,8 +43,9 @@ import kotlinx.coroutines.launch
  * 只在服务进程里跑，不依赖任何界面作用域，所以是 [Singleton] 而非 ViewModel。
  * 消息的落库与历史组装全部交给 [AgentTurnRunner]，这里只管节奏。
  *
- * 三种硬约束：
- *  - **出声期间不收音**：否则麦克风会把自己的播报录进去，形成自问自答。
+ * 三条硬约束：
+ *  - **出声期间也收音，但不喂识别**：只拿来做开口打断的能量检测。直接喂识别会把
+ *    自己的播报听成用户输入，形成自问自答；回声消除在 [VoiceRecorder] 那边挂。
  *  - **播报走自己那一路 [SpeechPlayback] 会话**：一轮回复可能很长，边合成边念、能被打断；
  *    会话是通话独占的，朗读那边怎么播都掐不断这里的队列。
  *  - **唤醒词监听与识别不共用引擎**：唤醒跑 3.3M 的小模型（[WakeWordEngine]），
@@ -142,6 +143,29 @@ internal class VoiceCallSession @Inject constructor(
     private val utterance = ArrayList<FloatArray>()
     private var utteranceSamples = 0
 
+    /** 开口打断检测器；每场通话新建，整场判定回声消不掉后不会自行恢复。 */
+    private var bargeIn = BargeInDetector()
+
+    /**
+     * 思考与播报期间最近一小段的音频。
+     *
+     * 检测到打断时用户往往已经说了半句，命中后把它塞进 [preRoll] 补喂给新识别会话，
+     * 否则「等一下」这类词的开头会被切掉。
+     */
+    private val bargeBuffer = ArrayDeque<FloatArray>()
+    private var bargeSamples = 0
+
+    /** 本轮提交时刻，用来给打断留出尾音宽限。 */
+    private var turnStartedAt = 0L
+
+    /** 本轮已经被打断：在下一轮提交前不再检测，否则那句话会连着触发好几次。 */
+    @Volatile
+    private var turnInterrupted = false
+
+    /** 应答音的轮换下标。 */
+    private var fillerIndex = 0
+    private var fillersWarmed = false
+
     /** 唤醒监听期的音频缓冲，仅调试构建用于落盘；见 [rememberWakeAudio]。 */
     private val wakeAudio = ArrayList<FloatArray>()
     private var wakeAudioSamples = 0
@@ -161,6 +185,9 @@ internal class VoiceCallSession @Inject constructor(
         if (_state.value != State.Idle) return
         this.wakeMode = wakeMode
         connectTonePlayed = false
+        bargeIn = BargeInDetector()
+        fillersWarmed = false
+        turnInterrupted = false
         _error.value = null
         scope.launch {
             val path = workspacePath.ifBlank { agentTurnRunner.currentWorkspacePath() }
@@ -297,11 +324,70 @@ internal class VoiceCallSession @Inject constructor(
 
     /** 用户主动打断当前播报/思考，直接回到收音。 */
     fun interrupt() {
-        if (_state.value == State.Speaking || _state.value == State.Thinking) {
-            playback.stop()
-            ongoingTurn?.cancel()
-            ongoingTurn = null
-            scope.launch { beginListening() }
+        if (_state.value == State.Speaking || _state.value == State.Thinking) backToListening()
+    }
+
+    /** 打断后的共同收尾：停播、废掉这一轮、回到收音。 */
+    private fun backToListening() {
+        turnInterrupted = true
+        playback.stop()
+        ongoingTurn?.cancel()
+        ongoingTurn = null
+        scope.launch { beginListening() }
+    }
+
+    /**
+     * 检测到用户开口打断播报。
+     *
+     * 打断的那一声往往已经是半句话，先塞进回溯缓存再切识别，
+     * 否则「等一下」这类词的开头会被切掉。
+     */
+    private fun onBargeIn() {
+        val state = _state.value
+        if (state != State.Thinking && state != State.Speaking) return
+        FileLogger.i(TAG, "用户开口，打断播报（状态=$state）")
+        bargeIn.reset()
+        val blocks = bargeBuffer.toList()
+        clearBargeBuffer()
+        // 只补最后三块：再往前的多半是 AI 自己的声音，补进去会把它的话也识别出来
+        blocks.takeLast(3).forEach { rememberPreRoll(it) }
+        backToListening()
+    }
+
+    private fun rememberBargeBuffer(samples: FloatArray) {
+        bargeBuffer.addLast(samples)
+        bargeSamples += samples.size
+        while (bargeSamples > BARGE_BUFFER_SAMPLES && bargeBuffer.isNotEmpty()) {
+            bargeSamples -= bargeBuffer.removeFirst().size
+        }
+    }
+
+    private fun clearBargeBuffer() {
+        bargeBuffer.clear()
+        bargeSamples = 0
+    }
+
+    /** 应答音轮换：同一句连着说会显得假。 */
+    private fun nextFiller(): String {
+        val key = FILLER_KEYS[fillerIndex % FILLER_KEYS.size]
+        fillerIndex++
+        return context.getString(key)
+    }
+
+    /**
+     * 每场通话只预热一次应答音。
+     *
+     * 提交后才开始合成的话，第一声要等一次网络往返，遮不住的正是这段延迟；
+     * 提前落进缓存，用户说完立刻响。
+     */
+    private fun warmFillersOnce() {
+        if (fillersWarmed || _muted.value) return
+        fillersWarmed = true
+        scope.launch {
+            FILLER_KEYS.forEach { key ->
+                runCatching { playback.warm(context.getString(key)) }
+                    .onFailure { FileLogger.w(TAG, "应答音预热失败", it) }
+            }
         }
     }
 
@@ -369,6 +455,8 @@ internal class VoiceCallSession @Inject constructor(
     }
 
     private suspend fun beginListening() {
+        clearBargeBuffer()
+        warmFillersOnce()
         if (!modelManager.isReady(VoiceModels.ASR_ZH)) {
             val ok = runCatching { modelManager.ensureModel(VoiceModels.ASR_ZH, allowDownload = false) {} }.isSuccess
             if (!ok) {
@@ -455,7 +543,7 @@ internal class VoiceCallSession @Inject constructor(
                 }
 
                 State.Listening -> {
-                    // 出声/思考期间不收音：既避免录到自己的声音，也避免误触发下一轮
+                    // 只有聆听态才喂识别；思考与播报期间的音频走下面的打断检测分支
                     val session = asrSession ?: return
                     val live = session.feed(samples)
                     rememberUtterance(samples)
@@ -484,6 +572,14 @@ internal class VoiceCallSession @Inject constructor(
                     }
                 }
 
+                State.Thinking, State.Speaking -> {
+                    // 出声期间照常收音，但只做打断检测，绝不喂识别
+                    if (_muted.value || turnInterrupted) return
+                    if (SystemClock.elapsedRealtime() - turnStartedAt < BARGE_IN_GRACE_MS) return
+                    rememberBargeBuffer(samples)
+                    if (bargeIn.feed(samples, expectEcho = playback.isSpeaking.value)) onBargeIn()
+                }
+
                 else -> return
             }
         }
@@ -497,10 +593,16 @@ internal class VoiceCallSession @Inject constructor(
         listenTimeoutJob = null
         setState(State.Thinking, "提交文本，转思考")
         _liveText.value = ""
-        stopRecording()
+        // 录音不关：AI 出声时用户随时能开口打断，靠回声消除把人声和自己的播报分开
         releaseAsr()
+        clearBargeBuffer()
+        bargeIn.reset()
+        turnInterrupted = false
+        turnStartedAt = SystemClock.elapsedRealtime()
+        // 先说一句应答语遮住识别与模型的首字延迟；回复一到就被它 interrupt 顶掉
+        playback.enqueue(nextFiller(), interrupt = true)
         // 本轮延迟基准：提交 → 首字 → 说完，只记耗时与阶段名
-        val turnStart = SystemClock.elapsedRealtime()
+        val turnStart = turnStartedAt
         ongoingTurn = scope.launch {
             // 设置里填了云端识别模型就先用它：整段音频送服务端，比端上小模型准很多；
             // 没填、没 Key、请求失败都返回 null，照旧往下走离线与流式。
@@ -843,5 +945,19 @@ internal class VoiceCallSession @Inject constructor(
 
         /** 唤醒后等多久还没听到内容，就播应答语。 */
         const val WAKE_ACK_DELAY_MS = 1200L
+
+        /** 提交后先留这么久，避开这句话的尾音，再允许开口打断。 */
+        const val BARGE_IN_GRACE_MS = 800L
+
+        /** 打断判定的回溯窗口：命中时把最近这段补喂给新的识别会话。 */
+        const val BARGE_BUFFER_MS = 400
+        const val BARGE_BUFFER_SAMPLES = 16000 * BARGE_BUFFER_MS / 1000
+
+        /** 应答音候选，轮换使用。 */
+        val FILLER_KEYS = intArrayOf(
+            R.string.voice_call_filler_ack,
+            R.string.voice_call_filler_here,
+            R.string.voice_call_filler_go_on,
+        )
     }
 }

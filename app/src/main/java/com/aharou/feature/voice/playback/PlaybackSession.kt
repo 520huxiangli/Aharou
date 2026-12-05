@@ -488,6 +488,14 @@ internal class PlaybackSession(
     /** 没配云端合成时用手机自带引擎念一段，等它念完。 */
     suspend fun speakSystem(text: String): Boolean = systemTts.speakAndWait(text)
 
+    /**
+     * 只合成不出声：通话用它提前把应答音落进缓存，用户说完立刻能响。
+     * 失败就算了，真要播的时候还会重试一次。
+     */
+    suspend fun warm(text: String, voice: String? = null) {
+        synthesize(text, voice)
+    }
+
     private fun pushSegment(sentence: String, gen: Long = generation.get()) {
         _pending.value += 1
         queue.trySend(SpeechSegment(sentence, gen))

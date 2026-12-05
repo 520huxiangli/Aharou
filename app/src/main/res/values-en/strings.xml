@@ -3058,6 +3058,9 @@
     <string name="voice_call_screen_error_no_workspace">No workspace yet — open the terminal once</string>
     <string name="voice_call_screen_error_no_session">Couldn\'t start the session, try again later</string>
     <string name="voice_call_still_there">Hey, still there?</string>
+    <string name="voice_call_filler_ack">Mm.</string>
+    <string name="voice_call_filler_here">I\'m here.</string>
+    <string name="voice_call_filler_go_on">Go ahead.</string>
     <string name="settings_call_background">Call background</string>
     <string name="call_bg_hint">Only on the full-screen voice call, separate from the chat background</string>
     <string name="call_bg_pick">Choose image</string>
