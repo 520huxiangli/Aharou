@@ -831,9 +831,7 @@
     <string name="subagent_card_more_files">%1$d archivos más</string>
     <string name="subagent_card_open_session">Abrir sesión del subagente</string>
     <string name="drawer_tab_files">Archivos</string>
-    <string name="drawer_tab_workflow">Flujo de trabajo</string>
-    <string name="workflow_empty">Aún no hay flujo de trabajo</string>
-    <string name="drawer_expand_subagents">Expandir subagentes</string>
+<string name="drawer_expand_subagents">Expandir subagentes</string>
     <string name="drawer_collapse_subagents">Contraer subagentes</string>
     <string name="file_browser_error">Error al leer la carpeta</string>
     <string name="file_browser_refresh">Actualizar</string>

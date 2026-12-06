@@ -94,6 +94,7 @@ internal fun ConnectorsSection(
 
     var query by remember { mutableStateOf("") }
     var keyTarget by remember { mutableStateOf<Connector?>(null) }
+    var urlTarget by remember { mutableStateOf<Connector?>(null) }
     var clientTarget by remember { mutableStateOf<Connector?>(null) }
     var manageTarget by remember { mutableStateOf<Pair<Connector, McpServerEntry>?>(null) }
     var deviceTarget by remember { mutableStateOf<Connector?>(null) }
@@ -104,6 +105,7 @@ internal fun ConnectorsSection(
             ConnectorAuthKind.NONE -> viewModel.installOpen(connector)
             ConnectorAuthKind.KEY_HEADER,
             ConnectorAuthKind.KEY_QUERY -> keyTarget = connector
+            ConnectorAuthKind.URL -> urlTarget = connector
             ConnectorAuthKind.OAUTH_CLIENT_ID -> clientTarget = connector
             ConnectorAuthKind.DEVICE -> {
                 deviceTarget = connector
@@ -206,6 +208,16 @@ internal fun ConnectorsSection(
             onSubmit = { key ->
                 viewModel.installWithKey(connector, key)
                 keyTarget = null
+            }
+        )
+    }
+    urlTarget?.let { connector ->
+        ConnectorUrlDialog(
+            connector = connector,
+            onDismiss = { urlTarget = null },
+            onSubmit = { url ->
+                viewModel.installWithUrl(connector, url)
+                urlTarget = null
             }
         )
     }
@@ -396,6 +408,66 @@ private fun ConnectorKeyDialog(
     )
 }
 
+/**
+ * 动态地址类（钉钉 MCP 广场等）：厂商给每人签发一个带 key 的完整 URL，目录里无法预置，
+ * 安装时让用户粘贴整条地址，原样写进配置。
+ */
+@Composable
+private fun ConnectorUrlDialog(
+    connector: Connector,
+    onDismiss: () -> Unit,
+    onSubmit: (String) -> Unit
+) {
+    var url by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.connector_url_title, connector.name)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                connector.auth.where?.takeIf { it.isNotBlank() }?.let { where ->
+                    Text(
+                        text = stringResource(R.string.connector_url_where, where),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                AppTextField(
+                    value = url,
+                    onValueChange = { url = it; error = false },
+                    label = stringResource(R.string.connector_url_field),
+                    singleLine = true,
+                    isError = error,
+                    colors = dialogTextFieldColors()
+                )
+                if (error) {
+                    Text(
+                        text = stringResource(R.string.connector_url_required),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val trimmed = url.trim()
+                if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+                    onSubmit(trimmed)
+                } else {
+                    error = true
+                }
+            }) {
+                Text(stringResource(R.string.connector_url_submit))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) }
+        }
+    )
+}
+
 /** 自建 OAuth 应用表单：展示厂商开发者后台链接与需登记的回调地址，收 client id 后走授权。 */
 @Composable
 private fun ConnectorClientDialog(
@@ -539,6 +611,7 @@ private fun ConnectorManageDialog(
 @StringRes
 private fun connectorReauthLabel(kind: ConnectorAuthKind): Int = when (kind) {
     ConnectorAuthKind.NONE -> R.string.connector_reauth_none
+    ConnectorAuthKind.URL -> R.string.connector_reauth_url
     ConnectorAuthKind.KEY_HEADER,
     ConnectorAuthKind.KEY_QUERY -> R.string.connector_reauth_key
     ConnectorAuthKind.DEVICE -> R.string.connector_reauth_device

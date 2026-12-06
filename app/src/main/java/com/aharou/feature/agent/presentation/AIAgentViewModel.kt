@@ -1610,7 +1610,7 @@ class AIAgentViewModel @Inject constructor(
                     is AgentEvent.AssistantText -> {
                         val reasoningDuration = turnScope.reasoningStart?.let { System.currentTimeMillis() - it }
                         turnScope.reasoningStart = null
-
+                        turnScope.recordAssistantResult(event)
                         // 流式收尾：落库在 runner 里做，但它先把事件转给我们，
                         // 所以这里能先清空流式状态，避免「落库消息与流式气泡同屏并存」的时差。
                         // 落库消息换了 id：先把思考卡的手动展开态迁到 event.messageId，再清流式态。
@@ -1648,10 +1648,10 @@ class AIAgentViewModel @Inject constructor(
             if (!turnScope.failed && (finishedState is AgentUIState.Loading || finishedState is AgentUIState.Streaming)) {
                 setAgentState(sessionId, AgentUIState.Result(WorkflowStatus.SUCCESS))
                 _completedSessions.value = _completedSessions.value + sessionId
+                if (!isAutoTrigger) turnHandlers.updateSuggestionsAfterSuccess(turnScope, turnProjectRoot)
             }
             setStreamingText(sessionId, null)
             setStreamingReasoning(sessionId, null)
-
         } catch (e: CancellationException) {
             val cancelledState = _agentStates.value[sessionId]
             val isOwnJob = sessionJobs[sessionId] == coroutineContext[Job]

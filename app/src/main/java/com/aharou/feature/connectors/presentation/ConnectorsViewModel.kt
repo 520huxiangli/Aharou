@@ -56,6 +56,10 @@ class ConnectorsViewModel @Inject constructor(
         installer.installWithKey(connector, key)
     }
 
+    fun installWithUrl(connector: Connector, url: String) = connect {
+        installer.installWithUrl(connector, url)
+    }
+
     /** OAuth 首步：先落一条配置（授权流程按 server 名更新已有 oauth 块），再把条目交给授权面板。 */
     suspend fun prepareOAuth(connector: Connector): McpServerEntry =
         withContext(Dispatchers.IO) { installer.installOAuth(connector) }

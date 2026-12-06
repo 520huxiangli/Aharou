@@ -831,9 +831,7 @@
     <string name="subagent_card_more_files">Mais %1$d arquivos</string>
     <string name="subagent_card_open_session">Abrir sessão do subagente</string>
     <string name="drawer_tab_files">Arquivos</string>
-    <string name="drawer_tab_workflow">Fluxo de trabalho</string>
-    <string name="workflow_empty">Nenhum fluxo de trabalho ainda</string>
-    <string name="drawer_expand_subagents">Expandir subagentes</string>
+<string name="drawer_expand_subagents">Expandir subagentes</string>
     <string name="drawer_collapse_subagents">Recolher subagentes</string>
     <string name="file_browser_error">Falha ao ler a pasta</string>
     <string name="file_browser_refresh">Atualizar</string>

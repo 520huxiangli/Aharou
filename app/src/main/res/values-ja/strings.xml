@@ -831,9 +831,7 @@
     <string name="subagent_card_more_files">他に %1$d 個のファイル</string>
     <string name="subagent_card_open_session">サブセッションを開く</string>
     <string name="drawer_tab_files">ファイル</string>
-    <string name="drawer_tab_workflow">ワークフロー</string>
-    <string name="workflow_empty">ワークフローはまだありません</string>
-    <string name="drawer_expand_subagents">サブエージェントを展開</string>
+<string name="drawer_expand_subagents">サブエージェントを展開</string>
     <string name="drawer_collapse_subagents">サブエージェントを折りたたむ</string>
     <string name="file_browser_error">フォルダを読み取れませんでした</string>
     <string name="file_browser_refresh">更新</string>

@@ -18,6 +18,7 @@ import com.aharou.core.config.confirm.ConfirmOutcome
 import com.aharou.core.config.confirm.PendingConfigChange
 import com.aharou.core.config.confirm.PendingConfigChangeItem
 import com.aharou.core.util.FileLogger
+import com.aharou.feature.agent.data.ConfigSessionSuggestionFields
 import com.aharou.feature.agent.domain.model.AgentContext
 import com.aharou.feature.agent.domain.model.AgentMode
 import com.aharou.feature.agent.domain.tool.AgentTool
@@ -48,6 +49,7 @@ import javax.inject.Inject
 class ConfigTool @Inject constructor(
     @param:ApplicationContext private val context: Context,
     private val modelTest: ConfigModelTestAction,
+    private val sessionSuggestions: ConfigSessionSuggestionFields,
 ) : AgentTool() {
 
     private companion object {
@@ -102,27 +104,33 @@ class ConfigTool @Inject constructor(
     )
 
     override suspend fun executeWithContext(args: Map<String, JsonElement>, context: AgentContext): ToolResult =
-        executeInternal(args, autoMode = context.mode == AgentMode.AUTO)
+        executeInternal(args, autoMode = context.mode == AgentMode.AUTO, caller = context)
 
     /** 无上下文的兜底路径（正常不会走到）：拿不到会话模式，一律按「必须人工确认」处理。 */
     override suspend fun execute(args: Map<String, JsonElement>): ToolResult =
         executeInternal(args, autoMode = false)
 
-    private suspend fun executeInternal(args: Map<String, JsonElement>, autoMode: Boolean): ToolResult {
+    private suspend fun executeInternal(args: Map<String, JsonElement>, autoMode: Boolean, caller: AgentContext? = null): ToolResult {
         val action = (args["action"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()
             ?: return ToolResult.Error("缺少 action（list / get / set）", "MISSING_ACTION")
         val path = (args["path"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
         return try {
             val registry = ConfigRegistry.get()
+            val scopedPath = path == sessionSuggestions.basePath || path.startsWith("${sessionSuggestions.basePath}.")
+            val sessionFields = if (action == "list" || scopedPath) sessionSuggestions.forCaller(caller) else emptyList()
+            val sessionField = sessionFields.firstOrNull { it.path == path }
+            if (scopedPath && (sessionField?.path != path || action !in setOf("get", "set", "reveal"))) {
+                return ToolResult.Error("该字段仅可在所属会话中读写；请用 list 查看当前可用字段", "UNKNOWN_PATH")
+            }
             when (action) {
                 "test_model" -> modelTest.execute(args)
-                "list" -> listFields(registry)
-                "get" -> getField(registry, path)
-                "reveal" -> revealField(registry, path)
+                "list" -> listFields(registry, sessionFields)
+                "get" -> getField(registry, path, sessionField)
+                "reveal" -> revealField(registry, path, sessionField)
                 "set" -> {
                     val raw = (args["value"] as? JsonPrimitive)?.contentOrNull
                         ?: return ToolResult.Error("set 需要 value（JSON 编码）", "MISSING_VALUE")
-                    setField(registry, path, raw, autoMode)
+                    setField(registry, path, raw, autoMode, sessionField)
                 }
                 "add" -> {
                     val raw = (args["value"] as? JsonPrimitive)?.contentOrNull
@@ -174,9 +182,16 @@ class ConfigTool @Inject constructor(
         return ToolResult.Success(buildJsonObject { put("result", "$header\n\n${read.text}") })
     }
 
-    private fun listFields(registry: ConfigRegistry): ToolResult {
+    private fun listFields(registry: ConfigRegistry, sessionFields: List<ConfigField>): ToolResult {
         val sb = StringBuilder("可用配置字段：\n")
         for (topic in registry.topics()) {
+            if (topic == sessionSuggestions.basePath) {
+                if (sessionFields.isNotEmpty()) {
+                    sb.append("· $topic\n")
+                    sessionFields.forEach { sb.append("  - ${it.path}（${it.displayName}）\n") }
+                }
+                continue
+            }
             val fields = registry.fields(topic).filter { it.access != ConfigAccess.HIDDEN }
             if (fields.isEmpty()) {
                 // 空集合仍要列出来，否则使用者会以为这类配置不存在。
@@ -208,9 +223,9 @@ class ConfigTool @Inject constructor(
         ConfigSchema.Json -> "json"
     }
 
-    private fun getField(registry: ConfigRegistry, path: String): ToolResult {
+    private fun getField(registry: ConfigRegistry, path: String, sessionField: ConfigField?): ToolResult {
         if (path.isBlank()) return ToolResult.Error("需要 path", "MISSING_PATH")
-        val field = registry.resolveField(path)
+        val field = sessionField ?: registry.resolveField(path)
         if (field == null) {
             // 集合本身不是字段，但能被 get：返回子项 id 列表，供继续解析
             // `<集合名>.<id>.<子字段>`。
@@ -282,9 +297,9 @@ class ConfigTool @Inject constructor(
      * 会被替换成 `[REDACTED:NAME]`，用户批了也拿不到。标记只在敏感字段经确认面板放行这一条
      * 路径上置位：get / list / logs / set 的返回值仍照旧脱敏。
      */
-    private suspend fun revealField(registry: ConfigRegistry, path: String): ToolResult {
+    private suspend fun revealField(registry: ConfigRegistry, path: String, sessionField: ConfigField?): ToolResult {
         if (path.isBlank()) return ToolResult.Error("需要 path", "MISSING_PATH")
-        val field = registry.resolveField(path)
+        val field = sessionField ?: registry.resolveField(path)
             ?: return ToolResult.Error("未知字段：$path（reveal 只支持具体字段，集合请先用 get）", "UNKNOWN_PATH")
         if (field.access == ConfigAccess.HIDDEN) {
             return ToolResult.Error("该字段不可读：$path", "HIDDEN_FIELD")
@@ -335,9 +350,9 @@ class ConfigTool @Inject constructor(
         }
     }
 
-    private suspend fun setField(registry: ConfigRegistry, path: String, rawValue: String, autoMode: Boolean): ToolResult {
+    private suspend fun setField(registry: ConfigRegistry, path: String, rawValue: String, autoMode: Boolean, sessionField: ConfigField?): ToolResult {
         if (path.isBlank()) return ToolResult.Error("需要 path", "MISSING_PATH")
-        val field = registry.resolveField(path)
+        val field = sessionField ?: registry.resolveField(path)
             ?: return ToolResult.Error("未知字段：$path", "UNKNOWN_PATH")
         if (field.access != ConfigAccess.READWRITE) {
             return ToolResult.Error("字段不可写（${field.access.name}）：$path", "NOT_WRITABLE")

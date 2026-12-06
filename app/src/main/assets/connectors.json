@@ -237,6 +237,39 @@
    }
   },
   {
+   "id": "tencent-docs",
+   "name": "腾讯文档",
+   "category": "work",
+   "url": "https://docs.qq.com/openapi/mcp",
+   "auth": {
+    "kind": "key",
+    "header": "Authorization",
+    "where": "docs.qq.com/open/auth/mcp.html → 获取 MCP Token（需超级会员/Plus）"
+   },
+   "docs": "https://docs.qq.com/open/document/mcp",
+   "color": "#0052D9",
+   "about": {
+    "en": "Create, search and edit Tencent Docs, sheets, slides, mind maps and workspace files.",
+    "zh": "创建、搜索与编辑腾讯文档、表格、幻灯片、思维导图与空间文件。"
+   }
+  },
+  {
+   "id": "dingtalk",
+   "name": "钉钉 MCP",
+   "category": "work",
+   "url": "",
+   "auth": {
+    "kind": "url",
+    "where": "mcp.dingtalk.com → 选择服务 → 获取含 key 的 MCP Server 地址"
+   },
+   "docs": "https://open.dingtalk.com/document/development/openclaw-invokes-dingtalk-mcp",
+   "color": "#1677FF",
+   "about": {
+    "en": "Docs, tables, calendar, todos and group messages in DingTalk.",
+    "zh": "钉钉文档、表格、日历、待办与群消息。"
+   }
+  },
+  {
    "id": "slack",
    "name": "Slack",
    "category": "talk",
@@ -990,6 +1023,25 @@
    }
   },
   {
+   "id": "baidu-netdisk",
+   "name": "百度网盘",
+   "category": "files",
+   "url": "https://mcp-pan.baidu.com/sse",
+   "transport": "sse",
+   "auth": {
+    "kind": "key",
+    "header": "Authorization",
+    "prefix": "Bearer ",
+    "where": "pan.baidu.com/union → 授权获取 Access Token"
+   },
+   "docs": "https://pan.baidu.com/union/doc/Wm9sl0i0j",
+   "color": "#06A7FF",
+   "about": {
+    "en": "List, search, move and share files in Baidu Netdisk.",
+    "zh": "浏览、搜索、移动与分享百度网盘文件。"
+   }
+  },
+  {
    "id": "exa",
    "name": "Exa",
    "category": "search",
@@ -1131,6 +1183,21 @@
    "about": {
     "en": "Web search through Zhipu's search tool.",
     "zh": "通过智谱的搜索工具搜索网页。"
+   }
+  },
+  {
+   "id": "pubmed",
+   "name": "PubMed",
+   "category": "search",
+   "url": "https://pubmed.caseyjhand.com/mcp",
+   "auth": {
+    "kind": "none"
+   },
+   "docs": "https://github.com/cyanheads/pubmed-mcp-server",
+   "color": "#326599",
+   "about": {
+    "en": "Search PubMed, PMC and Europe PMC biomedical literature, fetch abstracts and full text.",
+    "zh": "检索 PubMed、PMC 与 Europe PMC 医学文献，读取摘要与全文。"
    }
   },
   {

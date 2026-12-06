@@ -831,9 +831,7 @@
     <string name="subagent_card_more_files">%1$d fichiers supplémentaires</string>
     <string name="subagent_card_open_session">Ouvrir la sous-conversation</string>
     <string name="drawer_tab_files">Fichiers</string>
-    <string name="drawer_tab_workflow">Flux de travail</string>
-    <string name="workflow_empty">Aucun flux de travail</string>
-    <string name="drawer_expand_subagents">Développer les sous-agents</string>
+<string name="drawer_expand_subagents">Développer les sous-agents</string>
     <string name="drawer_collapse_subagents">Réduire les sous-agents</string>
     <string name="file_browser_error">Impossible de lire le dossier</string>
     <string name="file_browser_refresh">Actualiser</string>

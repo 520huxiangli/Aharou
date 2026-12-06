@@ -34,7 +34,13 @@ enum class ConnectorAuthKind {
      * GitHub 的 OAuth 换令牌强制要 secret，而 secret 不能内置进客户端，
      * 所以这类厂商只能走设备码；能内置的正是它的 client id（公开信息）。
      */
-    DEVICE
+    DEVICE,
+
+    /**
+     * 地址由用户自取：厂商给每人签发一个带 key 的完整 URL（如钉钉 MCP 广场），
+     * 目录里无法预置，安装时弹框让用户粘贴整条地址。
+     */
+    URL
 }
 
 /** 清单里的 `auth` 块，字段按 kind 取用。 */
@@ -62,6 +68,8 @@ data class Connector(
     val name: String,
     val category: String,
     val url: String,
+    /** 远程传输形态："sse" 表示旧式 SSE；null 按 Streamable HTTP 处理。 */
+    val transport: String? = null,
     val auth: ConnectorAuth,
     val docs: String? = null,
     val icon: String? = null,
@@ -76,6 +84,7 @@ data class Connector(
             auth.kind == "device" -> ConnectorAuthKind.DEVICE
             auth.kind == "key" && !auth.query.isNullOrBlank() -> ConnectorAuthKind.KEY_QUERY
             auth.kind == "key" -> ConnectorAuthKind.KEY_HEADER
+            auth.kind == "url" -> ConnectorAuthKind.URL
             auth.kind == "none" -> ConnectorAuthKind.NONE
             else -> ConnectorAuthKind.AUTO
         }

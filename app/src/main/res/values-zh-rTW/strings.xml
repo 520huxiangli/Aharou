@@ -860,9 +860,7 @@
     <string name="subagent_card_more_files">還有 %1$d 個檔案</string>
     <string name="subagent_card_open_session">進入子會話</string>
     <string name="drawer_tab_files">檔案</string>
-    <string name="drawer_tab_workflow">工作流</string>
-    <string name="workflow_empty">暫無工作流</string>
-    <string name="drawer_expand_subagents">展開子代理</string>
+<string name="drawer_expand_subagents">展開子代理</string>
     <string name="drawer_collapse_subagents">收起子代理</string>
     <string name="file_browser_error">讀取目錄失敗</string>
     <string name="file_browser_refresh">重新整理</string>

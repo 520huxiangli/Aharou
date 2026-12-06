@@ -328,7 +328,14 @@ class McpManager @Inject constructor(
                 // 而传输层只看到解析后的头。
                 val resolvedHeaders = cfg.headers.mapValues { (_, v) -> vault.resolve(v, strict = false) }
                 val endpoint = vault.resolve(cfg.url.orEmpty(), strict = false)
-                StreamableHttpTransport(
+                if (cfg.transport == "sse") {
+                    // 旧式 SSE 没有会话头与加密帧的位置；配了 OAuth/加密只能明确报错，
+                    // 不能悄悄按明文走（否则用户以为在用加密）。
+                    if (cfg.oauth != null || cfg.encrypted) {
+                        throw IllegalStateException("旧式 SSE 连接不支持 OAuth 或应用层加密，请改用 Streamable HTTP 地址")
+                    }
+                    SseTransport(endpoint = endpoint, client = okHttpClient, extraHeaders = resolvedHeaders)
+                } else StreamableHttpTransport(
                     // 配置里的密钥是占位符，这里必须换成真值——且要在传输层内部解析 URL 之前，
                     // query 形态的 URL 才能拼对。strict=false：密钥被删时保留占位符、由连接以 401
                     // 暴露问题，比 connectOne 直接抛异常更好排查。

@@ -831,9 +831,7 @@
     <string name="subagent_card_more_files">Ещё файлов: %1$d</string>
     <string name="subagent_card_open_session">Открыть сессию субагента</string>
     <string name="drawer_tab_files">Файлы</string>
-    <string name="drawer_tab_workflow">Рабочий процесс</string>
-    <string name="workflow_empty">Рабочего процесса пока нет</string>
-    <string name="drawer_expand_subagents">Развернуть субагентов</string>
+<string name="drawer_expand_subagents">Развернуть субагентов</string>
     <string name="drawer_collapse_subagents">Свернуть субагентов</string>
     <string name="file_browser_error">Не удалось прочитать каталог</string>
     <string name="file_browser_refresh">Обновить</string>

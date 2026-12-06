@@ -167,6 +167,8 @@ fun ChatDrawerContent(
     onClearClipboard: () -> Unit,
     onNavigateToBrowser: (() -> Unit)? = null,
     onNavigateToSettings: () -> Unit,
+    onSuggestionSend: (String, String, String) -> Unit,
+    onSuggestionArtifact: (String, String, String) -> Unit,
     searchQuery: String,
     searchState: ChatSearchState,
     onSearchQueryChange: (String) -> Unit,
@@ -229,7 +231,7 @@ fun ChatDrawerContent(
             labels = listOf(
                 stringResource(R.string.subagent_tab_sessions),
                 stringResource(R.string.drawer_tab_files),
-                stringResource(R.string.drawer_tab_workflow)
+                stringResource(R.string.drawer_tab_guess_you_like)
             ),
             onSelect = { selectedTab = it }
         )
@@ -347,7 +349,16 @@ fun ChatDrawerContent(
                     onLongClick = { menuSession = it },
                     onOpenSearchHit = onOpenSearchHit
                 )
-                2 -> WorkflowTab(sessions, subSessionsByParent, agentStates, currentSessionId, onSelect)
+                2 -> GuessYouLikeTab(
+                    sessionId = currentSessionId,
+                    projectRoot = currentWorkspacePath,
+                    onSend = { prompt ->
+                        currentSessionId?.let { onSuggestionSend(it, currentWorkspacePath, prompt) }
+                    },
+                    onOpenArtifact = { relative ->
+                        currentSessionId?.let { onSuggestionArtifact(it, currentWorkspacePath, relative) }
+                    }
+                )
                 1 -> if (fileSearchQuery.isNotBlank()) {
                     // 命中行点击：先把要定位的行号交给打开动作，再走与文件树同一条打开链路。
                     FileSearchResults(

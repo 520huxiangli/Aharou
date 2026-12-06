@@ -8,6 +8,9 @@ import kotlinx.serialization.Serializable
 data class McpServerConfig(
     val name: String,
     val url: String? = null,
+    // 远程传输形态："sse" 表示旧式 GET /sse + POST endpoint；null / "http" 走 Streamable HTTP。
+    // 旧配置无此字段时按 null 读，与升级前行为一致。
+    val transport: String? = null,
     val headers: Map<String, String> = emptyMap(),
     val command: String? = null,
     val args: List<String> = emptyList(),

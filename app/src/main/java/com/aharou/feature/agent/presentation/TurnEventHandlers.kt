@@ -8,6 +8,9 @@ import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.presentation.notification.AgentCompletedNotifier
 import com.aharou.feature.agent.domain.runtime.AgentRuntimeStatus
 import com.aharou.feature.agent.domain.session.MessagePersistenceUseCase
+import com.aharou.feature.agent.domain.session.SessionUseCase
+import com.aharou.feature.agent.domain.suggestion.SuggestionUseCase
+import com.aharou.feature.agent.domain.workflow.hasSubstantiveText
 import com.aharou.feature.agent.domain.workflow.AgentEvent
 import com.aharou.feature.agent.domain.workflow.AgentWorkflow
 import com.aharou.feature.settings.data.repository.AgentSoundSettingsRepository
@@ -15,6 +18,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Singleton
 import java.util.UUID
 import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -37,6 +41,8 @@ class TurnEventHandlers @Inject constructor(
     private val turnEndBridge: AgentTurnEndBridge,
     private val agentMessageDao: AgentMessageDao,
     private val messagePersistenceUseCase: MessagePersistenceUseCase,
+    private val sessionUseCase: SessionUseCase,
+    private val suggestions: SuggestionUseCase,
 ) {
 
     private companion object {
@@ -64,6 +70,13 @@ class TurnEventHandlers @Inject constructor(
         val onContinue: (String) -> Unit,
     ) {
         var failed = false
+        var resultMessageId: String? = null
+
+        fun recordAssistantResult(event: AgentEvent.AssistantText) {
+            if (event.messageId.isNotBlank() && (event.content.hasSubstantiveText() || event.attachments.isNotEmpty())) {
+                resultMessageId = event.messageId
+            }
+        }
         var reasoningStart: Long? = null
         var reasoningEnd: Long? = null
     }
@@ -97,9 +110,30 @@ class TurnEventHandlers @Inject constructor(
 
     fun handleToolCallFinished(scope: TurnScope, event: AgentEvent.ToolCallFinished) {
         val msgId = "tool_${event.id}"
+        if (!event.isError && (event.result.hasSubstantiveText() || event.attachments.isNotEmpty())) {
+            scope.resultMessageId = msgId
+        }
         appendToolTrace(scope.sessionId, event.toolName, event.result)
         runRegistry.toolArgsByMsgId.remove(msgId)
         turnRuntime.removeRunningTool(scope.sessionId, msgId)
+    }
+
+    fun updateSuggestionsAfterSuccess(scope: TurnScope, projectRoot: String) {
+        val resultId = scope.resultMessageId ?: return
+        if (projectRoot.isBlank() || projectRoot != runRegistry.currentWorkspace.value) return
+        runRegistry.executionScope.launch {
+            try {
+                val session = sessionUseCase.getSessionById(scope.sessionId) ?: return@launch
+                if (session.parentId != null || session.workspacePath != projectRoot) return@launch
+                val result = agentMessageDao.getMessageById(resultId) ?: return@launch
+                if (result.sessionId != session.id || projectRoot != runRegistry.currentWorkspace.value) return@launch
+                suggestions.generate(session.id, projectRoot, revision = result.timestamp)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FileLogger.w("TurnEventHandlers", "回合完成后更新推荐失败", e)
+            }
+        }
     }
 
     /** 失败：置错误态并把错误文本落到末条助手消息上（重开 App / 切会话后横幅与重试仍在）。 */

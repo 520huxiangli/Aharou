@@ -831,9 +831,7 @@
     <string name="subagent_card_more_files">파일 %1$d개 더 있음</string>
     <string name="subagent_card_open_session">하위 세션 열기</string>
     <string name="drawer_tab_files">파일</string>
-    <string name="drawer_tab_workflow">워크플로</string>
-    <string name="workflow_empty">아직 표시할 워크플로가 없습니다</string>
-    <string name="drawer_expand_subagents">하위 에이전트 펼치기</string>
+<string name="drawer_expand_subagents">하위 에이전트 펼치기</string>
     <string name="drawer_collapse_subagents">하위 에이전트 접기</string>
     <string name="file_browser_error">폴더를 읽지 못했습니다</string>
     <string name="file_browser_refresh">새로 고침</string>

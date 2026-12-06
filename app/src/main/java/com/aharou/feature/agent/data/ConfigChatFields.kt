@@ -31,6 +31,7 @@ import javax.inject.Singleton
 @Singleton
 class ConfigChatFields @Inject constructor(
     private val repository: ChatAppearanceRepository,
+    private val sessionSuggestions: ConfigSessionSuggestionFields,
 ) {
 
     fun registerInto(registry: ConfigRegistry) {
@@ -121,6 +122,7 @@ class ConfigChatFields @Inject constructor(
         )
 
         registerBackground(registry)
+        registry.register(sessionSuggestions)
     }
 
     /**

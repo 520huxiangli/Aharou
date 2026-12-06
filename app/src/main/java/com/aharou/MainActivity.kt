@@ -864,6 +864,13 @@ fun AppNavigation(
                 navController.navigate("settings")
                 if (!permanentDrawer) scope.launch { drawerState.snapTo(DrawerValue.Closed) }
             },
+            onSuggestionSend = { sid, root, text ->
+                if (sid == agentViewModel.currentSessionId.value && root == workspaceViewModel.current.value?.path) {
+                    agentViewModel.enqueueAgentRequest(request = text, targetSessionId = sid, projectRoot = root)
+                    if (!permanentDrawer) scope.launch { drawerState.close() }
+                }
+            },
+            onSuggestionArtifact = com.aharou.feature.agent.presentation.component.rememberSuggestionArtifactOpener(agentViewModel.fileAccess) { sid, root -> sid == agentViewModel.currentSessionId.value && root == workspaceViewModel.current.value?.path },
             workspaceViewModel = workspaceViewModel,
             onStopCurrentSessions = { agentViewModel.stopAllAgents() },
             searchQuery = chatSearchQuery,

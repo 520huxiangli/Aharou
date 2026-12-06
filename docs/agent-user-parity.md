@@ -141,6 +141,10 @@
 
 ## 10. 会话
 
+侧栏「猜你想要」支持打开真实产物和发布公告、发回原会话、反馈和手动刷新。`config` 只提供推荐开关 `chat.suggestions.<sessionId>.enabled`，仅发起调用的会话在所属工作区内可读写，参见 `feature/agent/data/ConfigSessionSuggestionFields.kt`。
+
+推荐只在已开启的会话成功结束一个回合且有实质新结果时自动更新。公告来源是当前工作区所用 GitHub 账号的星标列表：逐页读完整份列表，只查看公开仓库的发布公告。新加星标或换账号后，第一次检查只记录当前版本，不作为新公告推荐。
+
 | 用户能做什么 | 界面入口（file:line） | Agent 有对应工具吗 | 工具名与入口（file:line） | 差距说明 |
 |---|---|---|---|---|
 | 新建会话 | `component/ChatHeaderComponents.kt:115` → `AIChatPanel.kt:1209`（`newSession`） | 有 | `sessions` `action=create`（`SessionTool.kt`） | 支持可选标题、模型与思考强度；不改界面当前激活会话 |

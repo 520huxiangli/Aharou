@@ -831,9 +831,7 @@
     <string name="subagent_card_more_files">%1$d weitere Dateien</string>
     <string name="subagent_card_open_session">Subsitzung öffnen</string>
     <string name="drawer_tab_files">Dateien</string>
-    <string name="drawer_tab_workflow">Workflow</string>
-    <string name="workflow_empty">Noch kein Workflow</string>
-    <string name="drawer_expand_subagents">Subagenten ausklappen</string>
+<string name="drawer_expand_subagents">Subagenten ausklappen</string>
     <string name="drawer_collapse_subagents">Subagenten einklappen</string>
     <string name="file_browser_error">Ordner konnte nicht gelesen werden</string>
     <string name="file_browser_refresh">Aktualisieren</string>

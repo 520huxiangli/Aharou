@@ -31,7 +31,11 @@ class ConnectorInstaller @Inject constructor(
 
     /** 无鉴权：直接写一条只带 url 的配置。 */
     suspend fun installOpen(connector: Connector): McpServerEntry =
-        upsert(connector, McpServerConfig(name = connector.id, url = connector.url), clearOauth = true)
+        upsert(
+            connector,
+            McpServerConfig(name = connector.id, url = connector.url, transport = connector.transport),
+            clearOauth = true
+        )
 
     /**
      * OAuth：写一条带空 oauth 块的配置，使 [com.aharou.feature.agent.domain.mcp.McpOAuthClient]
@@ -40,7 +44,7 @@ class ConnectorInstaller @Inject constructor(
     suspend fun installOAuth(connector: Connector): McpServerEntry =
         upsert(
             connector,
-            McpServerConfig(name = connector.id, url = connector.url, oauth = McpOAuthConfig())
+            McpServerConfig(name = connector.id, url = connector.url, transport = connector.transport, oauth = McpOAuthConfig())
         )
 
     /**
@@ -54,7 +58,11 @@ class ConnectorInstaller @Inject constructor(
             ConnectorAuthKind.KEY_QUERY -> {
                 val param = connector.auth.query?.takeIf { it.isNotBlank() } ?: "key"
                 val sep = if (connector.url.contains('?')) '&' else '?'
-                McpServerConfig(name = connector.id, url = "${connector.url}$sep$param=$placeholder")
+                McpServerConfig(
+                    name = connector.id,
+                    url = "${connector.url}$sep$param=$placeholder",
+                    transport = connector.transport
+                )
             }
             else -> {
                 val header = connector.auth.header?.takeIf { it.isNotBlank() } ?: DEFAULT_HEADER
@@ -62,6 +70,7 @@ class ConnectorInstaller @Inject constructor(
                 McpServerConfig(
                     name = connector.id,
                     url = connector.url,
+                    transport = connector.transport,
                     headers = mapOf(header to "$prefix$placeholder")
                 )
             }
@@ -83,9 +92,26 @@ class ConnectorInstaller @Inject constructor(
         val config = McpServerConfig(
             name = connector.id,
             url = connector.url,
+            transport = connector.transport,
             headers = mapOf(header to "$prefix{{vault:${connector.vaultName}}}")
         )
         return upsert(connector, config, clearOauth = true)
+    }
+
+    /**
+     * 动态地址类：厂商给每人签发带 key 的完整 URL（如钉钉 MCP 广场），目录里预置不了。
+     * 地址原样写进配置，不拆 query；重新导入时覆盖旧地址。
+     */
+    suspend fun installWithUrl(connector: Connector, url: String): McpServerEntry {
+        val trimmed = url.trim()
+        require(trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+            "请填写完整的 http(s) MCP 地址"
+        }
+        return upsert(
+            connector,
+            McpServerConfig(name = connector.id, url = trimmed, transport = connector.transport),
+            clearOauth = true
+        )
     }
 
     suspend fun setEnabled(name: String, enabled: Boolean, scope: McpScope) {
