@@ -186,6 +186,55 @@ object ShellCommandParser {
         return RmInfo(isRm = true, isRecursive = isRecursive, isWildcard = isWildcard, targetPaths = targetPaths)
     }
 
+    data class MoveCopyInfo(
+        val isMoveCopy: Boolean,
+        val isMv: Boolean,
+        val isCp: Boolean,
+        /** 源路径：`-t` 形式为全部位置参数，普通形式为除最后一个位置参数外的全部。 */
+        val sources: List<String>,
+        /** 目标：`-t`/`--target-directory` 后的目录，或普通形式最后一个位置参数。 */
+        val destination: String?,
+        val targetDirFlag: Boolean
+    )
+
+    /**
+     * 解析 mv/cp 命令段：普通形式最后一个位置参数是目标；`-t`/`--target-directory` 形式目标是其后的目录。
+     * 与 rm 一样只做词法判定、不感知 cwd，`cd /etc && mv a b` 这类跨段改写不在覆盖范围内。
+     */
+    fun parseMoveCopyInfo(tokens: List<String>): MoveCopyInfo {
+        val eff = effectiveTokens(tokens)
+        val program = eff.firstOrNull()
+        val isMv = program == "mv" || program?.endsWith("/mv") == true
+        val isCp = program == "cp" || program?.endsWith("/cp") == true
+        if (!isMv && !isCp) return MoveCopyInfo(false, false, false, emptyList(), null, false)
+
+        var hasDoubleDash = false
+        var targetDir: String? = null
+        val positional = mutableListOf<String>()
+        var i = 1
+        while (i < eff.size) {
+            val t = eff[i]
+            when {
+                !hasDoubleDash && t == "--" -> { hasDoubleDash = true; i++ }
+                !hasDoubleDash && (t == "-t" || t == "--target-directory") -> {
+                    targetDir = eff.getOrNull(i + 1); i += 2
+                }
+                !hasDoubleDash && t.startsWith("--target-directory=") -> {
+                    targetDir = t.substringAfter("="); i++
+                }
+                // 短选项与目录粘连（`-t/etc`）等价于 `-t /etc`。
+                !hasDoubleDash && t.startsWith("-t") && t.length > 2 -> {
+                    targetDir = t.drop(2); i++
+                }
+                !hasDoubleDash && t.startsWith("-") && t != "-" -> i++
+                else -> { positional.add(t); i++ }
+            }
+        }
+        val destination = targetDir ?: positional.lastOrNull()
+        val sources = if (targetDir != null) positional else positional.dropLast(1)
+        return MoveCopyInfo(true, isMv, isCp, sources, destination, targetDir != null)
+    }
+
     /**
      * 「始终允许」可记忆的命令前缀：
      * - rm 命令精细处理：递归/通配符删除不可记忆；普通单文件删除精细记忆为完整命令前缀；

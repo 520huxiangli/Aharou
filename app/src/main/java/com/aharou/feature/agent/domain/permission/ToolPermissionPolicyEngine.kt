@@ -97,6 +97,10 @@ class ToolPermissionPolicyEngine @Inject constructor(
         const val REASON_RM_TMP = "安全防护：禁止执行高危删除操作（系统临时目录整体删除）"
         const val REASON_RM_SYSTEM_DIR = "安全防护：禁止执行高危删除操作（系统关键目录删除）"
 
+        const val REASON_MVCP_DEST_ROOT = "安全防护：禁止向根目录移动/复制文件"
+        const val REASON_MVCP_DEST_SYSTEM_DIR = "安全防护：禁止向系统关键目录移动/复制文件"
+        const val REASON_MVCP_SOURCE_SYSTEM_DIR = "安全防护：禁止从系统关键目录移走文件"
+
         /** 相对/通配类删除目标（归一化后判定）：整体删除当前目录或任意内容。 */
         val RELATIVE_WILDCARD_TARGETS = setOf("*", ".*", ".", "..", "../*", "../.*")
 
@@ -111,6 +115,19 @@ class ToolPermissionPolicyEngine @Inject constructor(
             "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/lost+found",
             "/media", "/mnt", "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/usr", "/var"
         )
+
+        /**
+         * mv/cp 的受保护范围：只取 rootfs 系统目录。
+         * 与 rm 的 [PROTECTED_SYSTEM_DIRS] 不同，家目录 `/root`、挂载点 `/media` `/mnt` 与 `/tmp`
+         * 是用户与临时数据的正常归属地，列进来会把「从家目录归档到工作区」这类日常操作误拦。
+         */
+        val MOVE_COPY_PROTECTED_DIRS = setOf(
+            "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/lost+found",
+            "/opt", "/proc", "/run", "/sbin", "/srv", "/sys", "/usr", "/var"
+        )
+
+        /** 系统目录下仍属正常写入的子树（与 `/tmp` 同级的临时区）。 */
+        val MOVE_COPY_WRITE_ALLOW = setOf("/var/tmp")
 
         const val REASON_UNANALYZABLE_DESTRUCTIVE =
             "安全防护：命令含命令替换、子 shell 或绝对路径重定向等无法静态判定的构造，且疑似破坏性操作，无法确认安全"
@@ -662,6 +679,49 @@ class ToolPermissionPolicyEngine @Inject constructor(
         }
     }
 
+    /** 工作区根与子树：mv/cp 在其中是正常操作。 */
+    private fun isWorkspaceTree(path: String): Boolean =
+        path == "$HOME_DIR/workspace" || path.startsWith("$HOME_DIR/workspace/") ||
+            path == "workspace" || path.startsWith("workspace/")
+
+    /** cp/mv 写入目标判定：根目录与 rootfs 系统目录需确认；家目录、`/tmp`、工作区不拦。 */
+    private fun moveCopyDestinationReasonFor(rawPath: String): String? {
+        val raw = rawPath.trim()
+        if (raw.isEmpty()) return null
+        val path = normalizePath(raw)
+        if (isWorkspaceTree(path)) return null
+        if (path == "/" || path == "/*") return REASON_MVCP_DEST_ROOT
+        if (MOVE_COPY_WRITE_ALLOW.any { path == it || path.startsWith("$it/") }) return null
+        if (MOVE_COPY_PROTECTED_DIRS.any { path == it || path.startsWith("$it/") }) return REASON_MVCP_DEST_SYSTEM_DIR
+        return null
+    }
+
+    /** mv 源判定：从系统目录移走等同于破坏系统；cp 读系统目录无副作用，不判源。 */
+    private fun moveCopySourceReasonFor(rawPath: String): String? {
+        val raw = rawPath.trim()
+        if (raw.isEmpty()) return null
+        val path = normalizePath(raw)
+        if (isWorkspaceTree(path)) return null
+        if (MOVE_COPY_WRITE_ALLOW.any { path == it || path.startsWith("$it/") }) return null
+        if (path == "/" || path == "/*" ||
+            MOVE_COPY_PROTECTED_DIRS.any { path == it || path.startsWith("$it/") }
+        ) return REASON_MVCP_SOURCE_SYSTEM_DIR
+        return null
+    }
+
+    /** 遍历 mv/cp 段：mv 源与目标一起判，cp 只判目标；返回首个命中的原因。 */
+    private fun checkProtectedMoveCopy(segments: List<List<String>>): String? {
+        for (seg in segments) {
+            val info = ShellCommandParser.parseMoveCopyInfo(seg)
+            if (!info.isMoveCopy) continue
+            if (info.isMv) {
+                for (src in info.sources) moveCopySourceReasonFor(src)?.let { return it }
+            }
+            info.destination?.let { moveCopyDestinationReasonFor(it)?.let { reason -> return reason } }
+        }
+        return null
+    }
+
     /**
      * 词法路径归一化：把开头的 `~` / `$HOME` / `${HOME}` 展开为容器家目录，折叠重复 `/`，
      * 解析 `.` 与 `..`。纯字符串处理、不访问文件系统，故无法覆盖 `$(...)` 等运行时才可知的路径。
@@ -711,6 +771,18 @@ class ToolPermissionPolicyEngine @Inject constructor(
         val catastrophicReason = checkCatastrophicRm(analysis.segments)
         if (catastrophicReason != null) {
             return elevationOrDeny(catastrophicReason, args)
+        }
+
+        // 0.5) mv/cp 越界防护：只诊断不阻断，单次放行且不可记忆，避免已记忆的 mv/cp 规则把
+        //      「往 /etc 写文件」一并放行。不挂 AUTO 分支——AUTO 维持全放行。
+        val moveCopyReason = checkProtectedMoveCopy(analysis.segments)
+        if (moveCopyReason != null) {
+            return EvalResult(
+                verdict = Verdict.ASK,
+                rememberablePatterns = emptyList(),
+                askTitle = moveCopyReason,
+                rememberDisabledReason = "移动/复制命中系统关键目录，仅支持单次放行，不可记忆"
+            )
         }
 
         // 1) DENY 优先（含对内置安全白名单的覆盖）：任一段命中 DENY 即拒。

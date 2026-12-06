@@ -125,4 +125,54 @@ class ShellCommandParserTest {
         val noTarget = ShellCommandParser.analyze("rm --help").segments[0]
         assertEquals(null, ShellCommandParser.rememberablePrefix(noTarget))
     }
+
+    @Test
+    fun moveCopy_parsesSourcesAndDestination() {
+        val mv = ShellCommandParser.parseMoveCopyInfo(ShellCommandParser.analyze("mv a b").segments[0])
+        assertTrue(mv.isMoveCopy)
+        assertTrue(mv.isMv)
+        assertFalse(mv.isCp)
+        assertEquals(listOf("a"), mv.sources)
+        assertEquals("b", mv.destination)
+
+        val cp = ShellCommandParser.parseMoveCopyInfo(ShellCommandParser.analyze("cp -r src dst").segments[0])
+        assertTrue(cp.isCp)
+        assertFalse(cp.isMv)
+        assertEquals(listOf("src"), cp.sources)
+        assertEquals("dst", cp.destination)
+    }
+
+    @Test
+    fun moveCopy_targetDirectoryFlagVariants() {
+        val spaced = ShellCommandParser.parseMoveCopyInfo(ShellCommandParser.analyze("mv -t /etc a b").segments[0])
+        assertEquals("/etc", spaced.destination)
+        assertEquals(listOf("a", "b"), spaced.sources)
+        assertTrue(spaced.targetDirFlag)
+
+        val longEq = ShellCommandParser.parseMoveCopyInfo(ShellCommandParser.analyze("cp --target-directory=/etc a b").segments[0])
+        assertEquals("/etc", longEq.destination)
+        assertEquals(listOf("a", "b"), longEq.sources)
+
+        // 短选项与目录粘连的写法与 `-t /etc` 等价
+        val glued = ShellCommandParser.parseMoveCopyInfo(ShellCommandParser.analyze("mv -t/etc a b").segments[0])
+        assertEquals("/etc", glued.destination)
+        assertEquals(listOf("a", "b"), glued.sources)
+    }
+
+    @Test
+    fun moveCopy_doubleDashAndAbsolutePathProgram() {
+        val mv = ShellCommandParser.parseMoveCopyInfo(ShellCommandParser.analyze("mv -- a b").segments[0])
+        assertEquals("b", mv.destination)
+        assertEquals(listOf("a"), mv.sources)
+
+        val abs = ShellCommandParser.parseMoveCopyInfo(ShellCommandParser.analyze("/usr/bin/mv a b").segments[0])
+        assertTrue(abs.isMv)
+        assertEquals("b", abs.destination)
+    }
+
+    @Test
+    fun moveCopy_nonMoveCopyReturnsFalse() {
+        assertFalse(ShellCommandParser.parseMoveCopyInfo(ShellCommandParser.analyze("ls -la").segments[0]).isMoveCopy)
+        assertFalse(ShellCommandParser.parseMoveCopyInfo(ShellCommandParser.analyze("rm x").segments[0]).isMoveCopy)
+    }
 }

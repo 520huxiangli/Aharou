@@ -501,4 +501,60 @@ class ToolPermissionPolicyEngineTest {
         assertEquals(ToolPermissionPolicyEngine.Verdict.ALLOW, a.verdict)
         assertEquals(ToolPermissionPolicyEngine.Verdict.ASK, b.verdict)
     }
+
+    // ── mv/cp 越界防护：只诊断不阻断，AUTO 不挂，已记忆规则也不能绕过 ─────────
+
+    private fun mvEngine() = engine(PermissionRule("Bash", "mv", PermissionDecision.ALLOW))
+    private fun cpEngine() = engine(PermissionRule("Bash", "cp", PermissionDecision.ALLOW))
+
+    @Test
+    fun autoMode_allowsMvIntoSystemDir() = runTest {
+        val e = engine()
+        val r = e.evaluate(tool(ToolCapability.EXECUTE_COMMANDS), "Bash", bash("mv x /etc/passwd"), AgentMode.AUTO, TEST_WORKSPACE)
+        assertEquals(ToolPermissionPolicyEngine.Verdict.ALLOW, r.verdict)
+    }
+
+    @Test
+    fun buildMode_rememberedMvRule_doesNotBypassProtectedTarget() = runTest {
+        val r = mvEngine().evaluate(tool(ToolCapability.EXECUTE_COMMANDS), "Bash", bash("mv x /etc/passwd"), AgentMode.BUILD, TEST_WORKSPACE)
+        assertEquals(ToolPermissionPolicyEngine.Verdict.ASK, r.verdict)
+        assertTrue(r.rememberablePatterns.isEmpty())
+    }
+
+    @Test
+    fun buildMode_rememberedMvRule_allowsHomeAndWorkspaceAndTmp() = runTest {
+        val e = mvEngine()
+        val t = tool(ToolCapability.EXECUTE_COMMANDS)
+        // 源在家目录、目标在工作区或 /tmp：日常归档，不能误拦
+        assertEquals(ToolPermissionPolicyEngine.Verdict.ALLOW, e.evaluate(t, "Bash", bash("mv ~/notes.md ~/workspace/"), AgentMode.BUILD, TEST_WORKSPACE).verdict)
+        assertEquals(ToolPermissionPolicyEngine.Verdict.ALLOW, e.evaluate(t, "Bash", bash("mv ~/notes.md /tmp/"), AgentMode.BUILD, TEST_WORKSPACE).verdict)
+        assertEquals(ToolPermissionPolicyEngine.Verdict.ALLOW, e.evaluate(t, "Bash", bash("mv a ~/workspace/b"), AgentMode.BUILD, TEST_WORKSPACE).verdict)
+    }
+
+    @Test
+    fun buildMode_mvOutOfSystemDir_asks() = runTest {
+        val r = mvEngine().evaluate(tool(ToolCapability.EXECUTE_COMMANDS), "Bash", bash("mv /etc/passwd /tmp/passwd"), AgentMode.BUILD, TEST_WORKSPACE)
+        assertEquals(ToolPermissionPolicyEngine.Verdict.ASK, r.verdict)
+        assertTrue(r.rememberablePatterns.isEmpty())
+    }
+
+    @Test
+    fun buildMode_mvIntoRoot_asks() = runTest {
+        val r = mvEngine().evaluate(tool(ToolCapability.EXECUTE_COMMANDS), "Bash", bash("mv x /"), AgentMode.BUILD, TEST_WORKSPACE)
+        assertEquals(ToolPermissionPolicyEngine.Verdict.ASK, r.verdict)
+    }
+
+    @Test
+    fun buildMode_cpIntoSystemDir_asks() = runTest {
+        val r = cpEngine().evaluate(tool(ToolCapability.EXECUTE_COMMANDS), "Bash", bash("cp x /etc/"), AgentMode.BUILD, TEST_WORKSPACE)
+        assertEquals(ToolPermissionPolicyEngine.Verdict.ASK, r.verdict)
+        assertTrue(r.rememberablePatterns.isEmpty())
+    }
+
+    @Test
+    fun buildMode_rememberedCpRule_allowsReadingSystemDir() = runTest {
+        // cp 读系统目录无副作用，不判源；目标 /tmp 放行后落到已记忆规则，正常 ALLOW
+        val r = cpEngine().evaluate(tool(ToolCapability.EXECUTE_COMMANDS), "Bash", bash("cp /etc/passwd /tmp/passwd"), AgentMode.BUILD, TEST_WORKSPACE)
+        assertEquals(ToolPermissionPolicyEngine.Verdict.ALLOW, r.verdict)
+    }
 }
