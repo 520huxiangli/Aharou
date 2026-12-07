@@ -497,6 +497,33 @@ class CheckpointManager @Inject constructor(
     }
 
     /**
+     * 冷启动清理孤儿检查点（所属会话已被删除且超过 [orphanCutoffTimestamp]）与无父节点的快照行，
+     * 绝不触碰当前存在的活跃会话检查点。
+     */
+    suspend fun cleanupOrphanCheckpoints(
+        orphanCutoffTimestamp: Long,
+        sessionExists: suspend (String) -> Boolean
+    ): Int = withContext(Dispatchers.IO) {
+        var cleanedSessions = 0
+        val orphanSessionIds = checkpointDao.getOrphanSessionIdsBefore(orphanCutoffTimestamp).toMutableSet()
+        baseCheckpointDir.listFiles()?.forEach { dir ->
+            if (dir.isDirectory && dir.lastModified() < orphanCutoffTimestamp) {
+                val sid = dir.name
+                if (!activeCheckpointIds.containsKey(sid) && !sessionExists(sid)) {
+                    orphanSessionIds.add(sid)
+                }
+            }
+        }
+        for (sid in orphanSessionIds) {
+            if (activeCheckpointIds.containsKey(sid)) continue
+            clearSessionCheckpoints(sid)
+            cleanedSessions++
+        }
+        checkpointDao.deleteOrphanFileSnapshots()
+        cleanedSessions
+    }
+
+    /**
      * 存一份可回滚现场。每次恢复/撤销各存一份、各自成文件，于是能像时间线一样往回选，
      * 而不是只能撤最近一次。
      *

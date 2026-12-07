@@ -36,6 +36,7 @@ class ToolCallReceiptRepositoryTest {
         override fun observeSession(sessionId: String, limit: Int): Flow<List<ToolCallReceiptEntity>> = MutableStateFlow(rows.values.toList())
         override suspend fun deleteOlderThan(before: Long): Int = 0
         override suspend fun deleteBySession(sessionId: String): Int = 0
+        override suspend fun deleteBySessions(sessionIds: List<String>): Int = 0
     }
 
     @Test fun beginsAndFinishesSameRowWithoutReplacingTerminal() = runTest {

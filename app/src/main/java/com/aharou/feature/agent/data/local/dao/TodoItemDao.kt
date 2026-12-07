@@ -38,6 +38,9 @@ interface TodoItemDao {
     @Query("DELETE FROM todo_items WHERE sessionId = :sessionId")
     suspend fun deleteBySession(sessionId: String)
 
+    @Query("DELETE FROM todo_items WHERE sessionId IN (:sessionIds)")
+    suspend fun deleteBySessions(sessionIds: List<String>)
+
     @Query("SELECT MAX(`order`) FROM todo_items WHERE sessionId = :sessionId")
     suspend fun getMaxOrder(sessionId: String): Int?
 }

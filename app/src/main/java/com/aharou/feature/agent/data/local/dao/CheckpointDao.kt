@@ -44,4 +44,15 @@ interface CheckpointDao {
 
     @Query("DELETE FROM session_checkpoints WHERE createdAt < :cutoffTimestamp")
     suspend fun deleteCheckpointsBefore(cutoffTimestamp: Long)
+
+    @Query(
+        "SELECT DISTINCT sessionId FROM session_checkpoints " +
+            "WHERE sessionId NOT IN (SELECT id FROM chat_sessions) AND createdAt < :cutoffTimestamp"
+    )
+    suspend fun getOrphanSessionIdsBefore(cutoffTimestamp: Long): List<String>
+
+    @Query(
+        "DELETE FROM checkpoint_file_snapshots WHERE checkpointId NOT IN (SELECT id FROM session_checkpoints)"
+    )
+    suspend fun deleteOrphanFileSnapshots(): Int
 }

@@ -111,4 +111,68 @@ class MessagePersistenceArchiveTest {
         coVerify(exactly = 0) { store.deleteMessage("session", "user") }
         coVerify(exactly = 1) { store.deleteMessage("session", "assistant") }
     }
+
+    @Test
+    fun buildHistoryReturnsLazyImagesWithoutEagerDiskReadUntilBase64Requested() = runTest {
+        val store = MessageArchiveStore(File(temporaryFolder.root, "archive"))
+        val img1 = File(temporaryFolder.root, "old.png").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+        val img2 = File(temporaryFolder.root, "new.png").apply { writeBytes(byteArrayOf(5, 6, 7, 8)) }
+        val json = kotlinx.serialization.json.Json { encodeDefaults = true }
+        val row1 = AgentMessageEntity(
+            id = "u1",
+            sessionId = "session",
+            role = MessageRole.USER.name,
+            content = "first",
+            timestamp = 1L,
+            attachmentsJson = json.encodeToString(
+                kotlinx.serialization.builtins.ListSerializer(com.aharou.feature.agent.presentation.AgentAttachment.serializer()),
+                listOf(
+                    com.aharou.feature.agent.presentation.AgentAttachment(
+                        fileName = "old.png",
+                        containerPath = "/ws/old.png",
+                        localPath = img1.absolutePath,
+                        mimeType = "image/png",
+                        sizeBytes = 4L,
+                        isImage = true
+                    )
+                )
+            )
+        )
+        val row2 = AgentMessageEntity(
+            id = "u2",
+            sessionId = "session",
+            role = MessageRole.USER.name,
+            content = "second",
+            timestamp = 2L,
+            attachmentsJson = json.encodeToString(
+                kotlinx.serialization.builtins.ListSerializer(com.aharou.feature.agent.presentation.AgentAttachment.serializer()),
+                listOf(
+                    com.aharou.feature.agent.presentation.AgentAttachment(
+                        fileName = "new.png",
+                        containerPath = "/ws/new.png",
+                        localPath = img2.absolutePath,
+                        mimeType = "image/png",
+                        sizeBytes = 4L,
+                        isImage = true
+                    )
+                )
+            )
+        )
+        coEvery { dao.getHistoryRowsBySessionOnce("session") } returns listOf(row1.toHistoryRow(), row2.toHistoryRow())
+
+        val history = persistence(store).buildHistory("session", "[running]")
+        val firstImages = (history[0] as AgentMessage.UserMessage).images
+        val secondImages = (history[1] as AgentMessage.UserMessage).images
+        assertEquals(1, firstImages.size)
+        assertEquals(1, secondImages.size)
+        // buildHistory 刚结束时两张图片均为 lazy 未物化态，零磁盘字节读取
+        org.junit.Assert.assertFalse(firstImages[0].isMaterialized)
+        org.junit.Assert.assertFalse(secondImages[0].isMaterialized)
+
+        // 模拟 keepNewestImages 仅保留最新 1 张图并读取其 base64Data
+        val expectedNewBase64 = java.util.Base64.getEncoder().encodeToString(byteArrayOf(5, 6, 7, 8))
+        assertEquals(expectedNewBase64, secondImages[0].base64Data)
+        assertTrue(secondImages[0].isMaterialized)
+        org.junit.Assert.assertFalse(firstImages[0].isMaterialized)
+    }
 }

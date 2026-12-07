@@ -2,21 +2,88 @@ package com.aharou.feature.agent.domain.session
 
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.data.local.dao.AgentMessageDao
+import com.aharou.feature.agent.data.local.dao.AgentTaskDao
 import com.aharou.feature.agent.data.local.dao.ChatSessionDao
+import com.aharou.feature.agent.data.local.dao.TodoItemDao
+import com.aharou.feature.agent.data.local.dao.ToolCallReceiptDao
 import com.aharou.feature.agent.data.local.entity.ChatSessionEntity
+import com.aharou.feature.agent.domain.checkpoint.CheckpointManager
 import com.aharou.feature.agent.domain.model.AgentMode
 import com.aharou.feature.agent.domain.model.ReasoningEffort
 import com.aharou.feature.agent.presentation.MessageRole
+import dagger.Lazy
+import java.util.ArrayDeque
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 
 @Singleton
-class SessionUseCase @Inject constructor(
+class SessionUseCase private constructor(
     private val chatSessionDao: ChatSessionDao,
     private val agentMessageDao: AgentMessageDao,
-    private val messageArchiveStore: MessageArchiveStore
+    private val messageArchiveStore: MessageArchiveStore,
+    private val todoItemDao: TodoItemDao?,
+    private val agentTaskDao: AgentTaskDao?,
+    private val toolCallReceiptDao: ToolCallReceiptDao?,
+    private val checkpointManagerProvider: (() -> CheckpointManager)?
 ) {
+    /**
+     * Hilt 注入入口：用 [Lazy] 延迟取 [CheckpointManager]，切断
+     * `WorkspaceRepository -> SessionUseCase -> CheckpointManager -> FileAccessProvider -> WorkspaceRepository` 依赖环。
+     */
+    @Inject
+    constructor(
+        chatSessionDao: ChatSessionDao,
+        agentMessageDao: AgentMessageDao,
+        messageArchiveStore: MessageArchiveStore,
+        todoItemDao: TodoItemDao,
+        agentTaskDao: AgentTaskDao,
+        toolCallReceiptDao: ToolCallReceiptDao,
+        checkpointManager: Lazy<CheckpointManager>
+    ) : this(
+        chatSessionDao = chatSessionDao,
+        agentMessageDao = agentMessageDao,
+        messageArchiveStore = messageArchiveStore,
+        todoItemDao = todoItemDao,
+        agentTaskDao = agentTaskDao,
+        toolCallReceiptDao = toolCallReceiptDao,
+        checkpointManagerProvider = { checkpointManager.get() }
+    )
+
+    /** 兼容既有三参单测构造。 */
+    constructor(
+        chatSessionDao: ChatSessionDao,
+        agentMessageDao: AgentMessageDao,
+        messageArchiveStore: MessageArchiveStore
+    ) : this(
+        chatSessionDao = chatSessionDao,
+        agentMessageDao = agentMessageDao,
+        messageArchiveStore = messageArchiveStore,
+        todoItemDao = null,
+        agentTaskDao = null,
+        toolCallReceiptDao = null,
+        checkpointManagerProvider = null
+    )
+
+    /** 兼容单测直接传入 [CheckpointManager] 实例。 */
+    constructor(
+        chatSessionDao: ChatSessionDao,
+        agentMessageDao: AgentMessageDao,
+        messageArchiveStore: MessageArchiveStore,
+        todoItemDao: TodoItemDao?,
+        agentTaskDao: AgentTaskDao?,
+        toolCallReceiptDao: ToolCallReceiptDao?,
+        checkpointManager: CheckpointManager?
+    ) : this(
+        chatSessionDao = chatSessionDao,
+        agentMessageDao = agentMessageDao,
+        messageArchiveStore = messageArchiveStore,
+        todoItemDao = todoItemDao,
+        agentTaskDao = agentTaskDao,
+        toolCallReceiptDao = toolCallReceiptDao,
+        checkpointManagerProvider = checkpointManager?.let { { it } }
+    )
+
     companion object {
         private const val TAG = "SessionUseCase"
         const val TITLE_MAX = 20
@@ -27,9 +94,14 @@ class SessionUseCase @Inject constructor(
         /** 历史版本停止 emoji 前缀；UI 剥离结果文本时兼容。 */
         const val LEGACY_STOPPED_TOOL_MARKER = "\u23F9"
         const val INTERRUPTED_TOOL_TEXT = "执行被中断（应用已关闭）"
+
+        /** SQLite 单条语句绑定变量上限为 999，批量删除按 400 分片留足双条件余量。 */
+        private const val SQL_ID_CHUNK = 400
+        private const val REVOKED_COMPACTION_RETENTION_MS = 30L * 24 * 60 * 60 * 1000
+        private const val ORPHAN_CHECKPOINT_RETENTION_MS = 7L * 24 * 60 * 60 * 1000
     }
 
-    /** 冷启动收尾：上次进程被杀时若有工具正在执行，其占位行会永久显示「执行中」。 */
+    /** 冷启动收尾：上次进程被杀时若有工具正在执行，其占位行会永久显示「执行中」；同时定期回收已撤销压缩大快照与孤儿检查点。 */
     suspend fun initColdStartCleanup() {
         runCatching {
             val n = listOf(PENDING_TOOL_MARKER, LEGACY_PENDING_TOOL_MARKER).sumOf { marker ->
@@ -41,6 +113,23 @@ class SessionUseCase @Inject constructor(
             }
             if (n > 0) FileLogger.i(TAG, "冷启动收尾 $n 条残留「执行中」工具行为已中断")
         }.onFailure { FileLogger.e(TAG, "回收残留执行中工具行失败", it) }
+
+        val now = System.currentTimeMillis()
+        runCatching {
+            val clearedSnapshots = chatSessionDao.clearRevokedContextOperationSnapshots()
+            val deletedOps = chatSessionDao.deleteExpiredOrOrphanContextOperations(now - REVOKED_COMPACTION_RETENTION_MS)
+            val deletedQuestions = chatSessionDao.deleteOrphanPendingQuestions()
+            if (clearedSnapshots > 0 || deletedOps > 0 || deletedQuestions > 0) {
+                FileLogger.i(TAG, "冷启动清理压缩快照=$clearedSnapshots 过期/孤儿压缩=$deletedOps 孤儿待答问题=$deletedQuestions")
+            }
+        }.onFailure { FileLogger.w(TAG, "冷启动清理压缩与待答孤儿记录失败", it) }
+
+        runCatching {
+            val cleaned = checkpointManagerProvider?.invoke()?.cleanupOrphanCheckpoints(now - ORPHAN_CHECKPOINT_RETENTION_MS) { sid ->
+                chatSessionDao.getById(sid) != null
+            } ?: 0
+            if (cleaned > 0) FileLogger.i(TAG, "冷启动清理 $cleaned 个孤儿会话检查点")
+        }.onFailure { FileLogger.w(TAG, "冷启动清理孤儿检查点失败", it) }
     }
 
     fun newSessionEntity(
@@ -71,30 +160,68 @@ class SessionUseCase @Inject constructor(
         else clean.take(TITLE_MAX) + "…"
     }
 
-    /** 删除会话及其全部子代理会话（消息 + 会话记录一并删除）。返回被删除的会话 id 列表。 */
+    /** 删除会话及其全部后代子代理会话（消息、子表记录、归档与磁盘检查点一并删除）。返回被删除的会话 id 列表。 */
     suspend fun deleteSession(id: String): List<String> {
-        val deleted = mutableListOf(id)
-        // 递归收集子会话（v1 仅一层，循环即可）
-        chatSessionDao.getSubSessionsByParentOnce(id).forEach { child ->
-            agentMessageDao.deleteBySession(child.id)
-            chatSessionDao.delete(child.id)
-            messageArchiveStore.deleteSession(child.id)
-            deleted.add(child.id)
+        val targetIds = collectSessionTreeIds(listOf(id))
+        purgeSessionResources(targetIds)
+        targetIds.chunked(SQL_ID_CHUNK).forEach { chunk ->
+            if (chunk.size == 1) chatSessionDao.delete(chunk[0]) else chatSessionDao.deleteByIds(chunk)
         }
-        agentMessageDao.deleteBySession(id)
-        chatSessionDao.delete(id)
-        messageArchiveStore.deleteSession(id)
-        return deleted
+        return targetIds
     }
 
-    /** 删除某工作区下的全部会话（含子代理会话）及其消息，返回删除的会话数。 */
+    /** 删除某工作区下的全部会话（含任意层后代子代理会话）及全部关联资源，返回删除的会话数。 */
     suspend fun deleteSessionsByWorkspace(workspacePath: String): Int {
         val sessions = chatSessionDao.getAllSessionsByWorkspaceOnce(workspacePath)
         if (sessions.isEmpty()) return 0
-        sessions.forEach { session -> agentMessageDao.deleteBySession(session.id) }
+        val allSessionIds = collectSessionTreeIds(sessions.map { it.id })
+        val workspaceIdSet = sessions.mapTo(HashSet()) { it.id }
+        val extraDescendantIds = allSessionIds.filter { it !in workspaceIdSet }
+        purgeSessionResources(allSessionIds)
         chatSessionDao.deleteByWorkspace(workspacePath)
-        sessions.forEach { session -> messageArchiveStore.deleteSession(session.id) }
-        return sessions.size
+        extraDescendantIds.chunked(SQL_ID_CHUNK).forEach { chunk ->
+            chatSessionDao.deleteByIds(chunk)
+        }
+        return allSessionIds.size
+    }
+
+    /** BFS 收集根与全部多层后代子会话 ID，通过 visited 集合防止异常脏数据成环。 */
+    private suspend fun collectSessionTreeIds(seedIds: List<String>): List<String> {
+        val visited = LinkedHashSet<String>(seedIds.size * 2)
+        val queue = ArrayDeque<String>()
+        for (seed in seedIds) {
+            if (seed.isNotBlank() && visited.add(seed)) {
+                queue.addLast(seed)
+            }
+        }
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            for (child in chatSessionDao.getSubSessionsByParentOnce(current)) {
+                if (visited.add(child.id)) {
+                    queue.addLast(child.id)
+                }
+            }
+        }
+        return visited.toList()
+    }
+
+    /** 统一清理给定会话集合关联的全部消息、5 张子表、外部归档目录与 Checkpoint 磁盘快照。 */
+    private suspend fun purgeSessionResources(sessionIds: List<String>) {
+        if (sessionIds.isEmpty()) return
+        sessionIds.forEach { sid ->
+            agentMessageDao.deleteBySession(sid)
+        }
+        sessionIds.chunked(SQL_ID_CHUNK).forEach { chunk ->
+            todoItemDao?.deleteBySessions(chunk)
+            agentTaskDao?.deleteBySessions(chunk)
+            toolCallReceiptDao?.deleteBySessions(chunk)
+            chatSessionDao.deleteContextOperationsBySessions(chunk)
+            chatSessionDao.deletePendingQuestionsBySessions(chunk)
+        }
+        sessionIds.forEach { sid ->
+            messageArchiveStore.deleteSession(sid)
+            checkpointManagerProvider?.invoke()?.clearSessionCheckpoints(sid)
+        }
     }
 
     /** 工作区改名后，把该工作区下全部会话（含子代理会话）的 workspacePath 迁到新路径，返回迁移条数。 */

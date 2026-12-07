@@ -45,12 +45,98 @@ sealed class AgentMessage {
     ) : AgentMessage()
 }
 
-@Serializable
-data class AgentImage(
+@Serializable(with = AgentImageSerializer::class)
+class AgentImage private constructor(
     val mimeType: String,
-    val base64Data: String,
-    val path: String = ""
-)
+    val path: String,
+    @Volatile private var cachedBase64: String?,
+    @Volatile private var base64Loader: (() -> String)?
+) {
+    constructor(
+        mimeType: String,
+        base64Data: String,
+        path: String = ""
+    ) : this(mimeType, path, base64Data, null)
+
+    val base64Data: String
+        get() {
+            cachedBase64?.let { return it }
+            return synchronized(this) {
+                cachedBase64 ?: (base64Loader?.invoke().orEmpty()).also {
+                    cachedBase64 = it
+                    base64Loader = null
+                }
+            }
+        }
+
+    /** 供单测与内部诊断判断当前是否已物化 base64 字符串。 */
+    internal val isMaterialized: Boolean
+        get() = cachedBase64 != null
+
+    operator fun component1(): String = mimeType
+    operator fun component2(): String = base64Data
+    operator fun component3(): String = path
+
+    fun copy(
+        mimeType: String = this.mimeType,
+        base64Data: String = this.base64Data,
+        path: String = this.path
+    ): AgentImage = AgentImage(mimeType = mimeType, base64Data = base64Data, path = path)
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is AgentImage) return false
+        return mimeType == other.mimeType && path == other.path && base64Data == other.base64Data
+    }
+
+    override fun hashCode(): Int {
+        var result = mimeType.hashCode()
+        result = 31 * result + base64Data.hashCode()
+        result = 31 * result + path.hashCode()
+        return result
+    }
+
+    override fun toString(): String =
+        "AgentImage(mimeType=$mimeType, base64Data=<${cachedBase64?.length?.toString() ?: "lazy"}>, path=$path)"
+
+    companion object {
+        /** 构建按需惰性读取磁盘的 [AgentImage]：未被发送侧读取 [base64Data] 前零磁盘读取、零堆内存占用。 */
+        fun lazy(
+            mimeType: String,
+            path: String = "",
+            loader: () -> String
+        ): AgentImage = AgentImage(
+            mimeType = mimeType,
+            path = path,
+            cachedBase64 = null,
+            base64Loader = loader
+        )
+    }
+}
+
+internal object AgentImageSerializer : kotlinx.serialization.KSerializer<AgentImage> {
+    @Serializable
+    private data class Surrogate(
+        val mimeType: String,
+        val base64Data: String,
+        val path: String = ""
+    )
+
+    override val descriptor: kotlinx.serialization.descriptors.SerialDescriptor =
+        Surrogate.serializer().descriptor
+
+    override fun serialize(encoder: kotlinx.serialization.encoding.Encoder, value: AgentImage) {
+        encoder.encodeSerializableValue(
+            Surrogate.serializer(),
+            Surrogate(mimeType = value.mimeType, base64Data = value.base64Data, path = value.path)
+        )
+    }
+
+    override fun deserialize(decoder: kotlinx.serialization.encoding.Decoder): AgentImage {
+        val s = decoder.decodeSerializableValue(Surrogate.serializer())
+        return AgentImage(mimeType = s.mimeType, base64Data = s.base64Data, path = s.path)
+    }
+}
 
 const val CONTEXT_COMPACTION_MARKER = "What did we do so far?"
 const val CONTEXT_SUMMARY_LEGACY_PREFIX = "【系统提示：早期的对话已被压缩，以下是之前的核心状态摘要】"

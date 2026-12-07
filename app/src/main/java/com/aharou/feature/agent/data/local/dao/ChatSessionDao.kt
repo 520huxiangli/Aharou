@@ -69,8 +69,39 @@ interface ChatSessionDao {
     @Query("DELETE FROM chat_sessions WHERE id = :id")
     suspend fun delete(id: String)
 
+    @Query("DELETE FROM chat_sessions WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<String>)
+
     @Query("DELETE FROM chat_sessions WHERE workspacePath = :workspacePath")
     suspend fun deleteByWorkspace(workspacePath: String)
+
+    @Query("DELETE FROM context_operations WHERE sessionId = :sessionId")
+    suspend fun deleteContextOperationsBySession(sessionId: String): Int
+
+    @Query("DELETE FROM context_operations WHERE sessionId IN (:sessionIds)")
+    suspend fun deleteContextOperationsBySessions(sessionIds: List<String>): Int
+
+    @Query("DELETE FROM pending_user_questions WHERE sessionId = :sessionId")
+    suspend fun deletePendingQuestionsBySession(sessionId: String): Int
+
+    @Query("DELETE FROM pending_user_questions WHERE sessionId IN (:sessionIds)")
+    suspend fun deletePendingQuestionsBySessions(sessionIds: List<String>): Int
+
+    /** 已撤销的压缩快照无法再次撤销，冷启动时清空大字段释放空间。 */
+    @Query("UPDATE context_operations SET snapshotJson = NULL WHERE revoked = 1 AND snapshotJson IS NOT NULL")
+    suspend fun clearRevokedContextOperationSnapshots(): Int
+
+    /** 清理超期的已撤销压缩记录或会话已被删除的孤儿记录。 */
+    @Query(
+        "DELETE FROM context_operations " +
+            "WHERE (revoked = 1 AND COALESCE(revokedAt, createdAt) < :revokedBefore) " +
+            "OR sessionId NOT IN (SELECT id FROM chat_sessions)"
+    )
+    suspend fun deleteExpiredOrOrphanContextOperations(revokedBefore: Long): Int
+
+    /** 清理会话已被删除的孤儿待答问题行。 */
+    @Query("DELETE FROM pending_user_questions WHERE sessionId NOT IN (SELECT id FROM chat_sessions)")
+    suspend fun deleteOrphanPendingQuestions(): Int
 
     /** 工作区改名后批量迁移会话归属，返回受影响的行数。 */
     @Query("UPDATE chat_sessions SET workspacePath = :newPath WHERE workspacePath = :oldPath")
