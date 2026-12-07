@@ -36,13 +36,8 @@ class ProjectMemorySource(
         MemorySource.pruneArchive(memoryRoot, keepDays, keepFiles)
 
     override fun listMemories(): List<Memory> {
-        if (projectRoot.isBlank() || !memoryRoot.exists()) return emptyList()
-        val files = memoryRoot.listFiles { file ->
-            file.isFile && file.extension == "md" && !isSoulFile(file)
-        } ?: return emptyList()
-        
-        return files.mapNotNull { file -> MemoryParser.parse(file, MemoryScope.PROJECT) }
-            .sortedBy { it.name.lowercase() }
+        if (projectRoot.isBlank()) return emptyList()
+        return MemoryFileCache.listMemories(memoryRoot, MemoryScope.PROJECT)
     }
 
     override fun loadContent(name: String): String? {
@@ -88,6 +83,8 @@ class ProjectMemorySource(
         if (!file.isFile || isSoulFile(file)) return@synchronized false
         // 删除是全链路唯一没有回滚路径的写操作：先留一份归档，误删还能用 memory(action=undo) 拉回。
         MemorySource.archiveExistingFile(dir, name)
-        file.delete()
+        file.delete().also { deleted ->
+            if (deleted) MemoryFileCache.invalidate(file)
+        }
     }
 }

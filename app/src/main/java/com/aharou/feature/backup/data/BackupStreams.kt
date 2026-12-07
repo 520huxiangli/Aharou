@@ -2,6 +2,7 @@ package com.aharou.feature.backup.data
 
 import com.aharou.feature.backup.domain.BackupCrypto
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.FilterOutputStream
@@ -84,5 +85,21 @@ internal class TarSource(
     override fun close() {
         runCatching { tar.close() }
         temp?.delete()
+    }
+}
+
+/** 带内部缓冲的 jsonl 写入器：行缓冲满 64KB 时刷入 tar 流，避免逐行写系统调用。 */
+internal class JsonlWriter(private val out: OutputStream) {
+    private val buffer = ByteArrayOutputStream(64 * 1024)
+
+    fun writeLine(line: String) {
+        buffer.write(line.toByteArray(Charsets.UTF_8))
+        buffer.write('\n'.code)
+        if (buffer.size() >= 64 * 1024) flush()
+    }
+
+    fun flush() {
+        buffer.writeTo(out)
+        buffer.reset()
     }
 }

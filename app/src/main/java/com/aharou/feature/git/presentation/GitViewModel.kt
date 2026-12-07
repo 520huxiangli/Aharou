@@ -24,11 +24,14 @@ import com.aharou.feature.workspace.data.repository.WorkspaceRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -59,10 +62,6 @@ class GitViewModel @Inject constructor(
 
     private companion object {
         const val TAG = "GitViewModel"
-        /** diff 两侧内容的来源标记，只进 [DiffData.oldRef]/[DiffData.newRef] 供排查，不展示给用户。 */
-        const val REF_WORKTREE = "worktree"
-        const val REF_INDEX = "index"
-        const val REF_EMPTY = "empty"
     }
 
     data class GitUiState(
@@ -136,8 +135,37 @@ class GitViewModel @Inject constructor(
 
     private val _state = MutableStateFlow(GitUiState())
     val state: StateFlow<GitUiState> = _state.asStateFlow()
+    private var refreshJob: Job? = null
 
-    init { refresh() }
+    init {
+        var lastWorkspacePath: String? = null
+        var initialized = false
+        viewModelScope.launch {
+            workspaceRepository.current
+                .map { it?.path }
+                .distinctUntilChanged()
+                .collect { newPath ->
+                    if (!initialized) {
+                        initialized = true
+                        lastWorkspacePath = newPath
+                        refresh()
+                    } else if (newPath != lastWorkspacePath) {
+                        lastWorkspacePath = newPath
+                        onWorkspaceChanged()
+                    }
+                }
+        }
+    }
+
+    private fun onWorkspaceChanged() {
+        // 克隆到新建工作区过程中 switchToNewWorkspace 会触发工作区变更，此时由 cloneRepo 自己收尾刷新。
+        if (_state.value.busy && _state.value.cloneProgress != null) return
+        refreshJob?.cancel()
+        repository.setRepoPath(null)
+        preCommitController.clear()
+        _state.value = GitUiState(loading = true)
+        refresh()
+    }
 
     /** 仓库快照：并发拉取 status/graph/remote（+可选 identity）的结果。不含全量分支/标签——
      * 那些在 [refresh] 成功后异步拉取（[loadBranches]），避免阻塞首屏。
@@ -225,13 +253,16 @@ class GitViewModel @Inject constructor(
             return
         }
         _state.update { it.copy(loading = true, toast = null) }
-        viewModelScope.launch {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
+            val expectedWorkspace = repository.workspaceRoot()
             try {
                 // 先发现工作区里的仓库（根 + 一层子目录），选中当前或默认仓库——后续所有 git 命令
                 // 都在选中仓库里跑（工作区根不是仓库、而某个子目录才是时也能用）。
                 val repos = repository.discoverRepos()
                 val subdirs = repository.listSubdirectories()
                 val root = repository.workspaceRoot()
+                if (root != expectedWorkspace) return@launch
                 val previous = repository.currentRepoPath
                 // 已选仓库不在了（切了工作区 / 目录被删）就回退：根仓库优先，否则第一个子目录仓库。
                 val effectiveRepo = previous?.takeIf { it in repos } ?: repos.firstOrNull()
@@ -297,8 +328,13 @@ class GitViewModel @Inject constructor(
             it.copy(
                 commitDetailHash = null,
                 commitFiles = emptyMap(),
+                loadingCommit = null,
                 stashes = emptyList(),
-                untrackedDirFiles = emptyMap()
+                untrackedDirFiles = emptyMap(),
+                untrackedDirLoading = null,
+                diffVisible = false,
+                diffPath = null,
+                diffData = null,
             )
         }
     }
@@ -504,18 +540,6 @@ class GitViewModel @Inject constructor(
     }
 
     /**
-     * 克隆仓库。
-     *
-     * 当前工作区还是空的（刚建好、还没放过东西）就直接克隆进去：不新建工作区、不去重名字，
-     * 也不切走——人本来就在那儿，空目录里也没什么可保的。否则克隆到新建的独立工作区
-     * （撞名时自动加后缀）。
-     *
-     * 工作区与会话一一对应（一会话一仓库一工作区），所以新工作区会顺带建一个会话，克隆成功
-     * 后切过去。切工作区会停掉当前工作区的 AI 会话并关掉终端标签，所以这一步必须放在克隆
-     * 成功之后——失败时当前会话与挂载点均不受影响。
-     * 目标目录同时作为本次命令的挂载点，于是 `git clone <url> .` 落进目标目录而非别处。
-     */
-    /**
      * 克隆仓库：
      * - 克隆期间实时更新结构化进度；
      * - 克隆成功后只拉轻量的 status + hasRemote + shallow 立即解除 busy 进入仓库页，
@@ -640,16 +664,7 @@ class GitViewModel @Inject constructor(
         }
     }
 
-    fun formatCloneProgress(progress: CloneProgress): String {
-        val phaseLabel = context.getString(cloneController.phaseLabelRes(progress.phase))
-        val pct = progress.percent
-        if (pct == null) return phaseLabel
-        if (pct >= 100) return context.getString(R.string.git_clone_finalizing)
-        val parts = mutableListOf("$phaseLabel $pct%")
-        progress.receivedBytes?.let { parts += cloneController.formatByteSize(it) }
-        progress.speedBytesPerSec?.let { parts += "${cloneController.formatByteSize(it)}/s" }
-        return parts.joinToString(" · ")
-    }
+    fun formatCloneProgress(progress: CloneProgress): String = cloneController.formatProgress(progress)
     fun pull() {
         if (!_state.value.hasRemote) {
             _state.update { it.copy(toast = context.getString(R.string.git_toast_no_remote_pull)) }
@@ -911,85 +926,35 @@ class GitViewModel @Inject constructor(
         }
     }
 
-    /**
-     * 退出 diff 视图，清空 diff 状态。
-     */
+    /** 退出 diff 视图，清空 diff 状态。 */
     fun clearDiff() = _state.update { it.copy(diffVisible = false, diffPath = null, diffData = null) }
 
-    /**
-     * 加载某次提交中某文件的差异（改动前 vs 改动后）。
- * hash 为提交 hash，path 为文件路径。后台线程算 diff + 高亮，完成后填 diffData。
- */
-    fun loadCommitFileDiff(hash: String, path: String) {
-        openDiff(path)
+    fun loadCommitFileDiff(hash: String, path: String) =
+        launchDiff(path) { diffCalculator.commitFileDiff(repository, hash, path) }
+
+    fun loadWorktreeDiff(path: String) =
+        launchDiff(path) { diffCalculator.worktreeDiff(repository, path) }
+
+    fun loadStagedDiff(path: String) =
+        launchDiff(path) { diffCalculator.stagedDiff(repository, path) }
+
+    fun loadUntrackedDiff(path: String) =
+        launchDiff(path) { diffCalculator.untrackedDiff(repository, path) }
+
+    private fun launchDiff(path: String, loader: suspend () -> DiffData) {
+        if (_state.value.diffVisible) return
+        _state.update { it.copy(diffVisible = true, diffPath = path, diffData = null) }
         viewModelScope.launch {
-            val data = runCatching { diffCalculator.computeDiff(path, "${hash}^", hash, repository::showFileContent) }
-                .getOrElse { e ->
-                    FileLogger.e(TAG, "加载提交文件 diff 失败: $path", e)
-                    null
-                }
-            finishDiff(data)
-        }
-    }
-
-    /**
-     * 加载工作区某文件的未暂存差异（HEAD vs 工作区当前内容）。
- * path 为文件路径。用 showFileContent("HEAD", path) 取版本库快照，用 worktreeFileContent(path) 取工作区当前内容。
- */
-    fun loadWorktreeDiff(path: String) {
-        loadDiff(path, "HEAD", REF_WORKTREE) { ref, p ->
-            if (ref == REF_WORKTREE) repository.worktreeFileContent(p)
-            else repository.showFileContent(ref, p)
-        }
-    }
-
-    /** 加载某文件的暂存区差异（HEAD vs index）。 */
-    fun loadStagedDiff(path: String) {
-        loadDiff(path, "HEAD", REF_INDEX) { ref, p ->
-            if (ref == REF_INDEX) repository.indexFileContent(p)
-            else repository.showFileContent(ref, p)
-        }
-    }
-
-    /**
-     * 加载未跟踪文件的差异：版本库里没有任何版本，旧侧恒为空，整个文件按全新增呈现。
-     */
-    fun loadUntrackedDiff(path: String) {
-        loadDiff(path, REF_EMPTY, REF_WORKTREE) { ref, p ->
-            if (ref == REF_WORKTREE) repository.worktreeFileContent(p) else ""
-        }
-    }
-
-    private fun loadDiff(
-        path: String,
-        oldRef: String,
-        newRef: String,
-        contentProvider: suspend (String, String) -> String
-    ) {
-        openDiff(path)
-        viewModelScope.launch {
-            val data = runCatching {
-                diffCalculator.computeDiff(path, oldRef, newRef, contentProvider)
-            }.getOrElse { e ->
+            val data = runCatching { loader() }.getOrElse { e ->
+                if (e is CancellationException) throw e
                 FileLogger.e(TAG, "加载 diff 失败: $path", e)
                 null
             }
-            finishDiff(data)
-        }
-    }
-
-    /** 进入 diff 全屏页（页内加载中），已有 diff 页打开时忽略。 */
-    private fun openDiff(path: String) {
-        if (_state.value.diffVisible) return
-        _state.update { it.copy(diffVisible = true, diffPath = path, diffData = null) }
-    }
-
-    /** diff 计算完成：成功填数据，失败关闭 diff 页并 toast。 */
-    private fun finishDiff(data: DiffData?) {
-        if (data == null) {
-            _state.update { it.copy(diffVisible = false, diffData = null, toast = context.getString(R.string.git_toast_diff_failed)) }
-        } else {
-            _state.update { it.copy(diffData = data) }
+            if (data == null) {
+                _state.update { it.copy(diffVisible = false, diffData = null, toast = context.getString(R.string.git_toast_diff_failed)) }
+            } else {
+                _state.update { it.copy(diffData = data) }
+            }
         }
     }
 }

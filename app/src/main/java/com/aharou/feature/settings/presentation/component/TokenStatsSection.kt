@@ -96,6 +96,7 @@ private const val CALLS_PAGE_SIZE = 10
 @Composable
 internal fun TokenStatsSection(
     state: TokenStatsUiState,
+    onEnsureStarted: () -> Unit = {},
     onSelectPeriod: (TokenStatsPeriod) -> Unit,
     onSelectPage: (Int) -> Unit,
     onSelectProviderPage: (Int) -> Unit = {},
@@ -104,6 +105,7 @@ internal fun TokenStatsSection(
     onSelectFilterModel: (String?) -> Unit = {},
     onClearFilters: () -> Unit = {}
 ) {
+    LaunchedEffect(Unit) { onEnsureStarted() }
     val context = LocalContext.current
     val lazyListState = rememberLazyListState()
 

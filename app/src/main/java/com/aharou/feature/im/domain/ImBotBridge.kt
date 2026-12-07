@@ -7,7 +7,6 @@ import com.aharou.feature.agent.domain.notification.AgentNotificationKind
 import com.aharou.feature.agent.domain.notification.NotificationOutcome
 import com.aharou.feature.agent.domain.notification.PendingNotification
 import com.aharou.feature.agent.domain.permission.PermissionChoice
-import com.aharou.feature.agent.presentation.AgentAttachment
 import com.aharou.feature.agent.domain.runner.AgentTurnRequest
 import com.aharou.feature.agent.domain.runner.AgentTurnRunner
 import com.aharou.feature.agent.domain.session.SessionUseCase
@@ -42,7 +41,9 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 
 /**
  * 机器人接入的公共编排层：长轮询 → 配对校验 → 跑一轮 agent → 把流式结果回写。
@@ -191,9 +192,9 @@ class ImBotBridge (
                     }
                 }
             }
-            launch { consumeLoop(cfg, inbox) }
-            launch { consumeLoop(cfg, controls) }
-            pollLoop(cfg, inbox, controls)
+                    launch { consumeInbox(cfg, inbox, this) }
+                    launch { consumeSerial(cfg, controls) }
+                    pollLoop(cfg, inbox, controls)
         } finally {
             inbox.close()
             controls.close()
@@ -393,45 +394,68 @@ class ImBotBridge (
         }
 
     /**
-     * 串行消费队列：一条处理成功才推进并落盘游标；失败按次数重试，重试耗尽才放行到下一条。
-     *
-     * Telegram 先持久入队再拉下一页；完成游标只越过已完成的连续前缀。
-     * 执行副作用与本地确认并非事务，崩溃重放仍可能重复执行。
+     * 按聊天分桶并发消费普通消息，消除跨群聊队头阻塞；同一聊天内保持入站顺序串行，
+     * 并用渠道级信号量限制同时活跃的聊天数，防止百群洪泛打爆资源；完成游标仅推进连续已完成前缀。
      */
-    private suspend fun consumeLoop(cfg: ImChannelConfig, inbox: Channel<ImUpdate>) {
-        for (update in inbox) {
-            val updateId = update.updateId
+    private suspend fun consumeInbox(cfg: ImChannelConfig, inbox: Channel<ImUpdate>, connectionScope: CoroutineScope) {
+        val chatChannels = HashMap<String, Channel<ImUpdate>>()
+        val concurrency = Semaphore(MAX_CONCURRENT_CHATS)
+        try {
+            for (update in inbox) {
+                val chatId = chatIdOf(update)
+                val queue = chatChannels.getOrPut(chatId) {
+                    Channel<ImUpdate>(Channel.UNLIMITED).also { ch ->
+                        connectionScope.launch {
+                            for (item in ch) {
+                                concurrency.withPermit { processUpdateWithRetry(cfg, item) }
+                            }
+                        }
+                    }
+                }
+                queue.send(update)
+            }
+        } finally {
+            chatChannels.values.forEach { it.close() }
+        }
+    }
 
-            var attempt = 0
-            var delivered = false
-            while (!delivered && attempt < MAX_DELIVERY_ATTEMPTS) {
-                delivered = runCatching { handleUpdate(cfg, update) }.getOrElse { e ->
-                    if (e is CancellationException) throw e
-                    FileLogger.w(
-                        TAG,
-                        "[$channelId] 处理消息 $updateId 失败（第 ${attempt + 1} 次）：${channel.redact(e.message.orEmpty(), cfg)}"
-                    )
-                    false
-                }
-                if (!delivered && ++attempt < MAX_DELIVERY_ATTEMPTS) delay(DELIVERY_RETRY_MS * attempt)
+    /** 紧急控制通道（审批回复与 `/stop` 软打断）：独立于普通队列且不抢 `chatLock`，秒级生效。 */
+    private suspend fun consumeSerial(cfg: ImChannelConfig, controls: Channel<ImUpdate>) {
+        for (update in controls) {
+            processUpdateWithRetry(cfg, update)
+        }
+    }
+
+    private suspend fun processUpdateWithRetry(cfg: ImChannelConfig, update: ImUpdate) {
+        val updateId = update.updateId
+        var attempt = 0
+        var delivered = false
+        while (!delivered && attempt < MAX_DELIVERY_ATTEMPTS) {
+            delivered = runCatching { handleUpdate(cfg, update) }.getOrElse { e ->
+                if (e is CancellationException) throw e
+                FileLogger.w(
+                    TAG,
+                    "[$channelId] 处理消息 $updateId 失败（第 ${attempt + 1} 次）：${channel.redact(e.message.orEmpty(), cfg)}"
+                )
+                false
             }
-            if (!delivered) {
-                FileLogger.e(TAG, "[$channelId] 消息 $updateId 重试 $MAX_DELIVERY_ATTEMPTS 次仍失败，跳过并推进游标")
-                // 以前是静默丢弃；提示发不出去也绝不能反过来挡住游标推进，否则这条坏消息会永久堵住队列
-                try {
-                    sendNotice(cfg, chatIdOf(update), imText("im_message_dropped"))
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    FileLogger.w(TAG, "[$channelId] 发送丢弃提示失败：${channel.redact(e.message.orEmpty(), cfg)}")
-                }
+            if (!delivered && ++attempt < MAX_DELIVERY_ATTEMPTS) delay(DELIVERY_RETRY_MS * attempt)
+        }
+        if (!delivered) {
+            FileLogger.e(TAG, "[$channelId] 消息 $updateId 重试 $MAX_DELIVERY_ATTEMPTS 次仍失败，跳过并推进游标")
+            try {
+                sendNotice(cfg, chatIdOf(update), imText("im_message_dropped"))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                FileLogger.w(TAG, "[$channelId] 发送丢弃提示失败：${channel.redact(e.message.orEmpty(), cfg)}")
             }
-            deliveryLock.withLock {
-                pendingUpdates[updateId] = true
-                seenUpdateIds.add(updateId)
-                if (seenUpdateIds.size > SEEN_UPDATE_LIMIT) seenUpdateIds.remove(seenUpdateIds.first())
-                flushCursor()
-            }
+        }
+        deliveryLock.withLock {
+            pendingUpdates[updateId] = true
+            seenUpdateIds.add(updateId)
+            if (seenUpdateIds.size > SEEN_UPDATE_LIMIT) seenUpdateIds.remove(seenUpdateIds.first())
+            flushCursor()
         }
     }
 
@@ -761,58 +785,17 @@ class ImBotBridge (
         }
     }
 
-    private data class ReceivedAttachments(val inputs: List<AgentAttachment>, val failedNames: List<String>)
     private suspend fun materializeAttachments(
         cfg: ImChannelConfig,
         attachments: List<ImAttachment>
-    ): ReceivedAttachments {
-        val inputs = mutableListOf<AgentAttachment>()
-        val failed = mutableListOf<String>()
-        val dir = File(context.filesDir, "aharou/im_files").apply { mkdirs() }
-        attachments.forEachIndexed { index, att ->
-            val file = try {
-                channel.downloadAttachment(cfg, att).also { currentCoroutineContext().ensureActive() }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                recordOperationDiagnostic(ImStage.ATTACHMENT, "下载附件", e, cfg)
-                null
-            }
-            val name = channel.redact(att.fileName, cfg).takeUnless { it.contains("://") }
-                ?.substringBefore('?')?.substringAfterLast('/')?.substringAfterLast('\\')
-                ?.replace(Regex("[\\p{Cntrl}]"), "_")?.take(160)?.ifBlank { null } ?: "#${index + 1}"
-            if (file == null || !file.isFile) {
-                if (latestOperationDiagnostic?.stage != ImStage.ATTACHMENT) {
-                    recordOperationDiagnostic(
-                        ImStage.ATTACHMENT,
-                        "接收附件",
-                        IOException("附件下载返回空或文件无效：$name"),
-                        cfg
-                    )
-                }
-                failed.add(name)
-                return@forEachIndexed
-            }
-            val target = File(dir, "${System.currentTimeMillis()}-$name")
-            val moved = runCatching {
-                if (file.absolutePath != target.absolutePath) {
-                    file.copyTo(target, overwrite = true)
-                    file.delete()
-                }
-                target
-            }.getOrElse { file }
-            inputs.add(AgentAttachment(
-                fileName = name,
-                containerPath = moved.absolutePath,
-                localPath = moved.absolutePath,
-                mimeType = att.mimeType.ifBlank { "application/octet-stream" },
-                sizeBytes = if (att.sizeBytes > 0) att.sizeBytes else moved.length(),
-                isImage = att.kind == ImAttachment.Kind.IMAGE ||
-                    att.mimeType.startsWith("image/")
-            ))
-        }
-        return ReceivedAttachments(inputs, failed)
-    }
+    ): ReceivedImAttachments = materializeImAttachments(
+        filesDir = context.filesDir,
+        channel = channel,
+        cfg = cfg,
+        attachments = attachments,
+        hasAttachmentDiagnostic = { latestOperationDiagnostic?.stage == ImStage.ATTACHMENT },
+        onDiagnostic = { what, err -> recordOperationDiagnostic(ImStage.ATTACHMENT, what, err, cfg) }
+    )
 
     private suspend fun ensureSession(cfg: ImChannelConfig, chatId: String): String? {
         val sessionId = sessionIdFor(chatId)
@@ -970,6 +953,9 @@ class ImBotBridge (
 
     companion object {
         private const val TAG = "ImBotBridge"
+
+        /** 单渠道同时运行的最大聊天并发度：兼顾多群互不阻塞与防瞬间洪泛。 */
+        private const val MAX_CONCURRENT_CHATS = 8
 
         /** 单条消息的处理重试次数与退避基数；重试耗尽就推进游标，不让一条坏消息堵死队列。 */
         private const val MAX_DELIVERY_ATTEMPTS = 3

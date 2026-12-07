@@ -535,12 +535,17 @@ internal class VoiceCallSession @Inject constructor(
     private fun onPcmChunk(samples: FloatArray) {
         synchronized(audioLock) {
             when (_state.value) {
-                State.WakeListening -> {
-                    rememberPreRoll(samples)
-                    rememberWakeAudio(samples)
-                    val hit = wakeSession?.feed(samples) ?: return
-                    if (hit.isNotBlank()) onWakeDetected()
+            State.WakeListening -> {
+                rememberPreRoll(samples)
+                val wakeSnapshot = takeWakeAudioSnapshot(samples)
+                if (wakeSnapshot != null) {
+                    val fileName = "wake-${System.currentTimeMillis()}.wav"
+                    // WAV 编码与落盘移出 audioLock 到后台 IO 线程，避免阻塞实时录音线程和 KWS 识别
+                    scope.launch(Dispatchers.IO) { writeWav(wakeSnapshot, fileName) }
                 }
+                val hit = wakeSession?.feed(samples) ?: return
+                if (hit.isNotBlank()) onWakeDetected()
+            }
 
                 State.Listening -> {
                     // 只有聆听态才喂识别；思考与播报期间的音频走下面的打断检测分支
@@ -673,18 +678,8 @@ internal class VoiceCallSession @Inject constructor(
                 }
                 all
             }
-            val dir = java.io.File(context.filesDir, "debug-audio").apply { mkdirs() }
-            val out = java.io.File(dir, "utt-${System.currentTimeMillis()}.wav")
-            val bytes = ByteArray(44 + pcm.size * 2)
-            writeWavHeader(bytes, pcm.size)
-            var i = 44
-            pcm.forEach { s ->
-                val v = (s.coerceIn(-1f, 1f) * 32767).toInt()
-                bytes[i++] = (v and 0xFF).toByte()
-                bytes[i++] = ((v shr 8) and 0xFF).toByte()
-            }
-            out.writeBytes(bytes)
-            FileLogger.i(TAG, "调试音频已存：《${out.absolutePath}》时长=${pcm.size * 1000 / 16000}ms")
+            val fileName = "utt-${System.currentTimeMillis()}.wav"
+            scope.launch(Dispatchers.IO) { writeWav(pcm, fileName) }
         }.onFailure { FileLogger.w(TAG, "调试音频落盘失败", it) }
     }
 
@@ -698,12 +693,12 @@ internal class VoiceCallSession @Inject constructor(
      * 唤醒词不命中时，提交路径根本走不到，光靠提交时的音频无从判断「麦克风到底收到什么」。
      * 每满 [WAKE_DUMP_SECONDS] 秒存一个文件，人喊的时候必有一份落在里面。
      */
-    private fun rememberWakeAudio(samples: FloatArray) {
-        if (!isDebuggable()) return
+    private fun takeWakeAudioSnapshot(samples: FloatArray): FloatArray? {
+        if (!isDebuggable()) return null
         synchronized(wakeAudioLock) {
             wakeAudio.add(samples)
             wakeAudioSamples += samples.size
-            if (wakeAudioSamples < 16000 * wakeDumpSeconds) return
+            if (wakeAudioSamples < 16000 * wakeDumpSeconds) return null
             val all = FloatArray(wakeAudioSamples)
             var offset = 0
             wakeAudio.forEach { block ->
@@ -712,11 +707,11 @@ internal class VoiceCallSession @Inject constructor(
             }
             wakeAudio.clear()
             wakeAudioSamples = 0
-            writeWav(all, "wake-${System.currentTimeMillis()}.wav")
+            return all
         }
     }
 
-    /** 把一段归一化 PCM 存成 16k 单声道 WAV，名字取 [name]。 */
+    /** 把一段归一化 PCM 存成 16k 单声道 WAV，并限制 `debug-audio` 最多保留最近 20 个文件。 */
     private fun writeWav(pcm: FloatArray, name: String) {
         runCatching {
             val dir = java.io.File(context.filesDir, "debug-audio").apply { mkdirs() }
@@ -730,6 +725,12 @@ internal class VoiceCallSession @Inject constructor(
                 bytes[i++] = ((v shr 8) and 0xFF).toByte()
             }
             out.writeBytes(bytes)
+            val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".wav") }
+            if (files != null && files.size > MAX_DEBUG_AUDIO_FILES) {
+                files.sortedByDescending { it.lastModified() }
+                    .drop(MAX_DEBUG_AUDIO_FILES)
+                    .forEach { runCatching { it.delete() } }
+            }
             FileLogger.i(TAG, "调试音频已存：${out.absolutePath} 时长=${pcm.size * 1000 / 16000}ms")
         }.onFailure { FileLogger.w(TAG, "调试音频落盘失败", it) }
     }
@@ -952,6 +953,7 @@ internal class VoiceCallSession @Inject constructor(
         /** 打断判定的回溯窗口：命中时把最近这段补喂给新的识别会话。 */
         const val BARGE_BUFFER_MS = 400
         const val BARGE_BUFFER_SAMPLES = 16000 * BARGE_BUFFER_MS / 1000
+        const val MAX_DEBUG_AUDIO_FILES = 20
 
         /** 应答音候选，轮换使用。 */
         val FILLER_KEYS = intArrayOf(

@@ -20,6 +20,7 @@ import com.aharou.feature.settings.data.repository.KeepaliveSettingsRepository
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -49,6 +50,10 @@ class TerminalKeepaliveService : Service() {
     private val wifiLocks = mutableListOf<WifiManager.WifiLock>()
     private var wifiLocksInitialized = false
 
+    /** 有活跃后台终端会话期间持有的 CPU 唤醒锁：避免拔电息屏后 Doze 冻结容器编译或长命令。 */
+    private var cpuWakeLock: PowerManager.WakeLock? = null
+    private var wakeLockRenewJob: Job? = null
+
     inner class LocalBinder : Binder() {
         fun getService(): TerminalKeepaliveService = this@TerminalKeepaliveService
     }
@@ -71,6 +76,7 @@ class TerminalKeepaliveService : Service() {
         foregroundStarted = false
         lastForegroundText = null
         serviceScope.cancel()
+        releaseCpuWakeLock()
         releaseWifiLocks()
         keepaliveStatus.markStopped()
         super.onDestroy()
@@ -103,6 +109,7 @@ class TerminalKeepaliveService : Service() {
             ACTION_STOP_SESSION -> {
                 sessionCount = (sessionCount - 1).coerceAtLeast(0)
                 bumpWorkspace(intent.getStringExtra(EXTRA_WORKSPACE), -1)
+                if (sessionCount == 0) releaseCpuWakeLock()
                 if (sessionCount == 0 && !persistent) {
                     stopSelf(startId)
                     FileLogger.i(TAG, "All sessions ended, stopping service")
@@ -185,6 +192,7 @@ class TerminalKeepaliveService : Service() {
         }
         if (foregroundStarted && text == lastForegroundText && keepaliveStatus.running.value) {
             acquireWifiLocks()
+            updateCpuWakeLock()
             return
         }
         val openAppIntent = PendingIntent.getActivity(
@@ -217,6 +225,7 @@ class TerminalKeepaliveService : Service() {
             lastForegroundText = text
             foregroundStarted = true
             acquireWifiLocks()
+            updateCpuWakeLock()
             keepaliveStatus.markRunning()
         }
             .onFailure {
@@ -251,10 +260,44 @@ class TerminalKeepaliveService : Service() {
         }
     }
 
+    private fun updateCpuWakeLock() {
+        if (sessionCount <= 0) {
+            releaseCpuWakeLock()
+            return
+        }
+        runCatching {
+            val lock = cpuWakeLock ?: run {
+                val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+                pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Aharou:TerminalKeepalive").apply {
+                    setReferenceCounted(false)
+                }.also { cpuWakeLock = it }
+            }
+            lock.acquire(WAKE_LOCK_TIMEOUT_MS)
+            if (wakeLockRenewJob?.isActive != true) {
+                wakeLockRenewJob = serviceScope.launch {
+                    renewWakeLockUntilIdle(lock, WAKE_LOCK_TIMEOUT_MS, WAKE_LOCK_RENEW_MARGIN_MS, TAG) {
+                        sessionCount > 0
+                    }
+                }
+            }
+        }.onFailure { FileLogger.w(TAG, "acquireCpuWakeLock failed", it) }
+    }
+
+    private fun releaseCpuWakeLock() {
+        wakeLockRenewJob?.cancel()
+        wakeLockRenewJob = null
+        cpuWakeLock?.let { lock ->
+            runCatching { if (lock.isHeld) lock.release() }
+                .onFailure { FileLogger.w(TAG, "releaseCpuWakeLock failed", it) }
+        }
+    }
+
     companion object {
         private const val TAG = "TerminalKeepaliveService"
         private const val NOTIFICATION_ID = 1
         private const val CHANNEL_ID = "terminal_service"
+        private const val WAKE_LOCK_TIMEOUT_MS = 30 * 60 * 1000L
+        private const val WAKE_LOCK_RENEW_MARGIN_MS = 2 * 60 * 1000L
 
         /** 状态提示里那行错误原因的截断长度：设置页只做一行副文案，过长的堆栈没意义。 */
         private const val MAX_STATUS_ERROR_CHARS = 120

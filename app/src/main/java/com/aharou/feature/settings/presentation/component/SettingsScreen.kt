@@ -51,6 +51,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -300,10 +302,16 @@ fun SettingsScreen(
             ?: stringResource(R.string.language_follow_system)
     }
 
-    var section by remember { mutableStateOf(SettingsSection.Menu) }
+    val sectionSaver = remember {
+        Saver<SettingsSection, String>(
+            save = { it.name },
+            restore = { saved -> runCatching { SettingsSection.valueOf(saved) }.getOrDefault(SettingsSection.Menu) }
+        )
+    }
+    var section by rememberSaveable(stateSaver = sectionSaver) { mutableStateOf(SettingsSection.Menu) }
     // 市场列表的滚动位置：放在这一层，进技能详情页再返回时不会跳回第一条
     val marketListState = rememberLazyListState()
-    var logReturnSection by remember { mutableStateOf(SettingsSection.Menu) }
+    var logReturnSection by rememberSaveable(stateSaver = sectionSaver) { mutableStateOf(SettingsSection.Menu) }
     var editingProvider by remember { mutableStateOf<AIProviderConfig?>(null) }
     var showAddProviderSheet by remember { mutableStateOf(false) }
     var providerPresetPrefill by remember { mutableStateOf<ProviderPreset?>(null) }
@@ -400,6 +408,16 @@ fun SettingsScreen(
     var showImageSourceSheet by remember { mutableStateOf(false) }
     var showLanguageSheet by remember { mutableStateOf(false) }
     var showResetTokenStats by remember { mutableStateOf(false) }
+
+    // 进程重建后 rememberSaveable 保留了 section，若依赖的内存详情条目已空，自动回退其父列表页，避免空白页。
+    LaunchedEffect(section, selectedSkill, selectedSubAgent, selectedPrompt) {
+        when {
+            section == SettingsSection.SkillDetail && selectedSkill == null -> section = SettingsSection.Skills
+            section == SettingsSection.SubAgentDetail && selectedSubAgent == null -> section = SettingsSection.SubAgents
+            section == SettingsSection.PromptDetail && selectedPrompt == null -> section = SettingsSection.Prompts
+            section == SettingsSection.SkillMarketDetail && viewModel.marketDetail.value == null -> section = SettingsSection.SkillMarket
+        }
+    }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
     val expanded = maxWidth >= SettingsTwoPaneMinWidth
@@ -1312,6 +1330,7 @@ fun SettingsScreen(
                 }
                 SettingsSection.TokenStats -> TokenStatsSection(
                     state = tokenStats,
+                    onEnsureStarted = { viewModel.ensureTokenStatsStarted() },
                     onSelectPeriod = { viewModel.setTokenStatsPeriod(it) },
                     onSelectPage = { viewModel.setTokenStatsPage(it) },
                     onSelectProviderPage = { viewModel.setProviderStatsPage(it) },
@@ -1669,72 +1688,6 @@ internal fun SettingsMenu(
             )
         }
     }
-}
-
-/** 导入结果弹窗：导入中显示转圈；完成时展示成功数量与逐个跳过原因（整体失败则直接报错误）。 */
-@Composable
-private fun SkillImportResultDialog(state: SkillImportState, onDismiss: () -> Unit) {
-    when (state) {
-        SkillImportState.Idle -> Unit
-        SkillImportState.Running -> AlertDialog(
-            onDismissRequest = {},
-            title = { Text(stringResource(R.string.skills_import_running)) },
-            text = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                }
-            },
-            confirmButton = {}
-        )
-        is SkillImportState.Done -> {
-            val report = state.report
-            AlertDialog(
-                onDismissRequest = onDismiss,
-                title = { Text(stringResource(R.string.skills_import_result_title)) },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-                        val fatal = report.fatal
-                        if (fatal != null) {
-                            Text(stringResource(fatal.messageRes()))
-                        } else {
-                            Text(
-                                stringResource(
-                                    if (report.failures.isEmpty()) R.string.skills_import_success
-                                    else R.string.skills_import_partial,
-                                    report.imported.size,
-                                    report.failures.size
-                                )
-                            )
-                            report.failures.forEach { failure ->
-                                Text(
-                                    text = stringResource(
-                                        R.string.skills_import_failure_line,
-                                        failure.name,
-                                        stringResource(failure.error.messageRes())
-                                    ),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_got_it)) }
-                }
-            )
-        }
-    }
-}
-
-private fun SkillImportError.messageRes(): Int = when (this) {
-    SkillImportError.INVALID_NAME -> R.string.skills_import_error_invalid_name
-    SkillImportError.NAME_CONFLICT -> R.string.skills_import_error_name_conflict
-    SkillImportError.EMPTY_CONTENT -> R.string.skills_import_error_empty_content
-    SkillImportError.NO_SKILL_FOUND -> R.string.skills_import_error_no_skill
-    SkillImportError.INVALID_ARCHIVE -> R.string.skills_import_error_invalid_archive
-    SkillImportError.UNSUPPORTED_FILE -> R.string.skills_import_error_unsupported_file
-    SkillImportError.IO_FAILED -> R.string.skills_import_error_io
 }
 
 /**

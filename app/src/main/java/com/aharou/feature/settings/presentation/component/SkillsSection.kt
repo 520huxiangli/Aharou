@@ -19,6 +19,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -50,8 +52,10 @@ import com.aharou.core.ui.rememberListSelectionState
 import com.aharou.core.theme.Spacing
 import com.aharou.core.theme.semanticColors
 import com.aharou.core.ui.AdaptiveModalBottomSheet
+import com.aharou.feature.agent.domain.skill.SkillImportError
 import com.aharou.feature.agent.domain.skill.SkillRepository
 import com.aharou.feature.agent.domain.skill.SkillScope
+import com.aharou.feature.settings.presentation.SkillImportState
 import com.aharou.feature.settings.presentation.SkillUiEntry
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.Archive
@@ -544,4 +548,70 @@ private fun SkillEmptyHint(text: String) {
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(horizontal = Spacing.lg, vertical = 12.dp)
     )
+}
+
+/** 导入结果弹窗：导入中显示转圈；完成时展示成功数量与逐个跳过原因（整体失败则直接报错误）。 */
+@Composable
+internal fun SkillImportResultDialog(state: SkillImportState, onDismiss: () -> Unit) {
+    when (state) {
+        SkillImportState.Idle -> Unit
+        SkillImportState.Running -> AlertDialog(
+            onDismissRequest = {},
+            title = { Text(stringResource(R.string.skills_import_running)) },
+            text = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                }
+            },
+            confirmButton = {}
+        )
+        is SkillImportState.Done -> {
+            val report = state.report
+            AlertDialog(
+                onDismissRequest = onDismiss,
+                title = { Text(stringResource(R.string.skills_import_result_title)) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                        val fatal = report.fatal
+                        if (fatal != null) {
+                            Text(stringResource(fatal.messageRes()))
+                        } else {
+                            Text(
+                                stringResource(
+                                    if (report.failures.isEmpty()) R.string.skills_import_success
+                                    else R.string.skills_import_partial,
+                                    report.imported.size,
+                                    report.failures.size
+                                )
+                            )
+                            report.failures.forEach { failure ->
+                                Text(
+                                    text = stringResource(
+                                        R.string.skills_import_failure_line,
+                                        failure.name,
+                                        stringResource(failure.error.messageRes())
+                                    ),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_got_it)) }
+                }
+            )
+        }
+    }
+}
+
+private fun SkillImportError.messageRes(): Int = when (this) {
+    SkillImportError.INVALID_NAME -> R.string.skills_import_error_invalid_name
+    SkillImportError.NAME_CONFLICT -> R.string.skills_import_error_name_conflict
+    SkillImportError.EMPTY_CONTENT -> R.string.skills_import_error_empty_content
+    SkillImportError.NO_SKILL_FOUND -> R.string.skills_import_error_no_skill
+    SkillImportError.INVALID_ARCHIVE -> R.string.skills_import_error_invalid_archive
+    SkillImportError.UNSUPPORTED_FILE -> R.string.skills_import_error_unsupported_file
+    SkillImportError.IO_FAILED -> R.string.skills_import_error_io
 }

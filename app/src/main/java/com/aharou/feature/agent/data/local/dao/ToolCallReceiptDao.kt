@@ -46,4 +46,7 @@ interface ToolCallReceiptDao {
 
     @Query("DELETE FROM tool_call_receipts WHERE sessionId = :sessionId")
     suspend fun deleteBySession(sessionId: String): Int
+
+    @Query("DELETE FROM tool_call_receipts WHERE sessionId IN (:sessionIds)")
+    suspend fun deleteBySessions(sessionIds: List<String>): Int
 }

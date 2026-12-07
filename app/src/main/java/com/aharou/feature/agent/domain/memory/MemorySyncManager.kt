@@ -5,8 +5,7 @@ import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.container.CommandEngine
 import com.aharou.feature.agent.domain.container.CommandResult
 import com.aharou.feature.agent.domain.container.ContainerInstaller
-import com.aharou.feature.settings.data.repository.ExecutionMode
-import com.aharou.feature.settings.data.repository.ExecutionModeHolder
+import com.aharou.feature.agent.domain.container.LinuxContainerEngine
 import com.aharou.feature.workspace.data.repository.WorkspaceRepository
 import com.aharou.feature.workspace.domain.model.Workspace
 import kotlinx.coroutines.sync.Mutex
@@ -99,14 +98,40 @@ data class MemorySyncOutcome(
  * 远端凭据由容器里的 credential helper 提供，作用域靠容器初始化的 includeIf（见 env-common.sh）。
  */
 @Singleton
-class MemorySyncManager @Inject constructor(
+class MemorySyncManager private constructor(
     private val engine: CommandEngine,
     private val settings: MemorySyncSettings,
     private val memoryStore: AharouMemoryStore,
     private val workspaceRepository: WorkspaceRepository,
     private val containerInstaller: ContainerInstaller,
-    private val executionModeHolder: ExecutionModeHolder,
 ) {
+    /**
+     * 注入本地 [LinuxContainerEngine] 而非全局 [CommandEngine]：
+     * 记忆工作树固定挂载在手机本地容器的 `/root/.aharou/memory-repo`，直连本地容器即可让用户在远程 SSH 工作区下照常同步。
+     */
+    @Inject
+    constructor(
+        localEngine: LinuxContainerEngine,
+        settings: MemorySyncSettings,
+        memoryStore: AharouMemoryStore,
+        workspaceRepository: WorkspaceRepository,
+        containerInstaller: ContainerInstaller,
+    ) : this(
+        engine = localEngine,
+        settings = settings,
+        memoryStore = memoryStore,
+        workspaceRepository = workspaceRepository,
+        containerInstaller = containerInstaller,
+    )
+
+    internal constructor(
+        engine: CommandEngine,
+        settings: MemorySyncSettings,
+        memoryStore: AharouMemoryStore,
+        workspaceRepository: WorkspaceRepository,
+        containerInstaller: ContainerInstaller,
+        @Suppress("UNUSED_PARAMETER") unusedModeHolder: Any? = null,
+    ) : this(engine, settings, memoryStore, workspaceRepository, containerInstaller)
 
     /**
      * 进程内互斥：UI（MemorySyncViewModel）与 WorkManager 的 Worker 同进程、共享同一个单例，
@@ -129,10 +154,6 @@ class MemorySyncManager @Inject constructor(
     private suspend fun syncLocked(): MemorySyncOutcome {
         val url = settings.repoUrl
         if (url.isBlank()) return finish(MemorySyncOutcome(false, "还没有填记忆仓库地址"))
-        if (executionModeHolder.currentMode() == ExecutionMode.REMOTE_SSH) {
-            // 记忆目录在本机，容器也在本机；远程模式下命令会发到服务器，那里没有这份记忆。
-            return finish(MemorySyncOutcome(false, "记忆目录在本机，远程模式下同步不了，先切回本地模式"))
-        }
         val branch = settings.branch
         return try {
             val repoDir = repoDir().apply { mkdirs() }
@@ -371,6 +392,7 @@ class MemorySyncManager @Inject constructor(
                 runCatching {
                     target.parentFile?.mkdirs()
                     repoFile.copyTo(target, overwrite = true)
+                    MemoryFileCache.invalidate(target)
                     restored++
                 }.onFailure {
                     failed += "$rel：${it.message ?: it.javaClass.simpleName}"
@@ -482,8 +504,10 @@ class MemorySyncManager @Inject constructor(
         if (descIndex >= 0) lines[descIndex] = appendMarkerToLine(lines[descIndex], marker)
         lines.add("pending: true")
         val body = if (headEnd >= 0) normalized.substring(headEnd) else "\n---\n$normalized"
-        runCatching { file.writeText("---\n${lines.joinToString("\n")}$body") }
-            .onFailure { FileLogger.w(TAG, "待确认标记写入失败: ${file.absolutePath}", it) }
+        runCatching {
+            file.writeText("---\n${lines.joinToString("\n")}$body")
+            MemoryFileCache.invalidate(file)
+        }.onFailure { FileLogger.w(TAG, "待确认标记写入失败: ${file.absolutePath}", it) }
     }
 
     /** 把标记塞进 description 值：有引号就塞在收尾引号前，没有就整体包成双引号标量。 */

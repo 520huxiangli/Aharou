@@ -87,10 +87,16 @@ class MemoryCurator @Inject constructor(
                 continue
             }
 
-            // 名字不同、讲的却是同一件事，是记忆库最大的噪声来源。先做零成本的相似检索。
-            val similar = memoryRepository
-                .findSimilarMemories(c.name, c.description, projectRoot, limit = 1, scope = effectiveScope)
-                .firstOrNull()
+            // 名字不同、讲的却是同一件事，是记忆库最大的噪声来源。带正文特征查前 3 条，优先挑非待确认的正式条目送裁决。
+            val similars = memoryRepository.findSimilarMemories(
+                name = c.name,
+                description = c.description,
+                projectRoot = projectRoot,
+                limit = 3,
+                scope = effectiveScope,
+                content = c.content
+            )
+            val similar = similars.firstOrNull { !it.pending } ?: similars.firstOrNull()
             if (similar?.pending == true) {
                 if (preserveConflict(c, similar, projectRoot, sessionId)) saved++
                 continue

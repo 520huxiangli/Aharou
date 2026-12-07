@@ -1,6 +1,8 @@
 package com.aharou.feature.agent.domain.tool
 
 import com.aharou.core.util.FileLogger
+import com.aharou.feature.agent.domain.mcp.McpManager
+import com.aharou.feature.agent.domain.model.AgentContext
 import com.google.gson.Gson
 import dagger.Lazy
 import javax.inject.Inject
@@ -17,10 +19,20 @@ import kotlinx.serialization.json.jsonPrimitive
  * 而单轮实际只会用到其中一两个。改成「平时只给目录、命中才展开」后，
  * 上下文里只留真正要用到的 schema。
  */
-class ToolSearchTool @Inject constructor(
-    // 必须是 Lazy：ToolRegistry 的 provider 要把本工具注册进去，直接注入会形成依赖环。
-    private val toolRegistry: Lazy<ToolRegistry>
+class ToolSearchTool private constructor(
+    private val toolRegistry: Lazy<ToolRegistry>,
+    private val mcpManager: Lazy<McpManager>?,
+    @Suppress("UNUSED_PARAMETER") marker: Unit,
 ) : AgentTool() {
+
+    @Inject
+    constructor(
+        // 必须是 Lazy：ToolRegistry 的 provider 要把本工具注册进去，直接注入会形成依赖环。
+        toolRegistry: Lazy<ToolRegistry>,
+        mcpManager: Lazy<McpManager>,
+    ) : this(toolRegistry = toolRegistry, mcpManager = mcpManager, marker = Unit)
+
+    constructor(toolRegistry: Lazy<ToolRegistry>) : this(toolRegistry = toolRegistry, mcpManager = null, marker = Unit)
 
     private companion object {
         const val TAG = "ToolSearchTool"
@@ -53,9 +65,34 @@ class ToolSearchTool @Inject constructor(
         )
     )
 
-    override suspend fun execute(args: Map<String, JsonElement>): ToolResult {
+    override suspend fun execute(args: Map<String, JsonElement>): ToolResult =
+        searchAndActivate(args, workspacePath = null, context = null)
+
+    override suspend fun executeWithContext(
+        args: Map<String, JsonElement>,
+        context: AgentContext
+    ): ToolResult = searchAndActivate(args, context.projectRoot, context)
+
+    private suspend fun searchAndActivate(
+        args: Map<String, JsonElement>,
+        workspacePath: String?,
+        context: AgentContext?
+    ): ToolResult {
         val query = args["query"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val catalog = toolRegistry.get().getDeferredTools()
+        val registry = toolRegistry.get()
+        val ws = workspacePath?.trim().orEmpty()
+        val manager = mcpManager?.get()
+        val rawCatalog = if (ws.isNotEmpty() && manager != null && ws != manager.activeWorkspacePath) {
+            // 后台会话工作区与当前全局活动工作区不一致时，按本会话所属工作区读取 MCP 目录，避免搜到其他项目的 server。
+            val nonMcpDeferred = registry.getDeferredTools().filterNot { it.name.startsWith("mcp__") }
+            (nonMcpDeferred + manager.getToolsForWorkspace(ws)).sortedBy { it.name }
+        } else {
+            registry.getDeferredTools()
+        }
+        val catalog = context?.agentDefinition?.let { def ->
+            val allowed = def.filterToolNames(rawCatalog.map { it.name }).toSet()
+            rawCatalog.filter { it.name in allowed }
+        } ?: rawCatalog
         if (catalog.isEmpty()) {
             return ToolResult.Success(JsonPrimitive("按需加载的工具目录是空的（当前没有已连接的 MCP server）。"))
         }
@@ -79,7 +116,7 @@ class ToolSearchTool @Inject constructor(
         }
 
         val picked = matched.take(MAX_RESULTS)
-        toolRegistry.get().activate(picked.map { it.name })
+        registry.activate(picked.map { it.name }, ws)
         FileLogger.i(TAG, "tool_search「$query」匹配 ${matched.size} 个，展开 ${picked.size} 个")
 
         val text = buildString {

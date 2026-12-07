@@ -70,16 +70,28 @@ class MessageArchiveStore internal constructor(private val root: File) {
      * 档案文件本身保持完整：界面展示、备份导出、复制会话仍走 [restore] 读全量。
      * 签名例外：[FIELD_SIGNATURE] 走全量——Anthropic thinking 的签名改一个字节就会 400，截断等于报废。
      */
-    suspend fun restoreBounded(entity: AgentMessageEntity, maxBytes: Int): AgentMessageEntity = withContext(Dispatchers.IO) {
-        mutex.withLock {
-            transform(entity) { field, value, _, text ->
-                val match = value?.let { reference(it, field) }
-                if (match == null) value
-                else if (field == FIELD_SIGNATURE) restoreWhole(entity, field, value, text, match)
-                else restoreHead(entity, field, value, text, match, maxBytes)
+    suspend fun restoreBounded(entity: AgentMessageEntity, maxBytes: Int): AgentMessageEntity {
+        if (!hasAnyArchiveReference(entity)) return entity
+        return withContext(Dispatchers.IO) {
+            mutex.withLock {
+                transform(entity) { field, value, _, text ->
+                    val match = value?.let { reference(it, field) }
+                    if (match == null) value
+                    else if (field == FIELD_SIGNATURE) restoreWhole(entity, field, value, text, match)
+                    else restoreHead(entity, field, value, text, match, maxBytes)
+                }
             }
         }
     }
+
+    private fun hasAnyArchiveReference(entity: AgentMessageEntity): Boolean =
+        entity.content.contains(ARCHIVE_MARKER_HINT) ||
+            entity.reasoning?.contains(ARCHIVE_MARKER_HINT) == true ||
+            entity.toolCallsJson?.contains(ARCHIVE_MARKER_HINT) == true ||
+            entity.toolArgs?.contains(ARCHIVE_MARKER_HINT) == true ||
+            entity.signature?.contains(ARCHIVE_MARKER_HINT) == true ||
+            entity.thinkingBlocksJson?.contains(ARCHIVE_MARKER_HINT) == true ||
+            entity.attachmentsJson?.contains(ARCHIVE_MARKER_HINT) == true
 
     private suspend fun restoreWhole(
         entity: AgentMessageEntity,
@@ -147,11 +159,10 @@ class MessageArchiveStore internal constructor(private val root: File) {
         return head + TRUNCATED_MARKER_PREFIX + "${head.length} chars kept, ${total - read} bytes omitted]"
     }
 
-    suspend fun restoreContentForSearch(entity: AgentMessageEntity): String = withContext(Dispatchers.IO) {
-        mutex.withLock {
-            val match = reference(entity.content, "content")
-            if (match == null) entity.content
-            else {
+    suspend fun restoreContentForSearch(entity: AgentMessageEntity): String {
+        val match = reference(entity.content, "content") ?: return entity.content
+        return withContext(Dispatchers.IO) {
+            mutex.withLock {
                 try {
                     readChecked(archiveFile(entity, "content", match.groupValues[2]), match.groupValues[2])
                         .toString(Charsets.UTF_8)
@@ -271,6 +282,7 @@ class MessageArchiveStore internal constructor(private val root: File) {
         internal const val UNAVAILABLE_MARKER = "\n[message archive unavailable]"
         private const val TRUNCATED_MARKER_PREFIX = "\n[truncated: "
         private const val FIELD_SIGNATURE = "signature"
+        private const val ARCHIVE_MARKER_HINT = "[aharou-message-archive:v1:"
         private val REFERENCE = Regex("\\n\\[aharou-message-archive:v1:([a-zA-Z]+):([0-9a-f]{64})]$")
     }
 }

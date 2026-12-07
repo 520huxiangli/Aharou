@@ -24,7 +24,7 @@ import java.nio.file.StandardCopyOption
  */
 
 /** 升级时要跨版本保留的相对路径（相对 rootfs 根）。 */
-internal val PRESERVED_CONTAINER_PATHS: List<String> = listOf(
+val PRESERVED_CONTAINER_PATHS: List<String> = listOf(
     // 用户 home：.gradle 缓存、.npm、.local（pip --user）、自己写的脚本。
     "root",
     // 多用户场景。
@@ -34,14 +34,14 @@ internal val PRESERVED_CONTAINER_PATHS: List<String> = listOf(
 )
 
 /** 保留目录的中转位置：与 rootfs 同级，名字带 `.preserve` 后缀（不会被当成可删的容器目录）。 */
-internal fun preserveStagingDirFor(rootfs: File): File = File(rootfs.parentFile, "${rootfs.name}.preserve")
+fun preserveStagingDirFor(rootfs: File): File = File(rootfs.parentFile, "${rootfs.name}.preserve")
 
 /**
  * 一步完成：算出中转位置、搬出用户数据并返回中转目录；搬不动抛异常。
  *
  * 调用方拿到返回值后必须在解压完成时调 [restoreUserData] 搬回。
  */
-internal fun preserveUserDataFor(rootfs: File): File {
+fun preserveUserDataFor(rootfs: File): File {
     val staging = preserveStagingDirFor(rootfs)
     preserveUserData(rootfs, staging)
     return staging
@@ -55,7 +55,7 @@ internal fun preserveUserDataFor(rootfs: File): File {
  *
  * 搬不动直接抛：调用方必须放弃这次删除。
  */
-internal fun preserveUserData(rootfs: File, staging: File): List<String> {
+fun preserveUserData(rootfs: File, staging: File): List<String> {
     if (!rootfs.isDirectory) return emptyList()
     if (staging.exists()) restoreUserData(rootfs, staging)
 
@@ -81,7 +81,7 @@ internal fun preserveUserData(rootfs: File, staging: File): List<String> {
  * 目标不存在直接搬回；已存在则**逐项合并**：新 rootfs 已有的同名条目保留（那是系统文件），
  * 只把用户独有的东西搬进来。符号链接按链接本身搬移，不跟随。
  */
-internal fun restoreUserData(rootfs: File, staging: File): List<String> {
+fun restoreUserData(rootfs: File, staging: File): List<String> {
     if (!staging.isDirectory) return emptyList()
     val restored = mutableListOf<String>()
     for (relative in PRESERVED_CONTAINER_PATHS) {

@@ -1,6 +1,7 @@
 package com.aharou.feature.remotedevice.server
 
 import android.content.Context
+import com.aharou.core.net.NetworkConnectivityObserver
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.mcp.McpConfigRepository
 import com.aharou.feature.agent.domain.mcp.McpServerConfig
@@ -15,6 +16,7 @@ import com.aharou.feature.remotedevice.domain.RemotePairingStore
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.BufferedInputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
@@ -27,6 +29,8 @@ import java.net.Socket
 import java.net.URI
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -38,6 +42,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -89,6 +94,7 @@ class RemoteMcpServer @Inject constructor(
     private val executor: RemoteActionExecutor,
     private val tickets: RemoteFileTicketStore,
     private val mcpConfigRepository: McpConfigRepository,
+    private val networkObserver: NetworkConnectivityObserver,
     @param:ApplicationContext private val context: Context
 ) {
     companion object {
@@ -145,6 +151,28 @@ class RemoteMcpServer @Inject constructor(
 
     /** 加密会话表：只认证不鉴权（鉴权仍走 pairing.authenticate，撤销设备对加密通道立即生效）。 */
     private val encryption = RemoteEncryptionSessions(tokenHashes = { pairing.tokenHashes() })
+
+    init {
+        // 网卡切换（Wi-Fi ⇄ 蜂窝 / 开关热点）时本机 IP 会变，运行中及时重算地址列表刷新通知与界面展示
+        scope.launch {
+            merge(networkObserver.recovered, networkObserver.isOnline).collect {
+                refreshRunningAddresses()
+            }
+        }
+    }
+
+    private fun computeServerUrls(port: Int): List<String> =
+        localIpv6Addresses().map { "http://[$it]:$port$MCP_PATH" } +
+            localIpv4Addresses().map { "http://$it:$port$MCP_PATH" }
+
+    private fun refreshRunningAddresses() {
+        val current = _state.value as? RemoteServerState.Running ?: return
+        val urls = computeServerUrls(current.port)
+        if (urls != current.urls) {
+            _state.value = RemoteServerState.Running(current.port, urls)
+            FileLogger.i(TAG, "网络变化，已刷新协作服务地址（共 ${urls.size} 条）")
+        }
+    }
 
     /** 幂等启动：已在跑就直接返回。 */
     fun start() {
@@ -206,8 +234,7 @@ class RemoteMcpServer @Inject constructor(
         val (socket, port) = bound
         serverSocket = socket
         // 全球 IPv6 排在前面：跨网络协助优先用它，局域网地址作兼底。
-        val urls = localIpv6Addresses().map { "http://[$it]:$port$MCP_PATH" } +
-            localIpv4Addresses().map { "http://$it:$port$MCP_PATH" }
+        val urls = computeServerUrls(port)
         _state.value = RemoteServerState.Running(port, urls)
         FileLogger.i(TAG, "远端协作服务已监听端口 $port（IPv6 全球单播 ${urls.count { it.contains("[") }} 条）")
 
@@ -325,21 +352,27 @@ class RemoteMcpServer @Inject constructor(
         FileLogger.i(TAG, "已发送文件 ${file.name}（${file.length()} 字节）")
     }
 
-    /** `POST /upload/<ticket>`：按 Content-Length 把请求体原样落成文件。 */
+    /** `POST /upload/<ticket>`：先写同目录 `.part` 临时文件，校验长度一致并 fsync 后再原子替换目标文件。 */
     private fun handleUpload(head: HttpHead, input: InputStream, out: OutputStream) {
         val ticket = tickets.consume(head.path.removePrefix("$UPLOAD_PATH/"), TransferDirection.UPLOAD)
         if (ticket == null) {
             writeHttpResponse(out, 403, """{"error":"invalid_ticket"}""")
             return
         }
-        if (head.contentLength <= 0L) {
+        if (head.contentLength < 0L) {
             writeHttpResponse(out, 400, """{"error":"missing_content_length"}""")
             return
         }
         val file = File(ticket.path)
-        val written = runCatching {
-            file.parentFile?.mkdirs()
-            file.outputStream().use { sink ->
+        val parent = file.parentFile
+        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+            writeHttpResponse(out, 500, """{"error":"write_failed"}""")
+            return
+        }
+        val part = File(parent ?: file.absoluteFile.parentFile, ".upload-${UUID.randomUUID()}.part")
+        var incomplete = false
+        val written = try {
+            val count = FileOutputStream(part).use { sink ->
                 var remaining = head.contentLength
                 val buf = ByteArray(COPY_BUFFER_BYTES)
                 while (remaining > 0L) {
@@ -348,9 +381,33 @@ class RemoteMcpServer @Inject constructor(
                     sink.write(buf, 0, n)
                     remaining -= n
                 }
-                head.contentLength - remaining
+                val total = head.contentLength - remaining
+                if (total != head.contentLength) {
+                    incomplete = true
+                    return@use total
+                }
+                sink.fd.sync()
+                total
             }
-        }.getOrNull()
+            if (!incomplete) {
+                try {
+                    Files.move(part.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                } catch (_: Exception) {
+                    Files.move(part.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
+            }
+            count
+        } catch (e: Exception) {
+            FileLogger.w(TAG, "接收上传文件失败 ${file.name}: ${e.message}")
+            null
+        } finally {
+            if (part.exists()) runCatching { part.delete() }
+        }
+        if (incomplete) {
+            FileLogger.w(TAG, "上传中断或字节数不符 ${file.name}：期望 ${head.contentLength}，实收 $written")
+            writeHttpResponse(out, 400, """{"error":"incomplete_upload","expected":${head.contentLength},"received":${written ?: 0}}""")
+            return
+        }
         if (written == null) {
             writeHttpResponse(out, 500, """{"error":"write_failed"}""")
             return

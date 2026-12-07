@@ -26,7 +26,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -51,6 +50,7 @@ class BrowserUseManager(
     private val sessionIdProvider: () -> String? = { null },
     /** App context for the session-scoped path resolver. Null disables it. */
     private val appContext: android.content.Context? = null,
+    private val workspaceDirProvider: () -> File? = { null },
 ) {
     companion object {
         private const val TAG = "BrowserUseManager"
@@ -216,19 +216,19 @@ class BrowserUseManager(
         File(webView.context.cacheDir, "browser_screenshots").also { it.mkdirs() }
     }
 
-    /** Deferred used by executeJS to receive results from async scripts via JS bridge. */
-    private var asyncJsDeferred: CompletableDeferred<String>? = null
+    /** 按递增 requestId 隔离每次异步 JS 桥接调用，避免超时慢 Promise 迟到回调窜入下一次调用。 */
+    private val asyncJsSlots = BrowserAsyncJsSlots()
 
     /** JavaScript interface for async script result callbacks. */
     private val jsBridge = object {
         @JavascriptInterface
-        fun resolve(result: String) {
-            asyncJsDeferred?.complete(result)
+        fun resolve(requestId: Long, result: String) {
+            asyncJsSlots.resolve(requestId, result)
         }
 
         @JavascriptInterface
-        fun reject(error: String) {
-            asyncJsDeferred?.complete("{\"error\":${JSONObject.quote(error)}}")
+        fun reject(requestId: Long, error: String) {
+            asyncJsSlots.reject(requestId, error)
         }
 
         /**
@@ -386,10 +386,14 @@ class BrowserUseManager(
                 request: WebResourceRequest,
             ): Boolean {
                 val urlStr = request.url?.toString()
-                // T234: Google permanently disallows WebView for sign-in /
-                // OAuth. Hand any auth-domain navigation to Chrome Custom
-                // Tab so the user can complete login in their real Chrome
-                // session instead of hitting 403 disallowed_useragent.
+                if (urlStr != null && urlStr.startsWith("file://", ignoreCase = true)) {
+                    val rewritten = rewriteLocalUrl(urlStr)
+                    if (rewritten == "about:blank") return true
+                    if (rewritten != urlStr) {
+                        view.loadUrl(rewritten)
+                        return true
+                    }
+                }
                 if (GoogleAuthRouter.shouldRouteExternally(urlStr)) {
                     if (urlStr != null) {
                         GoogleAuthRouter.openInCustomTab(view.context, urlStr)
@@ -458,124 +462,76 @@ class BrowserUseManager(
                 view: WebView, request: WebResourceRequest
             ): android.webkit.WebResourceResponse? {
                 val url = request.url ?: return null
-                if (url.scheme != "minis") return null
-                return interceptMinisURL(url)
+                return interceptLocalOrSandboxRequest(url)
             }
         }
     }
 
-    /** Resolve minis:// URLs to local workspace files. */
-    private fun interceptMinisURL(uri: android.net.Uri): android.webkit.WebResourceResponse? {
-        try {
-            // aharou://workspace/foo.html → /var/aharou/workspace/foo.html, then
-            // resolve to the host file via PRoot bind mounts (per-session
-            // workspace lives under filesDir/minis-sessions/<sid>/workspace/).
+    private fun rewriteLocalUrl(rawUrl: String): String =
+        BrowserWorkspaceFiles.rewriteFileUrlIfNeeded(rawUrl, appContext ?: webView.context, workspaceDirProvider())
+
+    /** 拦截虚拟域 `https://appassets.aharou.local/...` 与容器协议 `aharou://` / `minis://` 请求并做路径边界校验。 */
+    private fun interceptLocalOrSandboxRequest(uri: android.net.Uri): android.webkit.WebResourceResponse? {
+        val scheme = uri.scheme?.lowercase() ?: return null
+        if (scheme == "https" && uri.host.equals(BrowserWorkspaceFiles.VIRTUAL_HOST, ignoreCase = true)) {
+            val file = BrowserWorkspaceFiles.resolveVirtualHostFile(
+                uri = uri,
+                context = appContext ?: webView.context,
+                workspaceDir = workspaceDirProvider(),
+            ) ?: return android.webkit.WebResourceResponse(
+                "text/plain", "UTF-8", 404, "Not Found",
+                emptyMap(), "File not found".byteInputStream(),
+            )
+            return serveLocalFileResponse(file)
+        }
+        if (scheme == "file") {
+            val path = uri.path ?: return null
+            if (BrowserWorkspaceFiles.isPrivateSensitivePath(appContext ?: webView.context, File(path))) {
+                return android.webkit.WebResourceResponse(
+                    "text/plain", "UTF-8", 403, "Forbidden",
+                    emptyMap(), "Access denied".byteInputStream(),
+                )
+            }
+            return null
+        }
+        if (scheme != "aharou" && scheme != "minis") return null
+        return try {
             val host = uri.host ?: return null
             val path = uri.path ?: ""
             val linuxPath = "/var/aharou/$host$path"
-
-            // [T-android-minis-url-session-scope] Resolve against THIS session
-            // first, and only then fall back to the global bind-mount map.
-            //
-            // `workspace`, `attachments`, `offloads` and `browser` live under
-            // `minis-sessions/<sid>/`, but the global map only gains a
-            // `/var/aharou/workspace` entry while some session's PRoot shell is
-            // running — and it is last-writer-wins across sessions. So the old
-            // global-only lookup failed in two ordinary situations: the shell
-            // had exited (path fell through to the rootfs copy of
-            // /var/aharou/workspace, which is empty), or another session had
-            // booted more recently and the mount pointed at ITS workspace.
-            //
-            // Measured on a GEM-W09: `aharou://workspace/jump-jump.html` 404'd
-            // while the file sat intact at 5969 bytes in
-            // minis-sessions/145d6883…/workspace/. The rootfs directory the
-            // resolver actually reached contained nothing but `.` and `..`.
-            // That is also why the failure looked intermittent and looked like
-            // it depended on subdirectory depth — it depends on neither, only
-            // on whether the global mount happens to point at the right
-            // session at that moment.
             val sessionId = sessionIdProvider()
-            val ctx = appContext
-            val localFile = if (sessionId != null && ctx != null) {
+            val ctx = appContext ?: webView.context
+            val wsPath = workspaceDirProvider()?.absolutePath
+            val localFile = if (sessionId != null) {
                 SandboxPathResolver
-                    .resolveSessionHostPath(sessionId, linuxPath, ctx)
+                    .resolveSessionHostPath(sessionId, linuxPath, ctx, wsPath)
                     ?.takeIf { it.isFile }
-                    ?: ctx.let { SandboxPathResolver.resolveHostPath(linuxPath, it) }
-            } else if (ctx != null) {
-                SandboxPathResolver.resolveHostPath(linuxPath, ctx)
+                    ?: SandboxPathResolver.resolveHostPath(linuxPath, ctx, wsPath)
             } else {
-                SandboxPathResolver.resolveHostPath(linuxPath)
+                SandboxPathResolver.resolveHostPath(linuxPath, ctx, wsPath)
             }
             if (localFile == null || !localFile.exists() || !localFile.isFile) {
-                return android.webkit.WebResourceResponse("text/plain", "UTF-8", 404, "Not Found",
-                    emptyMap(), "File not found: $host$path".byteInputStream())
+                return android.webkit.WebResourceResponse(
+                    "text/plain", "UTF-8", 404, "Not Found",
+                    emptyMap(), "File not found: $host$path".byteInputStream(),
+                )
             }
-            val mimeType = guessMimeType(localFile.name)
-            // For HTML mainframe responses, inject a `<meta viewport>` matching
-            // the agent's session viewport when the page doesn't declare one.
-            // Without this, Android WebView falls back to a hardcoded 980 CSS
-            // px width regardless of the WebView's measured size, making
-            // `set_viewport` look like a no-op for `minis://` HTML pages.
-            val stream = if (mimeType == "text/html" && lastAppliedViewport != null) {
-                ensureMetaViewport(localFile.readBytes(), lastAppliedViewport!!.first)
-            } else {
-                localFile.inputStream()
-            }
-            return android.webkit.WebResourceResponse(mimeType, "UTF-8", 200, "OK",
-                mapOf("Access-Control-Allow-Origin" to "*"),
-                stream)
+            serveLocalFileResponse(localFile)
         } catch (e: Exception) {
-            Log.w(TAG, "minis:// intercept error: ${e.message}")
-            return null
+            Log.w(TAG, "$scheme:// intercept error: ${e.message}")
+            null
         }
     }
 
-    /**
-     * If the HTML lacks a `<meta name="viewport">`, splice one in matching
-     * the agent's CSS-px viewport. Leaves pages that already declare a
-     * viewport untouched so author intent (e.g. `width=1200`) wins.
-     */
-    private fun ensureMetaViewport(html: ByteArray, cssWidth: Int): java.io.InputStream {
-        val text = String(html, Charsets.UTF_8)
-        if (text.contains("name=\"viewport\"", ignoreCase = true) ||
-            text.contains("name='viewport'", ignoreCase = true)) {
-            return text.toByteArray(Charsets.UTF_8).inputStream()
-        }
-        // user-scalable=yes is the default but state it explicitly so a
-        // future change to WebView defaults can't silently disable
-        // pinch-zoom on the agent's auto-injected viewport.
-        val meta = "<meta name=\"viewport\" content=\"width=$cssWidth, initial-scale=1.0, user-scalable=yes\">"
-        val headIdx = text.indexOf("<head", ignoreCase = true).takeIf { it >= 0 }?.let {
-            text.indexOf('>', it).takeIf { gt -> gt >= 0 }?.plus(1)
-        }
-        val rewritten = if (headIdx != null) {
-            text.substring(0, headIdx) + meta + text.substring(headIdx)
+    private fun serveLocalFileResponse(localFile: File): android.webkit.WebResourceResponse {
+        val mimeType = BrowserWorkspaceFiles.guessMimeType(localFile.name)
+        val stream = if (mimeType == "text/html" && lastAppliedViewport != null) {
+            BrowserWorkspaceFiles.ensureMetaViewport(localFile.readBytes(), lastAppliedViewport!!.first)
         } else {
-            // No <head>: prepend the meta so it's still parsed before body.
-            "$meta$text"
+            localFile.inputStream()
         }
-        return rewritten.toByteArray(Charsets.UTF_8).inputStream()
-    }
-
-    private fun guessMimeType(filename: String): String {
-        val ext = filename.substringAfterLast('.', "").lowercase()
-        return when (ext) {
-            "html", "htm" -> "text/html"
-            "css" -> "text/css"
-            "js" -> "application/javascript"
-            "json" -> "application/json"
-            "png" -> "image/png"
-            "jpg", "jpeg" -> "image/jpeg"
-            "gif" -> "image/gif"
-            "svg" -> "image/svg+xml"
-            "webp" -> "image/webp"
-            "mp4" -> "video/mp4"
-            "mp3" -> "audio/mpeg"
-            "pdf" -> "application/pdf"
-            "txt", "md" -> "text/plain"
-            "xml" -> "text/xml"
-            else -> "application/octet-stream"
-        }
+        // 不设通配 Access-Control-Allow-Origin: *，防止任意外部恶意网页跨域 fetch 工作区文件。
+        return android.webkit.WebResourceResponse(mimeType, "UTF-8", 200, "OK", emptyMap(), stream)
     }
 
     private fun setupWebChromeClient() {
@@ -699,6 +655,7 @@ class BrowserUseManager(
 
         var normalized = urlString
         if (!normalized.contains("://")) normalized = "https://$normalized"
+        normalized = rewriteLocalUrl(normalized)
 
         val deferred = CompletableDeferred<Unit>()
         navigationDeferred = deferred
@@ -1004,6 +961,7 @@ class BrowserUseManager(
         file.outputStream().use { out ->
             bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
         }
+        BrowserScreenshotCleaner.onScreenshotWritten(screenshotsDir)
         return file
     }
 
@@ -1058,38 +1016,30 @@ class BrowserUseManager(
 
     private suspend fun executeJS(script: String?): BrowserActionResult {
         if (script.isNullOrEmpty()) return BrowserActionResult.error("execute_js requires 'script'")
-        // Wrap in an async IIFE so `await` works in user scripts.
-        // Android WebView doesn't resolve Promises from evaluateJavascript,
-        // so we use a JS bridge callback (__aharou__.resolve / __aharou__.reject).
         return try {
-            val deferred = CompletableDeferred<String>()
-            asyncJsDeferred = deferred
+            val (reqId, deferred) = asyncJsSlots.allocate()
             val wrapped = """
-                (async function(){
+                (async function(__id__){
                     try {
                         var __r__ = (async function(){ $script })();
                         var __v__ = await __r__;
                         if (__v__ === undefined || __v__ === null) {
-                            __aharou__.resolve(String(__v__));
+                            __aharou__.resolve(__id__, String(__v__));
                         } else if (typeof __v__ === 'object') {
-                            __aharou__.resolve(JSON.stringify(__v__));
+                            __aharou__.resolve(__id__, JSON.stringify(__v__));
                         } else {
-                            __aharou__.resolve(String(__v__));
+                            __aharou__.resolve(__id__, String(__v__));
                         }
                     } catch(e) {
-                        __aharou__.reject(e.message || String(e));
+                        __aharou__.reject(__id__, e.message || String(e));
                     }
-                })();
+                })($reqId);
             """.trimIndent()
             withContext(Dispatchers.Main) {
                 webView.evaluateJavascript(wrapped, null)
             }
-            val raw = withTimeoutOrNull(30_000L) { deferred.await() }
-                ?: run {
-                    asyncJsDeferred = null
-                    return BrowserActionResult.error("JavaScript execution timed out (30s)")
-                }
-            asyncJsDeferred = null
+            val raw = asyncJsSlots.awaitAndClear(reqId, deferred, 30_000L)
+                ?: return BrowserActionResult.error("JavaScript execution timed out (30s)")
             val json = try { JSONObject(raw) } catch (_: Exception) { null }
             if (json != null) {
                 if (json.has("error")) {
@@ -1101,7 +1051,6 @@ class BrowserUseManager(
                 BrowserActionResult(text = raw)
             }
         } catch (e: Exception) {
-            asyncJsDeferred = null
             BrowserActionResult.error("JavaScript error: ${e.message}")
         }
     }
@@ -1198,30 +1147,27 @@ class BrowserUseManager(
      * pattern used by [executeJS].
      */
     private suspend fun awaitPromiseJs(js: String): String? {
-        val deferred = CompletableDeferred<String>()
-        asyncJsDeferred = deferred
+        val (reqId, deferred) = asyncJsSlots.allocate()
         val wrapped = """
-            (async function(){
+            (async function(__id__){
                 try {
                     var __v__ = await ($js);
                     if (__v__ === undefined || __v__ === null) {
-                        __aharou__.resolve('null');
+                        __aharou__.resolve(__id__, 'null');
                     } else if (typeof __v__ === 'object') {
-                        __aharou__.resolve(JSON.stringify(__v__));
+                        __aharou__.resolve(__id__, JSON.stringify(__v__));
                     } else {
-                        __aharou__.resolve(String(__v__));
+                        __aharou__.resolve(__id__, String(__v__));
                     }
                 } catch(e) {
-                    __aharou__.reject(e && e.message ? e.message : String(e));
+                    __aharou__.reject(__id__, e && e.message ? e.message : String(e));
                 }
-            })();
+            })($reqId);
         """.trimIndent()
         withContext(Dispatchers.Main) {
             webView.evaluateJavascript(wrapped, null)
         }
-        val raw = withTimeoutOrNull(60_000L) { deferred.await() }
-        asyncJsDeferred = null
-        return raw
+        return asyncJsSlots.awaitAndClear(reqId, deferred, 60_000L)
     }
 
     // -- Set User Agent --
@@ -1397,6 +1343,7 @@ class BrowserUseManager(
     fun loadURL(urlString: String) {
         var normalized = urlString
         if (!normalized.contains("://")) normalized = "https://$normalized"
+        normalized = rewriteLocalUrl(normalized)
         _isLoading.value = true
         webView.loadUrl(normalized)
     }

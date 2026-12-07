@@ -1,11 +1,7 @@
 package com.aharou.feature.editor.presentation
 
 import android.graphics.Typeface
-import android.view.View
 import android.view.ViewGroup
-import android.util.TypedValue
-import android.widget.Button
-import android.widget.LinearLayout
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
@@ -84,7 +80,6 @@ import compose.icons.feathericons.Search
 import compose.icons.feathericons.Save
 import compose.icons.feathericons.Settings
 import compose.icons.feathericons.X
-import io.github.rosemoe.sora.event.ColorSchemeUpdateEvent
 import io.github.rosemoe.sora.event.ContentChangeEvent
 import io.github.rosemoe.sora.event.ScrollEvent
 import io.github.rosemoe.sora.event.SelectionChangeEvent
@@ -93,7 +88,6 @@ import io.github.rosemoe.sora.langs.textmate.TextMateLanguage
 import io.github.rosemoe.sora.langs.textmate.registry.ThemeRegistry
 import io.github.rosemoe.sora.text.UndoManager
 import io.github.rosemoe.sora.widget.CodeEditor
-import io.github.rosemoe.sora.widget.component.EditorTextActionWindow
 import io.github.rosemoe.sora.widget.schemes.EditorColorScheme
 import kotlin.math.abs
 import kotlinx.coroutines.launch
@@ -146,6 +140,7 @@ fun CodeEditorScreen(
     val baselineText = remember(documentVersion) {
         mutableStateOf(snapshots[activePath]?.baselineContent ?: (state as? EditorUiState.Success)?.content.orEmpty())
     }
+    val dirtyTracker = remember(documentVersion) { EditorDirtyTracker() }
     val saveState = remember { EditorSaveState() }
     LaunchedEffect(documentVersion) { if (state is EditorUiState.Success) dirty = snapshots[activePath]?.dirty == true }
     val externalReload by viewModel.externalReload.collectAsStateWithLifecycle()
@@ -213,6 +208,7 @@ fun CodeEditorScreen(
     val noDefinitionText = stringResource(R.string.editor_goto_definition_not_found)
     val latestActivePath by rememberUpdatedState(activePath)
     val latestBaselineText by rememberUpdatedState(baselineText)
+    val latestDirtyTracker by rememberUpdatedState(dirtyTracker)
     val latestDocumentVersion by rememberUpdatedState(documentVersion)
     LaunchedEffect(viewModel, workspaceIdentity) {
         viewModel.saveEvents.collect { result ->
@@ -220,10 +216,17 @@ fun CodeEditorScreen(
             if (request.workspaceIdentity != workspaceIdentity || !viewModel.accepts(request)) return@collect
             when (result) {
                 is SaveResult.Success -> {
-                    val text = editorRef.value?.text?.toString()
+                    val currentEditor = editorRef.value
+                    val text = currentEditor?.text?.toString()
                     if (request.path == latestActivePath) {
                         latestBaselineText.value = request.content
-                        dirty = text != request.content
+                        val stillDirty = text != request.content
+                        if (!stillDirty && currentEditor != null) {
+                            latestDirtyTracker.markClean(currentEditor.text.documentVersion)
+                        } else {
+                            latestDirtyTracker.invalidateCleanVersion()
+                        }
+                        dirty = stillDirty
                     }
                     Toast.makeText(context, savedText, Toast.LENGTH_SHORT).show()
                     saveState.complete(request, latestActivePath, text)?.invoke()
@@ -262,15 +265,19 @@ fun CodeEditorScreen(
     /** 把当前编辑器的内容/光标/滚动存进会话，供切走后再切回来恢复。 */
     fun persistCurrentTab() {
         val editor = editorRef.value ?: return
+        val contentStr = editor.text.toString()
+        val baseline = baselineText.value
+        val exactDirty = contentStr != baseline
+        dirty = exactDirty
         session.saveSnapshot(
             activePath,
             EditorSessionManager.Snapshot(
-                content = editor.text.toString(),
-                dirty = dirty,
+                content = contentStr,
+                dirty = exactDirty,
                 cursorLine = cursorLine,
                 cursorColumn = cursorColumn,
                 scrollY = editor.scrollY,
-                baselineContent = baselineText.value
+                baselineContent = baseline
             )
         )
     }
@@ -476,14 +483,26 @@ fun CodeEditorScreen(
                     editorRef = editorRef,
                     settings = settings,
                     baselineText = baselineText,
+                    dirtyTracker = dirtyTracker,
                     initialLine = jumpTarget?.takeIf { it.first == normalizedActivePath }?.second ?: initialLine,
                     onAddSelectionToInput = onAddSelectionToInput,
                     onBackgroundResolved = { editorBackground = it },
                     onSnapshot = { editor ->
                         val baseline = viewModel.savedContent(workspaceIdentity, activePath) ?: baselineText.value
-                        if (activePath in session.tabs.value && saveState.retainSnapshot(activePath)) session.saveSnapshot(activePath,
-                            EditorSessionManager.Snapshot(editor.text.toString(), editor.text.toString() != baseline,
-                                editor.cursor.leftLine + 1, editor.cursor.leftColumn + 1, editor.scrollY, baseline))
+                        if (activePath in session.tabs.value && saveState.retainSnapshot(activePath)) {
+                            val contentStr = editor.text.toString()
+                            session.saveSnapshot(
+                                activePath,
+                                EditorSessionManager.Snapshot(
+                                    contentStr,
+                                    contentStr != baseline,
+                                    editor.cursor.leftLine + 1,
+                                    editor.cursor.leftColumn + 1,
+                                    editor.scrollY,
+                                    baseline
+                                )
+                            )
+                        }
                     },
                     onCursorChanged = { l, c ->
                         cursorLine = l
@@ -689,6 +708,7 @@ private fun EditorSurface(
     editorRef: MutableState<CodeEditor?>,
     settings: EditorSettings,
     baselineText: MutableState<String>,
+    dirtyTracker: EditorDirtyTracker,
     onSnapshot: (CodeEditor) -> Unit,
     initialLine: Int = 0,
     onAddSelectionToInput: (String) -> Unit,
@@ -749,17 +769,20 @@ private fun EditorSurface(
                 }
                 // 先 setText 再订阅：初始设置不计入脏标记，只有用户后续编辑才触发。
                 setText(state.content)
+                if (state.content == baselineText.value) {
+                    dirtyTracker.markClean(text.documentVersion)
+                } else {
+                    dirtyTracker.invalidateCleanVersion()
+                }
                 val editorView = this
                 subscribeAlways(ContentChangeEvent::class.java) {
                     // UndoManager 先改文本、后移动栈指针，事件回调里同帧读 canUndo/canRedo 拿到的
                     // 是移动前的旧值（撤销后重做键不亮、撤销到底后撤销键仍亮），延后一帧才准。
                     editorView.post {
-                        val baseline = baselineText.value
-                        val text = editorView.text
                         onContentChanged(
                             editorView.canUndo(),
                             editorView.canRedo(),
-                            text.length != baseline.length || text.toString() != baseline
+                            dirtyTracker.isDirty(editorView, baselineText.value)
                         )
                     }
                 }
@@ -884,84 +907,8 @@ private fun HintText(text: String) {
     )
 }
 
-/** 符号栏方向键：把光标水平移动一个字符，跨越行首/行尾时换到相邻行。 */
-private fun moveCursorHorizontally(editor: CodeEditor, forward: Boolean) {
-    val cursor = editor.cursor
-    val line = cursor.leftLine
-    val column = cursor.leftColumn
-    if (forward) {
-        val lineLength = editor.text.getColumnCount(line)
-        when {
-            column < lineLength -> editor.setSelection(line, column + 1)
-            line < editor.lineCount - 1 -> editor.setSelection(line + 1, 0)
-        }
-    } else {
-        when {
-            column > 0 -> editor.setSelection(line, column - 1)
-            line > 0 -> editor.setSelection(line - 1, editor.text.getColumnCount(line - 1))
-        }
-    }
-}
-
-/**
- * 往 sora 自带的选中工具条上挂一个「加入输入栏」。
- *
- * 库没留扩展点，只能自己往它的按钮行里塞一个：工具条内容视图 = 横向滚动容器 > 按钮行，
- * 结构对不上就整体放弃（静默），一个入口不值得去冒崩溃风险。
- * 按钮只在有选区时露出——没选中就没有可投递的内容；点它把当前选中的文本交给 [onAdd]。
- */
-private fun installAddToInputAction(editor: CodeEditor, label: String, onAdd: (String) -> Unit) {
-    val scroller = editor.getComponent(EditorTextActionWindow::class.java)?.view as? ViewGroup
-        ?: return
-    val row = scroller.getChildAt(0) as? ViewGroup ?: return
-    val buttons = row.getChildAt(0) as? ViewGroup ?: return
-
-    val context = editor.context
-    val selectableItem = TypedValue()
-    context.theme.resolveAttribute(android.R.attr.selectableItemBackground, selectableItem, true)
-    val density = context.resources.displayMetrics.density
-    val horizontalPadding = (ADD_TO_INPUT_PADDING_DP * density).toInt()
-    val button = Button(context).apply {
-        text = label
-        isAllCaps = false
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, ADD_TO_INPUT_TEXT_SP)
-        setBackgroundResource(selectableItem.resourceId)
-        minWidth = 0
-        minimumWidth = 0
-        setPadding(horizontalPadding, 0, horizontalPadding, 0)
-        setOnClickListener {
-            val cursor = editor.cursor
-            val selected = editor.text.subSequence(cursor.left, cursor.right).toString()
-            if (selected.isNotEmpty()) onAdd(selected)
-        }
-    }
-    button.setTextColor(editor.colorScheme.getColor(EditorColorScheme.TEXT_ACTION_WINDOW_ICON_COLOR))
-    // 工具条换色时文字也要跟着走，否则切主题后这一项会压在相近的底色上看不清。
-    editor.subscribeAlways(ColorSchemeUpdateEvent::class.java) {
-        button.setTextColor(editor.colorScheme.getColor(EditorColorScheme.TEXT_ACTION_WINDOW_ICON_COLOR))
-    }
-    val syncVisibility = {
-        button.visibility = if (editor.cursor.isSelected) View.VISIBLE else View.GONE
-    }
-    editor.subscribeAlways(SelectionChangeEvent::class.java) { syncVisibility() }
-    syncVisibility()
-
-    buttons.addView(
-        button,
-        LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        )
-    )
-}
-
-
 /** 内容渐显时长：给后台语法分析留出窗口，同时不致于让用户觉得打开变慢。 */
 private const val HIGHLIGHT_REVEAL_MS = 200
-
-/** 工具条上「加入输入栏」的字号（sp）与左右内边距（dp）：与库里的图标按钮同高，但不喧宾夺主。 */
-private const val ADD_TO_INPUT_TEXT_SP = 13f
-private const val ADD_TO_INPUT_PADDING_DP = 12f
 
 /** 撤销合并窗口：间隔超过它的输入不再并入上一条撤销记录，撤销才是分步的。sora 默认 8000ms。 */
 private const val UNDO_MERGE_WINDOW_MS = 500L
@@ -978,23 +925,3 @@ private const val LINE_JUMP_LAYOUT_WAIT_FRAMES = 30
 /** 定位后校验目标行是否停在期望位置的重试次数，以及每次校验前等待的帧数。 */
 private const val LINE_JUMP_MAX_ATTEMPTS = 8
 private const val LINE_JUMP_VERIFY_FRAMES = 3
-
-/**
- * 让目标行居中所需的垂直滚动量（已按可滚范围收敛，文件首尾附近自然贴边）。
- * 布局尚不可用时返回 null，由调用方退回官方的「仅保证可见」。
- */
-private fun centerScrollOffset(editor: CodeEditor, line: Int): Int? = runCatching {
-    // getCharLayoutOffset 返回的 [0] 是该行所在 row 的底部 y。
-    val rowBottom = editor.layout.getCharLayoutOffset(line, 0)[0]
-    val rowTop = rowBottom - editor.rowHeight
-    (rowTop - (editor.height - editor.rowHeight) / 2f).toInt()
-        .coerceIn(0, editor.scrollMaxY.coerceAtLeast(0))
-}.getOrNull()
-
-/** 无动画落位到指定垂直滚动量，与 sora 内部 ensurePositionVisible 的无动画分支同款做法。 */
-private fun scrollVerticallyTo(editor: CodeEditor, offsetY: Int) {
-    val scroller = editor.scroller
-    scroller.startScroll(editor.offsetX, editor.offsetY, 0, offsetY - editor.offsetY, 0)
-    scroller.abortAnimation()
-    editor.invalidate()
-}

@@ -193,6 +193,16 @@ class CheckpointManagerSessionIsolationTest {
         override suspend fun deleteCheckpointsBefore(cutoffTimestamp: Long) {
             checkpoints.removeAll { it.createdAt < cutoffTimestamp }
         }
+
+        override suspend fun getOrphanSessionIdsBefore(cutoffTimestamp: Long): List<String> =
+            checkpoints.filter { it.createdAt < cutoffTimestamp }.map { it.sessionId }.distinct()
+
+        override suspend fun deleteOrphanFileSnapshots(): Int {
+            val validIds = checkpoints.map { it.id }.toSet()
+            val before = snapshots.size
+            snapshots.removeAll { it.checkpointId !in validIds }
+            return before - snapshots.size
+        }
     }
 
     private class LocalFileAccess : FileAccessProvider {

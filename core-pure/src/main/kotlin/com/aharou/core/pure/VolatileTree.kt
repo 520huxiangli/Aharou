@@ -19,7 +19,7 @@ import java.io.File
  *
  * 不在 [filesDir] 直下、或名字不是这两种形状的一律返回 false。
  */
-internal fun isContainerRootfsDir(target: File, filesDir: File): Boolean {
+fun isContainerRootfsDir(target: File, filesDir: File): Boolean {
     val targetPath = target.toPath().toAbsolutePath().normalize()
     val parentPath = filesDir.toPath().toAbsolutePath().normalize()
     if (targetPath.parent != parentPath) return false

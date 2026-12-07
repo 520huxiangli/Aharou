@@ -37,7 +37,7 @@ internal class HttpHead(
 
     fun header(name: String): String? = headers[name.lowercase()]
 
-    val contentLength: Long get() = headers["content-length"]?.toLongOrNull() ?: 0L
+    val contentLength: Long get() = headers["content-length"]?.toLongOrNull() ?: -1L
 }
 
 /** 读到空行为止；调用后输入流停在正文起点。 */

@@ -268,14 +268,23 @@ class MemoryRepository @Inject constructor(
      */
     private fun rawTermsOf(text: String): List<String> {
         if (text.isBlank()) return emptyList()
-        val terms = ArrayList<String>()
+        val terms = LinkedHashSet<String>()
         terms += MemoryEntities.extract(text)
         for (raw in TERM_SPLIT.split(text)) {
             val token = raw.lowercase()
             if (token.length < MIN_TERM_LENGTH || token in STOP_WORDS) continue
             terms += token
+            // 长句不带标点时整串连在一起，带疑问或连接虚词后缀会把 coverageOf 稀释到阈值以下；
+            // 按功能虚词拆出核心实词子段，保留原串兼容精确匹配，同时让实词片段能独立命中。
+            if (token.length >= CJK_PHRASE_SPLIT_MIN_LENGTH && token.all { isCjk(it) }) {
+                for (part in CJK_FUNCTION_SPLIT.split(token)) {
+                    if (part.length >= MIN_TERM_LENGTH && part !in STOP_WORDS) {
+                        terms += part
+                    }
+                }
+            }
         }
-        return terms
+        return terms.toList()
     }
 
     /** 纯 CJK 词的字符二元组：弥补中文无空格分词，整串中文词几乎不会原样出现在用户输入里。 */
@@ -404,8 +413,20 @@ class MemoryRepository @Inject constructor(
         /** CJK 词至少这么长才展开 bigram（两字词本身就是它的大二元组，无需重复展开）。 */
         const val CJK_BIGRAM_MIN_LENGTH = 3
 
+        /** 纯 CJK 长串触发虚词辅助切分的最短长度。 */
+        const val CJK_PHRASE_SPLIT_MIN_LENGTH = 4
+
+        /** 正文前段参与相似性特征抽取的最大字符数。 */
+        const val SIMILAR_CONTENT_SNIPPET_CHARS = 400
+
+        /** 正文中提取并混入相似度查询的高信号词上限，防止长文刷分。 */
+        const val MAX_CONTENT_QUERY_TERMS = 12
+
         /** 按「非字母数字」切词：CJK 汉字属 \p{L}，会与相邻汉字连成一整串。 */
         val TERM_SPLIT = Regex("[^\\p{L}\\p{N}]+")
+
+        /** 中文长串常见功能虚词与疑问连接词：仅用于切出前后的实词片段。 */
+        val CJK_FUNCTION_SPLIT = Regex("(?:怎么|如何|为什么|何时|如果|的|了|在|是|把|被|给|对|与|和|或|及|当)+")
 
         /** 常见虚词 / 停用词：命中它们不说明相关，直接不计。 */
         val STOP_WORDS = setOf(
@@ -427,9 +448,10 @@ class MemoryRepository @Inject constructor(
         description: String,
         projectRoot: String?,
         limit: Int = 3,
-        scope: MemoryScope? = null
+        scope: MemoryScope? = null,
+        content: String = ""
     ): List<Memory> {
-        val query = "$name $description".lowercase()
+        val query = buildSimilarQuery(name, description, content)
         val candidates = listMemories(projectRoot, scope)
             .filterNot { it.name.equals(name, ignoreCase = true) }
             // 摘要（digest）只留档、不进注入：被相似度选中就会引导调用方把新知识 edit 进这条
@@ -444,6 +466,26 @@ class MemoryRepository @Inject constructor(
             .take(limit)
             .map { it.first }
             .toList()
+    }
+
+    /** 构造相似度检索串：传入正文时提取前段实体词与高频关键词并入查询，避免换个标题就漏检同义条目。 */
+    private fun buildSimilarQuery(name: String, description: String, content: String): String {
+        val base = "$name $description".lowercase()
+        if (content.isBlank()) return base
+        val snippet = content.take(SIMILAR_CONTENT_SNIPPET_CHARS)
+        val entities = MemoryEntities.extract(snippet)
+        val counts = LinkedHashMap<String, Int>()
+        for (term in rawTermsOf(snippet)) {
+            if (term.length >= MIN_TERM_LENGTH && term !in base) {
+                counts[term] = (counts[term] ?: 0) + 1
+            }
+        }
+        val topTerms = counts.entries
+            .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenByDescending { it.key.length })
+            .take(MAX_CONTENT_QUERY_TERMS)
+            .map { it.key }
+        val extra = (entities + topTerms).distinct()
+        return if (extra.isEmpty()) base else "$base ${extra.joinToString(" ")}"
     }
 
     /** 读取指定 memory 的完整指令正文；不存在 / 解析失败返回 null。 */

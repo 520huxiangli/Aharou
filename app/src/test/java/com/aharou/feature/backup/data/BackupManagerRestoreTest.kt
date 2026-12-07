@@ -76,7 +76,10 @@ class BackupManagerRestoreTest {
         workspace.deleteRecursively()
     }
 
-    private fun manager(messages: AgentMessageDao = database.agentMessageDao()) = BackupManagerImpl(
+    private fun manager(
+        messages: AgentMessageDao = database.agentMessageDao(),
+        pluginArchive: com.aharou.feature.plugin.runtime.PluginBackupArchiveService = mockk(relaxed = true)
+    ) = BackupManagerImpl(
         context = context,
         aiProviderDao = database.aiProviderDao(),
         remoteConnectionDao = database.remoteConnectionDao(),
@@ -99,7 +102,7 @@ class BackupManagerRestoreTest {
         workspaceRepository = workspaces,
         database = database,
         restoreSettings = settings,
-        pluginArchive = mockk(relaxed = true)
+        pluginArchive = pluginArchive
     )
 
     private fun metadata() = json.encodeToString(BackupMetadata.serializer(), BackupMetadata(80, createdAt = 0))
@@ -220,5 +223,24 @@ class BackupManagerRestoreTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun pluginBackupEntriesAreRestoredAndNotifiedOnSuccess() = runBlocking {
+        val pluginArchive = mockk<com.aharou.feature.plugin.runtime.PluginBackupArchiveService>(relaxed = true)
+        val written = LinkedHashMap<String, String>()
+        coEvery { pluginArchive.importTarget("demo.plugin") } returns "/staging/demo.plugin"
+        every { pluginArchive.isValidSectionPath(any()) } returns true
+        every { pluginArchive.writeImportFile(any(), any(), any()) } answers {
+            written[secondArg()] = thirdArg<ByteArray>().toString(Charsets.UTF_8)
+            true
+        }
+        val input = archive(
+            "metadata.json" to metadata(),
+            "plugins/demo.plugin/state.json" to """{"ok":true}"""
+        )
+        assertTrue(manager(pluginArchive = pluginArchive).import(input.inputStream(), null).isSuccess)
+        assertEquals(mapOf("state.json" to """{"ok":true}"""), written)
+        coVerify(exactly = 1) { pluginArchive.finishImport(setOf("demo.plugin"), any()) }
     }
 }

@@ -56,6 +56,17 @@ class SubAgentTaskTrackerTest {
         }
         override suspend fun getById(taskId: String): AgentTaskEntity? = rows[taskId]
         override suspend fun getByStatus(status: String): List<AgentTaskEntity> = rows.values.filter { it.status == status }
+        override suspend fun deleteBySession(sessionId: String): Int {
+            val keys = rows.values.filter { it.id == sessionId || it.parentSessionId == sessionId }.map { it.id }
+            keys.forEach { rows.remove(it) }
+            return keys.size
+        }
+        override suspend fun deleteBySessions(sessionIds: List<String>): Int {
+            val idSet = sessionIds.toSet()
+            val keys = rows.values.filter { it.id in idSet || it.parentSessionId in idSet }.map { it.id }
+            keys.forEach { rows.remove(it) }
+            return keys.size
+        }
     }
 
     private val tasks = Tasks()

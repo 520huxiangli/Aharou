@@ -42,4 +42,10 @@ interface AgentTaskDao {
 
     @Query("SELECT * FROM agent_tasks WHERE status = :status ORDER BY createdAt ASC")
     suspend fun getByStatus(status: String): List<AgentTaskEntity>
+
+    @Query("DELETE FROM agent_tasks WHERE id = :sessionId OR parentSessionId = :sessionId")
+    suspend fun deleteBySession(sessionId: String): Int
+
+    @Query("DELETE FROM agent_tasks WHERE id IN (:sessionIds) OR parentSessionId IN (:sessionIds)")
+    suspend fun deleteBySessions(sessionIds: List<String>): Int
 }

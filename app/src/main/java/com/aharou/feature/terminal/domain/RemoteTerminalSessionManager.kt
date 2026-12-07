@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import com.aharou.core.util.FileLogger
 import com.aharou.core.util.shellQuote
+import com.aharou.feature.agent.domain.container.ConnectionState
 import com.aharou.feature.agent.domain.container.RemoteSshConnection
 import com.aharou.feature.settings.data.repository.ExecutionMode
 import com.aharou.feature.settings.data.repository.ExecutionModeHolder
@@ -93,6 +94,13 @@ class RemoteTerminalSessionManager @Inject constructor(
                 if (m != ExecutionMode.REMOTE_SSH) closeAllTabs()
             }
         }
+        monitorScope.launch {
+            connection.connectionState.collect { state ->
+                if (state == ConnectionState.DISCONNECTED || state == ConnectionState.FAILED) {
+                    onConnectionLost()
+                }
+            }
+        }
     }
 
     val activeTab: TerminalTab? get() = _tabs.value.firstOrNull { it.id == _activeTabId.value }
@@ -115,6 +123,17 @@ class RemoteTerminalSessionManager @Inject constructor(
         _activeTabId.value = null
         bumpRevision()
         FileLogger.i(TAG, "已关闭全部远程终端标签（离开远程模式）")
+    }
+
+    /** SSH 意外掉线时将仍在 Running 的标签及时收尾，释放死通道与保活计数，避免标签永远显示运行中。 */
+    private suspend fun onConnectionLost() = withContext(Dispatchers.Main) {
+        val running = _tabs.value.filter { it.runState is RunState.Running }
+        if (running.isEmpty()) return@withContext
+        running.forEach { tab ->
+            runCatching { tab.session.finishIfRunning() }
+            finalizeTab(tab.id, -1, getTabOutput(tab.id))
+        }
+        FileLogger.w(TAG, "SSH 连接已断开，已将 ${running.size} 个远程终端标签标为已结束")
     }
 
     /** 终端页进入时调用：没有任何标签则建一个交互 shell。幂等。 */

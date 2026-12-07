@@ -30,7 +30,10 @@ import java.util.concurrent.ConcurrentHashMap
  * Manages up to 3 browser tabs for the agent, mirroring iOS BrowserTabPool.
  * All tabs share the same cookie store by default on Android.
  */
-class BrowserTabPool(private val context: Context) {
+class BrowserTabPool(
+    private val context: Context,
+    private val fallbackWorkspaceProvider: (() -> String?)? = null,
+) {
 
     companion object {
         private const val TAG = "BrowserTabPool"
@@ -156,8 +159,10 @@ class BrowserTabPool(private val context: Context) {
         set(value) { _userAgentProfile.value = value }
     private var customUserAgentString: String? = null
 
-    private var sessionId: String? = null
+    @Volatile private var sessionId: String? = null
+    @Volatile private var activeWorkspaceRoot: String? = null
     private val savedURLs = mutableMapOf<Int, String>()
+    private val pendingDownloadReports = java.util.concurrent.ConcurrentLinkedQueue<String>()
 
     /**
      * Global custom viewport. `0` means "use the UA profile default".
@@ -249,8 +254,19 @@ class BrowserTabPool(private val context: Context) {
     // -- Session --
 
     fun setSession(sessionId: String) {
+        if (this.sessionId == sessionId) return
         this.sessionId = sessionId
+        this.activeWorkspaceRoot = BrowserWorkspaceFiles.workspaceForSession(sessionId)
         loadSavedState()
+    }
+
+    internal fun bindAgentContext(sessionId: String?, workspaceRoot: String?) {
+        BrowserWorkspaceFiles.bindSessionWorkspace(sessionId, workspaceRoot)
+        if (!workspaceRoot.isNullOrBlank()) this.activeWorkspaceRoot = workspaceRoot
+        if (!sessionId.isNullOrBlank() && this.sessionId != sessionId) {
+            this.sessionId = sessionId
+            loadSavedState()
+        }
     }
     fun setUiAttached(uiContext: Context?) = BrowserUiSession.setUiAttached(uiContext)
 
@@ -367,29 +383,15 @@ class BrowserTabPool(private val context: Context) {
     }
 
 
-    /** The session's /var/aharou/workspace/ host directory — downloads land here
-     *  so the agent can read and operate on them in follow-up turns. */
-    private fun sessionWorkspaceDir(): File? {
-        val sid = sessionId ?: return null
-        return File(File(File(context.filesDir, "aharou-sessions"), sid), "workspace")
-            .apply { mkdirs() }
-    }
+    internal fun resolveEffectiveWorkspaceDir(explicitRoot: String? = null): File =
+        BrowserWorkspaceFiles.resolveLocalWorkspaceDir(
+            context = context,
+            explicitRoot = explicitRoot ?: activeWorkspaceRoot,
+            sessionId = sessionId,
+            fallbackCurrentPath = fallbackWorkspaceProvider,
+        )
 
-    /** name.ext → name-1.ext → name-2.ext … until unused. */
-    private fun uniqueFile(dir: File, name: String): File {
-        var f = File(dir, name)
-        if (!f.exists()) return f
-        val base = name.substringBeforeLast('.', name)
-        val ext = name.substringAfterLast('.', "")
-        var i = 1
-        while (f.exists()) {
-            f = File(dir, if (ext.isEmpty()) "$base-$i" else "$base-$i.$ext")
-            i++
-        }
-        return f
-    }
-
-    /** Stream an http/https download into the session workspace with progress. */
+    /** Stream an http/https download into the effective workspace with progress. */
     internal fun startUrlDownload(
         url: String,
         userAgent: String?,
@@ -397,12 +399,9 @@ class BrowserTabPool(private val context: Context) {
         mimeType: String?,
         contentLength: Long,
     ) {
-        val dir = sessionWorkspaceDir() ?: run {
-            Log.w(TAG, "download rejected: no session bound to pool")
-            return
-        }
+        val dir = resolveEffectiveWorkspaceDir()
         val name = android.webkit.URLUtil.guessFileName(url, contentDisposition, mimeType)
-        val dest = uniqueFile(dir, name)
+        val dest = BrowserWorkspaceFiles.uniqueFile(dir, name)
         onDownloadEvent?.invoke("Downloading ${middleTruncated(dest.name)}…")
         val id = registerDownload(dest, contentLength)
         val job = downloadScope.launch {
@@ -453,19 +452,14 @@ class BrowserTabPool(private val context: Context) {
 
     /** Persist decoded blob: bytes (from the JS bridge) into the workspace. */
     internal fun saveBlobDownload(data: ByteArray, filename: String, mimeType: String?) {
-        val dir = sessionWorkspaceDir() ?: run {
-            Log.w(TAG, "blob download rejected: no session bound to pool")
-            return
-        }
-        // guessFileName on a blob: URL yields "downloadfile.bin" — refine the
-        // extension from the blob's actual MIME type when we have one.
+        val dir = resolveEffectiveWorkspaceDir()
         var name = filename
         if ((name.endsWith(".bin") || !name.contains('.')) && mimeType != null) {
             android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)?.let { ext ->
                 name = name.substringBeforeLast('.') + "." + ext
             }
         }
-        val dest = uniqueFile(dir, name)
+        val dest = BrowserWorkspaceFiles.uniqueFile(dir, name)
         val id = registerDownload(dest, data.size.toLong())
         val job = downloadScope.launch {
             try {
@@ -488,13 +482,20 @@ class BrowserTabPool(private val context: Context) {
         val size = dest.length()
         settleDownload(id, DownloadState.COMPLETED, bytes = size)
         val sizeText = android.text.format.Formatter.formatShortFileSize(context, size)
+        val agentPath = BrowserWorkspaceFiles.formatAgentReadablePath(dest, resolveEffectiveWorkspaceDir())
         Log.i(TAG, "download finished: ${dest.name} ($sizeText) → ${dest.absolutePath}")
-        // [T-android-browser-download-ux] iOS v3 semantics: the human-facing
-        // notice is just name+size (middle-truncated) — the old full
-        // "/var/aharou/workspace/… — aharou://workspace/…" path+link tail
-        // wrapped badly in the bubble, and path navigation is the downloads
-        // panel's job now.
-        onDownloadEvent?.invoke("Downloaded ${middleTruncated(dest.name)} ($sizeText)")
+        pendingDownloadReports.add("[Download Completed] ${dest.name} ($sizeText) saved to $agentPath")
+        onDownloadEvent?.invoke("Downloaded ${middleTruncated(dest.name)} ($sizeText) → $agentPath")
+    }
+
+    private fun drainDownloadReports(): String? {
+        if (pendingDownloadReports.isEmpty()) return null
+        val items = mutableListOf<String>()
+        while (true) {
+            val item = pendingDownloadReports.poll() ?: break
+            items.add(item)
+        }
+        return if (items.isEmpty()) null else items.joinToString("\n") + "\n"
     }
 
     /** Route a manager's download callbacks into this pool's workspace saver. */
@@ -641,13 +642,10 @@ class BrowserTabPool(private val context: Context) {
             val withDialogs = tab.manager.drainInterceptedDialogReport()
                 ?.let { result.copy(text = it + result.text) }
                 ?: result
-            // [T-android-browser-result-tab-id] Stamp the VERIFIED tab id — the
-            // id of the tab we actually acquired and dispatched on, NOT the
-            // global selectedTabId, which the fan-out branch in acquireTab
-            // overwrites mid-flight when it spawns a fresh tab for a concurrent
-            // navigate. Without this the agent had to guess tab_id for its
-            // follow-up reads/scrolls and routinely picked the wrong tab.
-            stampTabId(withDialogs.copy(pageURL = tab.manager.currentURL.value), tab.id)
+            val withDownloads = drainDownloadReports()
+                ?.let { withDialogs.copy(text = it + withDialogs.text) }
+                ?: withDialogs
+            stampTabId(withDownloads.copy(pageURL = tab.manager.currentURL.value), tab.id)
         } finally {
             tab.lastActivityDate = Date()
             if (implicitTab) {
@@ -789,32 +787,31 @@ class BrowserTabPool(private val context: Context) {
         tab
     }
 
-    private fun createTab(tabs: MutableList<Tab>, url: String? = null): Tab? {
-        if (tabs.size >= MAX_TABS) return null
-
-        val id = nextTabId++
-        val webView = WebView(BrowserUiSession.webViewContext(context))
-        // [T-android-minis-url-session-scope] Hand the manager a LIVE reader of
-        // this pool's session id (set later via setSession) plus a context, so
-        // `aharou://workspace/...` resolves against this chat's sandbox instead
-        // of the global, last-writer-wins bind-mount map.
+    private fun buildTabManager(webView: WebView): BrowserUseManager {
         val manager = BrowserUseManager(
             webView,
             userAgentProfile,
             sessionIdProvider = { sessionId },
             appContext = context.applicationContext,
+            workspaceDirProvider = { resolveEffectiveWorkspaceDir() },
         )
         if (userAgentProfile == UserAgentProfile.CUSTOM && !customUserAgentString.isNullOrEmpty()) {
             manager.setUserAgent(userAgentProfile, customUserAgentString)
         }
-        // Honor the resolved viewport (session override > global custom > UA default).
         val (vpW, vpH) = resolvedViewportSize()
         manager.applyViewport(vpW, vpH)
-
-        // Setup window.open / close handlers
         manager.onNewWindow = { resultMsg -> handleNewWindow(resultMsg) }
         manager.onCloseWindow = { handleCloseWindow(manager) }
         wireDownloadHandlers(manager)
+        return manager
+    }
+
+    private fun createTab(tabs: MutableList<Tab>, url: String? = null): Tab? {
+        if (tabs.size >= MAX_TABS) return null
+
+        val id = nextTabId++
+        val webView = WebView(BrowserUiSession.webViewContext(context))
+        val manager = buildTabManager(webView)
 
         val tab = Tab(id = id, manager = manager)
         tabs.add(tab)
@@ -921,20 +918,7 @@ class BrowserTabPool(private val context: Context) {
         }
         val id = nextTabId++
         val newWebView = WebView(BrowserUiSession.webViewContext(context))
-        val manager = BrowserUseManager(
-            newWebView,
-            userAgentProfile,
-            sessionIdProvider = { sessionId },
-            appContext = context.applicationContext,
-        )
-        if (userAgentProfile == UserAgentProfile.CUSTOM && !customUserAgentString.isNullOrEmpty()) {
-            manager.setUserAgent(userAgentProfile, customUserAgentString)
-        }
-        val (vpW, vpH) = resolvedViewportSize()
-        manager.applyViewport(vpW, vpH)
-        manager.onNewWindow = { msg -> handleNewWindow(msg) }
-        manager.onCloseWindow = { handleCloseWindow(manager) }
-        wireDownloadHandlers(manager)
+        val manager = buildTabManager(newWebView)
 
         val tab = Tab(id = id, manager = manager)
         currentTabs.add(tab)
@@ -1013,7 +997,8 @@ class BrowserTabPool(private val context: Context) {
      */
     fun selectOrCreateTabForURL(url: String): Tab? {
         if (url.isBlank()) return _tabs.value.firstOrNull()
-        val target = normalizeUrlForMatch(url)
+        val effectiveUrl = BrowserWorkspaceFiles.rewriteFileUrlIfNeeded(url, context, resolveEffectiveWorkspaceDir())
+        val target = normalizeUrlForMatch(effectiveUrl)
         val currentTabs = _tabs.value.toMutableList()
         val match = currentTabs.firstOrNull { normalizeUrlForMatch(it.manager.currentURL.value) == target }
         if (match != null) {
@@ -1022,7 +1007,7 @@ class BrowserTabPool(private val context: Context) {
             updateTabs()
             return match
         }
-        val tab = createTab(currentTabs, url) ?: return null
+        val tab = createTab(currentTabs, effectiveUrl) ?: return null
         _selectedTabId.value = tab.id
         saveState()
         return tab
@@ -1241,11 +1226,21 @@ class BrowserTabPool(private val context: Context) {
         }
     }
 
-    private fun loadSavedState() {
+    internal fun loadSavedState() {
         val sid = sessionId ?: return
+        // 切换会话前先清空上一会话残留的 URL 与视口覆盖：目标会话无持久化文件或未设视口覆盖时不能继承旧值。
+        val hadSessionViewport = _sessionViewportWidth.value > 0 && _sessionViewportHeight.value > 0
+        savedURLs.clear()
+        _sessionViewportWidth.value = 0
+        _sessionViewportHeight.value = 0
         try {
             val file = File(context.filesDir, "browser_tabs/$sid.json")
-            if (!file.exists()) return
+            if (!file.exists()) {
+                if (hadSessionViewport && _tabs.value.isNotEmpty()) {
+                    evictionScope.launch { applyViewportToAllTabs() }
+                }
+                return
+            }
             val json = JSONObject(file.readText())
             val urlsJson = json.optJSONObject("tabURLs")
             if (urlsJson != null) {
@@ -1256,21 +1251,14 @@ class BrowserTabPool(private val context: Context) {
                 }
                 _selectedTabId.value = json.optInt("selectedTabId", 0)
             }
-            // Restore session viewport override. 0/missing = no override; fall
-            // back to the global custom viewport / UA profile default.
             val w = json.optInt("sessionViewportWidth", 0)
             val h = json.optInt("sessionViewportHeight", 0)
             if (w > 0 && h > 0) {
                 _sessionViewportWidth.value = w
                 _sessionViewportHeight.value = h
-                // Re-apply to any live tabs that predate load (rare). At
-                // session-load time we're not in a suspend context and the
-                // usual case has zero live tabs, so fire-and-forget is
-                // adequate — the override is already stored and new tabs
-                // will pick it up via `resolvedViewportSize()`.
-                if (_tabs.value.isNotEmpty()) {
-                    evictionScope.launch { applyViewportToAllTabs() }
-                }
+            }
+            if ((hadSessionViewport || (w > 0 && h > 0)) && _tabs.value.isNotEmpty()) {
+                evictionScope.launch { applyViewportToAllTabs() }
             }
         } catch (e: Exception) {
             Log.w(TAG, "Failed to load tab state: ${e.message}")

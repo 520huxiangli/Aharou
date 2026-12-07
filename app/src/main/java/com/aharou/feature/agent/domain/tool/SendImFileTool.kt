@@ -1,9 +1,8 @@
 package com.aharou.feature.agent.domain.tool
 
 import com.aharou.feature.agent.domain.model.AgentContext
-import com.aharou.feature.im.domain.model.ImAttachment
 import com.aharou.feature.im.domain.ImBotBridge
-import java.io.File
+import com.aharou.feature.im.domain.model.ImAttachment
 import javax.inject.Inject
 import javax.inject.Named
 import javax.inject.Provider
@@ -32,6 +31,11 @@ class SendImFileTool @Inject constructor(
 
     override val name: String = "sendToChat"
 
+    override val capabilities: Set<ToolCapability> = setOf(
+        ToolCapability.READ_WORKSPACE,
+        ToolCapability.NETWORK_WRITE
+    )
+
     override val description: String =
         "把本地文件或图片发送到当前正在聊天的 IM 会话（微信/飞书/QQ/Telegram）。" +
             "只在用户通过 IM 与你对话时可用；把要做完的文件写到本地后调这个工具发出去。"
@@ -59,8 +63,11 @@ class SendImFileTool @Inject constructor(
             ?: return ToolResult.Error("缺少当前会话", "NO_SESSION")
         val path = args["path"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         if (path.isBlank()) return ToolResult.Error("缺少 path 参数", "INVALID_ARGS")
-        val file = File(path)
-        if (!file.exists() || !file.isFile) return ToolResult.Error("文件不存在：$path", "NOT_FOUND")
+        val file = when (val resolved = ImOutboundFileGuard.resolveAndValidate(path, context.projectRoot)) {
+            is ImOutboundFileGuard.Resolution.Ok -> resolved.file
+            is ImOutboundFileGuard.Resolution.Denied -> return ToolResult.Error(resolved.message, "ACCESS_DENIED")
+            is ImOutboundFileGuard.Resolution.NotFound -> return ToolResult.Error(resolved.message, "NOT_FOUND")
+        }
 
         val caption = args["caption"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val kind = when (file.extension.lowercase()) {

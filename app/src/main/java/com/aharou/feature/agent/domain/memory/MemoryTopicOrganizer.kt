@@ -82,7 +82,7 @@ class MemoryTopicOrganizer @Inject constructor(
         var shrink = 0
         var merged = 0
         for (bucket in buckets) {
-            for (batch in bucket.chunked(TOPIC_BATCH_SIZE)) {
+            for (batch in arrangeByAffinity(bucket)) {
                 if (merged >= MAX_GROUPS_PER_RUN || shrink >= budget) return merged
                 if (batch.size < 2) continue
                 val byName = batch.associateBy { it.name }
@@ -98,6 +98,65 @@ class MemoryTopicOrganizer @Inject constructor(
             }
         }
         return merged
+    }
+
+    /**
+     * 按元信息词集重叠度贪心凑批，替代按首字母硬切块。
+     *
+     * `listMemories()` 按名字母序排列，同主题但前缀不同的条目（如 `apk_delivery` 与 `shared_dir_apk`）
+     * 直接 `chunked(60)` 会落进不同批次，模型看不到完整的组就永远合并不了。
+     */
+    private fun arrangeByAffinity(bucket: List<Memory>): List<List<Memory>> {
+        if (bucket.size <= TOPIC_BATCH_SIZE) return listOf(bucket)
+        val termSets = bucket.map(::topicTermsOf)
+        val used = BooleanArray(bucket.size)
+        val batches = ArrayList<List<Memory>>()
+        var remaining = bucket.size
+
+        while (remaining > 0) {
+            var seedIdx = 0
+            while (seedIdx < used.size && used[seedIdx]) seedIdx++
+            if (seedIdx >= used.size) break
+
+            used[seedIdx] = true
+            remaining--
+            val batch = ArrayList<Memory>(minOf(TOPIC_BATCH_SIZE, remaining + 1))
+            batch += bucket[seedIdx]
+            val batchTerms = HashSet<String>(termSets[seedIdx])
+
+            while (batch.size < TOPIC_BATCH_SIZE && remaining > 0) {
+                var bestIdx = -1
+                var bestScore = -1.0
+                for (i in bucket.indices) {
+                    if (used[i]) continue
+                    val terms = termSets[i]
+                    val score = if (terms.isEmpty() || batchTerms.isEmpty()) {
+                        0.0
+                    } else {
+                        var hits = 0
+                        for (t in terms) if (t in batchTerms) hits++
+                        hits.toDouble() / terms.size
+                    }
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestIdx = i
+                    }
+                }
+                if (bestIdx < 0) break
+                used[bestIdx] = true
+                remaining--
+                batch += bucket[bestIdx]
+                batchTerms.addAll(termSets[bestIdx])
+            }
+            batches += batch
+        }
+        return batches
+    }
+
+    private fun topicTermsOf(memory: Memory): Set<String> = buildSet {
+        memory.keywords.forEach { addAll(memoryRepository.termsOf(it)) }
+        addAll(memoryRepository.termsOf(memory.name))
+        addAll(memoryRepository.termsOf(memory.description))
     }
 
     private suspend fun proposeGroups(prompt: String, batch: List<Memory>): List<List<String>> {

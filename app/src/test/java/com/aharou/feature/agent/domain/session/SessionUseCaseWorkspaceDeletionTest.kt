@@ -1,8 +1,12 @@
 package com.aharou.feature.agent.domain.session
 
 import com.aharou.feature.agent.data.local.dao.AgentMessageDao
+import com.aharou.feature.agent.data.local.dao.AgentTaskDao
 import com.aharou.feature.agent.data.local.dao.ChatSessionDao
+import com.aharou.feature.agent.data.local.dao.TodoItemDao
+import com.aharou.feature.agent.data.local.dao.ToolCallReceiptDao
 import com.aharou.feature.agent.data.local.entity.ChatSessionEntity
+import com.aharou.feature.agent.domain.checkpoint.CheckpointManager
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
@@ -10,7 +14,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
-/** 删除工作区时按 workspacePath 级联清理会话与消息的行为。 */
+/** 删除会话与删除工作区时级联清理多层子会话、5 张子表、外部归档与 Checkpoint 快照的行为。 */
 class SessionUseCaseWorkspaceDeletionTest {
 
     private fun session(id: String, workspacePath: String, parentId: String? = null) = ChatSessionEntity(
@@ -23,24 +27,84 @@ class SessionUseCaseWorkspaceDeletionTest {
     )
 
     @Test
-    fun deleteSessionsByWorkspace_deletesMessagesThenSessions() = runTest {
+    fun deleteSessionsByWorkspace_deletesMessagesSubTablesCheckpointsAndNestedDescendants() = runTest {
         val chatDao = mockk<ChatSessionDao>(relaxed = true)
         val messageDao = mockk<AgentMessageDao>(relaxed = true)
+        val todoDao = mockk<TodoItemDao>(relaxed = true)
+        val taskDao = mockk<AgentTaskDao>(relaxed = true)
+        val receiptDao = mockk<ToolCallReceiptDao>(relaxed = true)
+        val checkpoints = mockk<CheckpointManager>(relaxed = true)
+        val archives = mockk<MessageArchiveStore>(relaxed = true)
+
         coEvery { chatDao.getAllSessionsByWorkspaceOnce("/ws/a") } returns listOf(
             session("root", "/ws/a"),
             session("sub", "/ws/a", parentId = "root")
         )
+        coEvery { chatDao.getSubSessionsByParentOnce("root") } returns listOf(
+            session("sub", "/ws/a", parentId = "root")
+        )
+        coEvery { chatDao.getSubSessionsByParentOnce("sub") } returns listOf(
+            session("grandchild", "/ws/other", parentId = "sub")
+        )
+        coEvery { chatDao.getSubSessionsByParentOnce("grandchild") } returns emptyList()
 
-        val archives = mockk<MessageArchiveStore>(relaxed = true)
-        val useCase = SessionUseCase(chatDao, messageDao, archives)
+        val useCase = SessionUseCase(chatDao, messageDao, archives, todoDao, taskDao, receiptDao, checkpoints)
         val deleted = useCase.deleteSessionsByWorkspace("/ws/a")
 
-        assertEquals(2, deleted)
-        coVerify(exactly = 1) { messageDao.deleteBySession("root") }
-        coVerify(exactly = 1) { messageDao.deleteBySession("sub") }
+        assertEquals(3, deleted)
+        val expectedIds = listOf("root", "sub", "grandchild")
+        expectedIds.forEach { sid ->
+            coVerify(exactly = 1) { messageDao.deleteBySession(sid) }
+            coVerify(exactly = 1) { archives.deleteSession(sid) }
+            coVerify(exactly = 1) { checkpoints.clearSessionCheckpoints(sid) }
+        }
+        coVerify(exactly = 1) { todoDao.deleteBySessions(expectedIds) }
+        coVerify(exactly = 1) { taskDao.deleteBySessions(expectedIds) }
+        coVerify(exactly = 1) { receiptDao.deleteBySessions(expectedIds) }
+        coVerify(exactly = 1) { chatDao.deleteContextOperationsBySessions(expectedIds) }
+        coVerify(exactly = 1) { chatDao.deletePendingQuestionsBySessions(expectedIds) }
         coVerify(exactly = 1) { chatDao.deleteByWorkspace("/ws/a") }
-        coVerify(exactly = 1) { archives.deleteSession("root") }
-        coVerify(exactly = 1) { archives.deleteSession("sub") }
+        coVerify(exactly = 1) { chatDao.deleteByIds(listOf("grandchild")) }
+    }
+
+    @Test
+    fun deleteSession_traversesMultiLevelSubSessionsWithCycleGuardAndPurgesAllResources() = runTest {
+        val chatDao = mockk<ChatSessionDao>(relaxed = true)
+        val messageDao = mockk<AgentMessageDao>(relaxed = true)
+        val todoDao = mockk<TodoItemDao>(relaxed = true)
+        val taskDao = mockk<AgentTaskDao>(relaxed = true)
+        val receiptDao = mockk<ToolCallReceiptDao>(relaxed = true)
+        val checkpoints = mockk<CheckpointManager>(relaxed = true)
+        val archives = mockk<MessageArchiveStore>(relaxed = true)
+
+        coEvery { chatDao.getSubSessionsByParentOnce("root") } returns listOf(
+            session("sub1", "/ws", parentId = "root"),
+            session("sub2", "/ws", parentId = "root")
+        )
+        coEvery { chatDao.getSubSessionsByParentOnce("sub1") } returns listOf(
+            session("grand1", "/ws", parentId = "sub1"),
+            // 构造异常环验证防死循环
+            session("root", "/ws", parentId = "sub1")
+        )
+        coEvery { chatDao.getSubSessionsByParentOnce("sub2") } returns emptyList()
+        coEvery { chatDao.getSubSessionsByParentOnce("grand1") } returns emptyList()
+
+        val useCase = SessionUseCase(chatDao, messageDao, archives, todoDao, taskDao, receiptDao, checkpoints)
+        val deletedIds = useCase.deleteSession("root")
+
+        val expected = listOf("root", "sub1", "sub2", "grand1")
+        assertEquals(expected, deletedIds)
+        expected.forEach { sid ->
+            coVerify(exactly = 1) { messageDao.deleteBySession(sid) }
+            coVerify(exactly = 1) { archives.deleteSession(sid) }
+            coVerify(exactly = 1) { checkpoints.clearSessionCheckpoints(sid) }
+        }
+        coVerify(exactly = 1) { todoDao.deleteBySessions(expected) }
+        coVerify(exactly = 1) { taskDao.deleteBySessions(expected) }
+        coVerify(exactly = 1) { receiptDao.deleteBySessions(expected) }
+        coVerify(exactly = 1) { chatDao.deleteContextOperationsBySessions(expected) }
+        coVerify(exactly = 1) { chatDao.deletePendingQuestionsBySessions(expected) }
+        coVerify(exactly = 1) { chatDao.deleteByIds(expected) }
     }
 
     @Test

@@ -1,8 +1,10 @@
 package com.aharou.feature.plugin.runtime
 
 import com.aharou.core.util.FileLogger
+import com.aharou.core.util.ProcessIdentity
 import com.aharou.feature.agent.domain.container.ContainerProfile
 import com.aharou.feature.agent.domain.container.LinuxContainerEngine
+import com.aharou.feature.agent.domain.container.TrackedStdioProcess
 import java.io.BufferedWriter
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -60,6 +62,8 @@ class PluginProcessTransport(
     private val idCounter = AtomicLong(0)
     private val pending = ConcurrentHashMap<Long, CompletableDeferred<JsonElement>>()
 
+    @Volatile private var tracked: TrackedStdioProcess? = null
+    @Volatile private var processIdentity: ProcessIdentity.Handle? = null
     @Volatile private var process: Process? = null
     @Volatile private var writer: BufferedWriter? = null
     @Volatile private var closed = false
@@ -101,10 +105,21 @@ class PluginProcessTransport(
         closed = true
         FileLogger.i(TAG, "[$pluginId] 关闭插件进程")
         scope.cancel()
-        runCatching { writer?.close() }
-        runCatching { process?.destroy() }
+        val currentTracked = tracked
+        val currentProcess = process
+        val identity = processIdentity
+            ?: currentProcess?.let { ProcessIdentity.capture(it, currentTracked?.pid) }
+        tracked = null
+        processIdentity = null
         writer = null
         process = null
+        runCatching { currentProcess?.outputStream?.close() }
+        val terminated = identity != null && runCatching { ProcessIdentity.terminateTree(identity) }.getOrDefault(false)
+        if (!terminated && currentProcess != null) {
+            runCatching { currentProcess.destroy() }
+            runCatching { currentProcess.destroyForcibly() }
+        }
+        runCatching { currentTracked?.clearLedger() }
         failAllPending("插件进程已关闭")
     }
 
@@ -112,11 +127,12 @@ class PluginProcessTransport(
         if (process != null) return@withLock
         if (closed) throw PluginProcessException("PLUGIN_CLOSED", "[$pluginId] 运行时已关闭")
         FileLogger.i(TAG, "[$pluginId] 启动插件进程: $program ${programArgs.joinToString(" ")}")
-        val p = try {
-            engine.startStdioProcess(
+        val t = try {
+            engine.startTrackedStdioProcess(
                 program = program,
                 programArgs = programArgs,
                 projectPath = null,
+                tag = "plugin:$pluginId",
                 extraEnv = extraEnv,
                 profile = profile,
                 workingDir = workingDir
@@ -124,9 +140,12 @@ class PluginProcessTransport(
         } catch (e: Exception) {
             throw PluginProcessException("PLUGIN_START_FAILED", "[$pluginId] 启动进程失败: ${e.message}")
         }
+        val p = t.process
+        tracked = t
+        processIdentity = ProcessIdentity.capture(p, fallbackPid = t.pid)
         process = p
         writer = p.outputStream.bufferedWriter()
-        scope.launch { readLoop(p) }
+        scope.launch { readLoop(p, t) }
         scope.launch { drainStderr(p) }
     }
 
@@ -139,7 +158,7 @@ class PluginProcessTransport(
         }
     }
 
-    private fun readLoop(p: Process) {
+    private fun readLoop(p: Process, t: TrackedStdioProcess) {
         val reader = BoundedLineReader(p.inputStream.buffered(), MAX_STDOUT_LINE_BYTES)
         try {
             while (true) {
@@ -173,6 +192,7 @@ class PluginProcessTransport(
         } finally {
             FileLogger.i(TAG, "[$pluginId] stdout 已结束")
             logExitCode(p)
+            if (!p.isAlive) runCatching { t.clearLedger() }
             failAllPending("插件进程 stdout 已关闭")
             onExit()
         }

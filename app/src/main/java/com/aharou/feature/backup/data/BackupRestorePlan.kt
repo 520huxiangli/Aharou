@@ -6,6 +6,7 @@ import com.aharou.feature.backup.domain.BackupSnapshot
 import com.aharou.feature.backup.domain.ChatSessionDto
 import com.aharou.feature.backup.domain.TodoItemDto
 import com.aharou.feature.backup.domain.toMetadata
+import com.aharou.feature.plugin.domain.PluginManifestParser
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.KSerializer
@@ -21,7 +22,13 @@ internal class BackupRestorePlan private constructor(
     val metadata: BackupMetadata
 ) {
     companion object {
-        suspend fun prepare(source: TarSource, directory: File, json: Json, checkVersion: (Int) -> Unit): BackupRestorePlan {
+        suspend fun prepare(
+            source: TarSource,
+            directory: File,
+            json: Json,
+            checkVersion: (Int) -> Unit,
+            validatePluginSection: suspend (String) -> Boolean = { true }
+        ): BackupRestorePlan {
             val file = File(directory, "validated.tar")
             source.copyDecompressedTo(file)
             currentCoroutineContext().ensureActive()
@@ -42,11 +49,23 @@ internal class BackupRestorePlan private constructor(
                     val name = entry.name
                     require(entry.isCheckSumOK) { "Invalid backup tar checksum" }
                     val knownFile = name in setOf("metadata.json", "snapshot.json", "chatSessions.jsonl", "messages.jsonl", "todoItems.jsonl") ||
-                        name.startsWith("workspaces/") || name.startsWith(GLOBAL_MEMORY_PREFIX) || name.startsWith(PROJECT_MEMORY_PREFIX)
+                        name.startsWith("workspaces/") || name.startsWith(GLOBAL_MEMORY_PREFIX) ||
+                        name.startsWith(PROJECT_MEMORY_PREFIX) || name.startsWith(PLUGIN_ARCHIVE_PREFIX)
                     if (knownFile) {
                         require(entry.isFile && !entry.isSymbolicLink && !entry.isLink) { "Backup entry is not a regular file" }
                         require(!name.startsWith('/') && name.split('/').none { it == ".." || it == "." || it.isEmpty() }) {
                             "Invalid backup entry path"
+                        }
+                        if (name.startsWith(PLUGIN_ARCHIVE_PREFIX)) {
+                            val rest = name.removePrefix(PLUGIN_ARCHIVE_PREFIX)
+                            val slash = rest.indexOf('/')
+                            require(slash > 0 && slash < rest.length - 1) { "Invalid plugin backup entry path" }
+                            val pluginId = rest.substring(0, slash)
+                            val relative = rest.substring(slash + 1)
+                            require(PluginManifestParser.isValidPluginId(pluginId) && PluginManifestParser.isSafeRelativePath(relative)) {
+                                "Invalid plugin backup entry path"
+                            }
+                            validatePluginSection(pluginId)
                         }
                     }
                     when (name) {

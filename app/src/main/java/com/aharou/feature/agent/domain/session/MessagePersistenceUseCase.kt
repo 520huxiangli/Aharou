@@ -22,6 +22,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.util.LinkedHashMap
+import java.util.PriorityQueue
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -163,8 +164,9 @@ class MessagePersistenceUseCase @Inject constructor(
 
     suspend fun searchInWorkspace(workspacePath: String, keyword: String, limit: Int): List<ChatSearchMatch> {
         if (keyword.isBlank() || limit <= 0) return emptyList()
-        val hits = ArrayList<ChatSearchMatch>()
         val newestFirst = compareByDescending<ChatSearchMatch> { it.timestamp }.thenByDescending { it.messageId }
+        // 最小堆维护最新的前 limit 条命中：最旧的在堆顶，避免每次命中对整表重新排序。
+        val topHits = PriorityQueue<ChatSearchMatch>(limit.coerceAtMost(64) + 1, newestFirst.reversed())
         for (session in agentDatabase.chatSessionDao().getAllSessionsByWorkspaceOnce(workspacePath)) {
             var timestamp = Long.MIN_VALUE
             var id = ""
@@ -176,6 +178,14 @@ class MessagePersistenceUseCase @Inject constructor(
                     currentCoroutineContext().ensureActive()
                     if (message.isCompacted || message.isContextSummary || message.isCompactionMarker ||
                         (message.role != MessageRole.USER.name && message.role != MessageRole.ASSISTANT.name)) continue
+                    // 堆已满且当前消息比堆顶最旧命中还要老时，无需再做外部归档磁盘读取或字符串匹配。
+                    if (topHits.size >= limit) {
+                        val oldestKept = topHits.peek()
+                        if (oldestKept != null && (message.timestamp < oldestKept.timestamp ||
+                                (message.timestamp == oldestKept.timestamp && message.id <= oldestKept.messageId))) {
+                            continue
+                        }
+                    }
                     val content = messageArchiveStore.restoreContentForSearch(message)
                     val index = content.indexOf(keyword, ignoreCase = true)
                     if (index < 0) continue
@@ -186,16 +196,23 @@ class MessagePersistenceUseCase @Inject constructor(
                         append(content, start, end)
                         if (end < content.length) append('\u2026')
                     }
-                    hits += ChatSearchMatch(message.id, session.id, session.title, message.role, snippet, message.timestamp)
-                    hits.sortWith(newestFirst)
-                    if (hits.size > limit) hits.removeAt(hits.lastIndex)
+                    val candidate = ChatSearchMatch(message.id, session.id, session.title, message.role, snippet, message.timestamp)
+                    if (topHits.size < limit) {
+                        topHits.offer(candidate)
+                    } else {
+                        val oldest = topHits.peek()
+                        if (oldest != null && newestFirst.compare(candidate, oldest) < 0) {
+                            topHits.poll()
+                            topHits.offer(candidate)
+                        }
+                    }
                 }
                 timestamp = page.last().timestamp
                 id = page.last().id
             }
         }
         currentCoroutineContext().ensureActive()
-        return hits
+        return topHits.sortedWith(newestFirst)
     }
 
     fun invalidateHistory(sessionId: String) {
@@ -492,26 +509,36 @@ class MessagePersistenceUseCase @Inject constructor(
         if (!isImage || localPath.isBlank()) return null
         val file = java.io.File(localPath)
         if (!file.exists() || !file.isFile || file.length() <= 0) return null
-        // 按路径+大小+修改时间缓存 base64：文件未变时直接复用，省去每次 LLM 调用的重读+编码。
+        val resolvedMime = mimeType.ifBlank { "image/jpeg" }
         val key = "$localPath:${file.length()}:${file.lastModified()}"
+        // 缓存已命中时直接包裹，无需创建闭包；未命中时返回惰性 AgentImage，
+        // 早于 keepNewestImages 窗口的旧历史图片永远不会触发磁盘读取与 Base64 堆分配。
         cachedImageBase64(key)?.let { cached ->
             return com.aharou.feature.agent.domain.model.AgentImage(
-                mimeType = mimeType.ifBlank { "image/jpeg" },
+                mimeType = resolvedMime,
                 base64Data = cached,
                 path = containerPath
             )
         }
+        return com.aharou.feature.agent.domain.model.AgentImage.lazy(
+            mimeType = resolvedMime,
+            path = containerPath
+        ) {
+            loadOrReadImageBase64(file)
+        }
+    }
+
+    private fun loadOrReadImageBase64(file: java.io.File): String {
+        if (!file.exists() || !file.isFile || file.length() <= 0) return ""
+        val key = "${file.path}:${file.length()}:${file.lastModified()}"
+        cachedImageBase64(key)?.let { return it }
         return try {
             val bytes = file.readBytes()
             val base64 = java.util.Base64.getEncoder().encodeToString(bytes)
             cacheImageBase64(key, base64)
-            com.aharou.feature.agent.domain.model.AgentImage(
-                mimeType = mimeType.ifBlank { "image/jpeg" },
-                base64Data = base64,
-                path = containerPath
-            )
+            base64
         } catch (e: Exception) {
-            null
+            ""
         }
     }
 }

@@ -5,6 +5,7 @@ import android.content.res.Configuration
 import com.aharou.core.util.FileLogger
 import com.aharou.core.util.LineDiff
 import com.aharou.feature.git.domain.GitOutputTooLargeException
+import com.aharou.feature.git.domain.GitRepository
 import com.aharou.feature.git.presentation.component.DiffData
 import com.aharou.feature.git.presentation.component.DiffRow
 import com.aharou.feature.git.presentation.component.highlightCode
@@ -34,7 +35,28 @@ class GitDiffCalculator @Inject constructor(
         const val TAG = "GitDiffCalculator"
         const val MAX_DIFF_LINES = 2000
         const val MAX_DIFF_LINE_LENGTH = 2000
+        private const val REF_WORKTREE = "worktree"
+        private const val REF_INDEX = "index"
+        private const val REF_EMPTY = "empty"
     }
+
+    suspend fun commitFileDiff(repository: GitRepository, hash: String, path: String): DiffData =
+        computeDiff(path, "${hash}^", hash, repository::showFileContent)
+
+    suspend fun worktreeDiff(repository: GitRepository, path: String): DiffData =
+        computeDiff(path, "HEAD", REF_WORKTREE) { ref, p ->
+            if (ref == REF_WORKTREE) repository.worktreeFileContent(p) else repository.showFileContent(ref, p)
+        }
+
+    suspend fun stagedDiff(repository: GitRepository, path: String): DiffData =
+        computeDiff(path, "HEAD", REF_INDEX) { ref, p ->
+            if (ref == REF_INDEX) repository.indexFileContent(p) else repository.showFileContent(ref, p)
+        }
+
+    suspend fun untrackedDiff(repository: GitRepository, path: String): DiffData =
+        computeDiff(path, REF_EMPTY, REF_WORKTREE) { ref, p ->
+            if (ref == REF_WORKTREE) repository.worktreeFileContent(p) else ""
+        }
 
     suspend fun computeDiff(
         path: String,

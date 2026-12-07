@@ -10,6 +10,7 @@ import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.InputStream
 import java.nio.file.Files
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -50,7 +51,7 @@ internal class MemoryBackupSection(
     private val internalWorkspaces: () -> List<Workspace>,
     /** 按工作区名解析还原目标：优先复用本轮导入已解析的映射，缺席时建同名内部工作区。 */
     private val resolveWorkspace: suspend (String, MutableMap<String, Workspace>) -> Workspace?,
-    private val writeRestoreFile: suspend (File, ByteArray) -> Unit,
+    private val writeRestoreStream: suspend (File, InputStream) -> Unit,
     private val checkRestoreTarget: (File) -> Unit
 ) {
 
@@ -131,11 +132,11 @@ internal class MemoryBackupSection(
         // 只接受顶层文件与 archive/ 之下的一层：更深层级不是本项目写出的结构，一律拒绝（顺带挡住 `..` 穿越）。
         if (fileName.isEmpty() || fileName.contains('/') || fileName.contains("..")) return RestoreStats()
         if (entry.size > MAX_MEMORY_FILE_BYTES) return RestoreStats()
-        val bytes = tar.readBytes()
         val root = globalMemoryDir()
         val dir = if (isArchive) File(root, MEMORY_ARCHIVE_DIR) else root
         if (!isArchive) archiveBeforeOverwrite(root, fileName)
-        writeRestoreFile(File(dir, fileName), bytes)
+        // 直接把 tar 当前条目流交给恢复事务写出，省去整份 ByteArray 与 ByteArrayInputStream 的双份内存拷贝
+        writeRestoreStream(File(dir, fileName), tar)
         return RestoreStats(memoryFiles = 1)
     }
 
@@ -170,9 +171,8 @@ internal class MemoryBackupSection(
         }
 
         val target = resolveInside(root, relPath) ?: return RestoreStats()
-        val bytes = tar.readBytes()
         archiveBeforeOverwrite(root, relPath)
-        writeRestoreFile(target, bytes)
+        writeRestoreStream(target, tar)
         return RestoreStats(projectMemoryFiles = 1)
     }
 
@@ -200,7 +200,7 @@ internal class MemoryBackupSection(
             target = File(archiveDir, "$relPath-$stamp-$seq.md")
             seq++
         }
-        writeRestoreFile(target, existing.readBytes())
+        FileInputStream(existing).use { writeRestoreStream(target, it) }
     }
 
     private companion object {

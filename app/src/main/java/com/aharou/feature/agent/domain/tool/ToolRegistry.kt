@@ -34,8 +34,11 @@ class ToolRegistry @Inject constructor(
             FileLogger.w(TAG, "工具 $name 声明了 ASK 但没有 capabilities，权限判定缺少依据")
         }
         // 统一套一层重复调用守卫：模型拿完全相同的参数反复打同一个工具时直接拦下。
-        tools[name] = guard?.wrap(tool) ?: tool
+        tools[name] = wrapTool(tool)
     }
+
+    /** 套上重复调用与回执守卫，供未挂全局工具表的会话所属工作区 MCP 工具获得同等保护。 */
+    fun wrapTool(tool: AgentTool): AgentTool = guard?.wrap(tool) ?: tool
 
     fun getTool(name: String): AgentTool? {
         return tools[name]
@@ -77,7 +80,23 @@ class ToolRegistry @Inject constructor(
         synchronized(activated) { activated.addAll(names) }
     }
 
+    /** 按会话工作区展开延迟加载工具，防止跨工作区同名 MCP 工具展开态互相污染。 */
+    fun activate(names: Collection<String>, workspacePath: String?) {
+        val ws = workspacePath?.trim().orEmpty()
+        synchronized(activated) {
+            activated.addAll(names)
+            if (ws.isNotEmpty()) {
+                names.forEach { activated.add("$ws|$it") }
+            }
+        }
+    }
+
     fun isActivated(name: String): Boolean = synchronized(activated) { name in activated }
+
+    fun isActivated(name: String, workspacePath: String?): Boolean = synchronized(activated) {
+        val ws = workspacePath?.trim().orEmpty()
+        if (ws.isNotEmpty() && "$ws|$name" in activated) true else name in activated
+    }
 
     fun hasTool(name: String): Boolean {
         return tools.containsKey(name)

@@ -210,8 +210,20 @@ class RemoteActionExecutor @Inject constructor(
         }
 
     private fun lockFor(locks: ConcurrentHashMap<String, Mutex>, caller: RemotePairedDevice): Mutex {
-        if (locks.size > MAX_DEVICE_LOCKS) locks.clear()
-        return locks.getOrPut(deviceKey(caller)) { Mutex() }
+        val key = deviceKey(caller)
+        locks[key]?.let { return it }
+        synchronized(locks) {
+            locks[key]?.let { return it }
+            if (locks.size > MAX_DEVICE_LOCKS) {
+                // 只驱逐当前未持锁的闲置条目，禁止 clear() 一刀切把正在持锁运行的设备互斥锁抹掉
+                val iterator = locks.entries.iterator()
+                while (iterator.hasNext() && locks.size > MAX_DEVICE_LOCKS) {
+                    val entry = iterator.next()
+                    if (!entry.value.isLocked) iterator.remove()
+                }
+            }
+            return locks.getOrPut(key) { Mutex() }
+        }
     }
 
     private suspend fun runAction(

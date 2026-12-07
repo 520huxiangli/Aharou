@@ -51,6 +51,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -93,6 +94,7 @@ import com.aharou.core.ui.LocalInlineTagRegistry
 import com.aharou.core.ui.LocalImageViewer
 import com.aharou.core.ui.readableContentMaxWidth
 import com.aharou.core.util.FileLogger
+import com.aharou.core.util.MemoryTrimmer
 import com.aharou.core.ui.rememberImageViewerState
 import com.aharou.core.ui.rememberViewerDecodeSpec
 import com.aharou.feature.agent.domain.tool.question.UserQuestionAnswer
@@ -151,10 +153,6 @@ private const val CALIBRATE_TAIL_MS = 1_200L
 
 /** 一次滚动手势的起点：外层视口锚点 + 手势前的贴底跟随态。 */
 private data class ScrollGestureStart(val index: Int, val offset: Int, val following: Boolean)
-
-/** 连续新消息的入场错开间隔（ms）与总上限：一次插入很多卡片时不能让最后一张等好几秒。 */
-private const val MESSAGE_ENTRY_STAGGER_MS = 90L
-private const val MESSAGE_ENTRY_MAX_STAGGER_MS = 360L
 
 /** 消息未就绪时延迟多久才显示加载提示（ms）：本地读库很快，立即显示反而闪。 */
 private const val MESSAGES_LOADING_HINT_DELAY_MS = 220L
@@ -361,17 +359,28 @@ fun AIChatPanel(
         else inputBarBottomReserveDp.toPx()).toInt()
     }
     val markdownCache = remember { MarkdownRenderCache() }
+    DisposableEffect(markdownCache) {
+        val listener = MemoryTrimmer.Listener { level -> markdownCache.trim(level) }
+        MemoryTrimmer.register(listener)
+        onDispose { MemoryTrimmer.unregister(listener) }
+    }
     // 工具调用（分组头 / 单条工具行）的手动展开态：放在 ViewModel 里，切页、滚出视口回收后仍保留。
     // key = 分组 key（`toolgroup:<组内首条消息 id>`）或单条消息 id。
     val toolExpansionOverrides = viewModel.toolExpansionOverrides
-    // 快照：读一次 map 让组合订阅到它的变化，同时给下面的 remember 一个可比较的 key。
-    val toolGroupOverrideSnapshot = toolExpansionOverrides.toMap()
+    // derivedStateOf 仅在对应 SnapshotStateMap 内容实际变化时才重建不可变快照，避免流式每帧顶层重组时无谓复制 3 份 Map。
+    val toolGroupOverrideSnapshot by remember(toolExpansionOverrides) {
+        derivedStateOf { toolExpansionOverrides.toMap() }
+    }
     // 整轮折叠的手动展开态，同款快照。
     val turnExpansionOverrides = viewModel.turnExpansionOverrides
-    val turnOverrideSnapshot = turnExpansionOverrides.toMap()
+    val turnOverrideSnapshot by remember(turnExpansionOverrides) {
+        derivedStateOf { turnExpansionOverrides.toMap() }
+    }
     // 思考卡片的展开态，同款快照。
     val reasoningExpansionOverrides = viewModel.reasoningExpansionOverrides
-    val reasoningOverrideSnapshot = reasoningExpansionOverrides.toMap()
+    val reasoningOverrideSnapshot by remember(reasoningExpansionOverrides) {
+        derivedStateOf { reasoningExpansionOverrides.toMap() }
+    }
     // 流式思考尚未落库：它还没有消息 id，展开态先记在会话级的临时 key 下，落库时由 ViewModel 迁过去。
     val streamingReasoningKey = viewModel.streamingReasoningKey(currentSessionId)
     // 会话级「消息 id → 轮 key」：分页把轮首补进来时沿用旧 key，整轮展开选择与列表锚点不丢。
@@ -1837,64 +1846,6 @@ fun AIChatPanel(
         // Dialog 独立 window，挂 Scaffold 之后可覆盖整屏；平板双栏下也盖住聊天列，不被全局水印压住。
         ImageViewerHost(state = imageViewerState, load = chatImageLoad)
         ArtifactPreviewStateHost() // 产物预览（HTML/SVG）：全屏宿主挂主窗口，避开独立 sheet 窗口的 WebView 合成问题
-    }
-}
-
-/**
- * 记住最后一个非空值，供 [AnimatedVisibility] 的退出动画继续渲染旧内容。
- *
- * 用普通对象而不是 [androidx.compose.runtime.MutableState] 持有：这里只需要跨重组留住上一个值，
- * 不需要它自己触发重组（源值变化本身就会重组读取点），进快照系统反而会多引发一次无效重组。
- */
-@Composable
-internal fun <T : Any> rememberLastNonNull(value: T?): T? {
-    val holder = remember { LastNonNullHolder<T>() }
-    if (value != null) holder.value = value
-    return holder.value
-}
-
-private class LastNonNullHolder<T : Any>(var value: T? = null)
-
-/**
- * 工具卡片入场动画的调度器：决定哪些消息该播入场、以及各自错开多久。
- *
- * 判据是「本调度器存续期间新追加到尾部」，而不是「timestamp 距今 N 秒内」——
- * 后者在切页返回时会把仍在时间窗内的那批消息再判成新消息，动画重播一遍。
- * 首次调用时列表里已有的消息一律记为存量；向上翻页加载进来的历史比已见最大时间戳更旧，
- * 同样不入场。会话切换时整个调度器重建，新会话的存量消息也不入场。
- */
-private class MessageEntryScheduler {
-    private val seen = mutableSetOf<String>()
-    private val delays = mutableMapOf<String, Long>()
-    private var initialized = false
-    private var maxSeenTimestamp = Long.MIN_VALUE
-
-    /** 返回「消息 id → 入场延迟（ms）」；不在表内的消息直接显示。 */
-    fun schedule(messages: List<AgentUIMessage>): Map<String, Long> {
-        if (!initialized) {
-            initialized = true
-            messages.forEach { seen += it.id }
-            maxSeenTimestamp = messages.maxOfOrNull { it.timestamp } ?: Long.MIN_VALUE
-            return emptyMap()
-        }
-        var consecutive = 0
-        for (message in messages) {
-            if (message.id in seen) {
-                consecutive = 0
-                continue
-            }
-            seen += message.id
-            val appendedAtTail = message.timestamp >= maxSeenTimestamp
-            maxSeenTimestamp = maxOf(maxSeenTimestamp, message.timestamp)
-            if (appendedAtTail && message.role == MessageRole.TOOL) {
-                delays[message.id] = (consecutive * MESSAGE_ENTRY_STAGGER_MS)
-                    .coerceAtMost(MESSAGE_ENTRY_MAX_STAGGER_MS)
-                consecutive++
-            } else {
-                consecutive = 0
-            }
-        }
-        return delays.toMap()
     }
 }
 

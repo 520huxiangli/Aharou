@@ -4,6 +4,7 @@ import android.content.Context
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.container.ContainerProfile
 import com.aharou.feature.agent.domain.container.LinuxContainerEngine
+import com.aharou.feature.agent.domain.container.RuntimeProcessStore
 import com.aharou.feature.terminal.presentation.component.AppTerminalSessionClient
 import com.aharou.feature.workspace.data.repository.WorkspaceRepository
 import com.termux.terminal.TerminalSession
@@ -53,7 +54,8 @@ import javax.inject.Singleton
 class TerminalSessionManager @Inject constructor(
     @param:ApplicationContext private val appContext: Context,
     private val containerEngine: LinuxContainerEngine,
-    private val workspaceRepository: WorkspaceRepository
+    private val workspaceRepository: WorkspaceRepository,
+    private val runtimeProcessStore: RuntimeProcessStore
 ) : TerminalSessionProvider {
     private companion object {
         const val TAG = "TerminalSessionManager"
@@ -381,7 +383,9 @@ class TerminalSessionManager @Inject constructor(
     /** 关闭并销毁标签（用户主动关 / AI close）。从列表移除并杀会话。 */
     override fun closeTab(id: String): Boolean {
         val tab = tab(id) ?: return false
+        val pid = tab.session.pid
         runCatching { tab.session.finishIfRunning() }
+        if (pid > 0) monitorScope.launch { runtimeProcessStore.clear(pid) }
         closeOutput(id)
         tab.view = null
         val remaining = _tabs.value.filterNot { it.id == id }
@@ -486,6 +490,7 @@ class TerminalSessionManager @Inject constructor(
                         val tail = readTabTailOnMain(tabId, EXIT_MARKER_TAIL_ROWS) ?: ""
                         val exitCode = extractExitCode(tail) ?: 0
                         current.runState = RunState.Finished(exitCode)
+                        if (current.session.pid > 0) runtimeProcessStore.clear(current.session.pid)
                         closeOutput(tabId)
                         bumpRevision()
                         FileLogger.i(TAG, "兜底：标签 $tabId 检测到退出标记，强制收尾 exit=$exitCode")
@@ -562,6 +567,8 @@ class TerminalSessionManager @Inject constructor(
             context = appContext,
             viewProvider = { _tabs.value.firstOrNull { it.session === session }?.view },
             onFinished = { finished ->
+                val finishedPid = finished.pid
+                if (finishedPid > 0) monitorScope.launch { runtimeProcessStore.clear(finishedPid) }
                 _tabs.value.firstOrNull { it.session === finished }?.let { target ->
                     target.runState = RunState.Finished(finished.exitStatus)
                     closeOutput(target.id)
@@ -590,7 +597,11 @@ class TerminalSessionManager @Inject constructor(
             client
         )
         session.updateSize(DEFAULT_COLUMNS, DEFAULT_ROWS)
-        FileLogger.i(TAG, "PTY 会话已创建：pid=${session.pid} 运行中=${session.isRunning}")
+        val pid = session.pid
+        if (pid > 0) {
+            monitorScope.launch { runtimeProcessStore.recordPid(pid, "terminal:$shellCommand") }
+        }
+        FileLogger.i(TAG, "PTY 会话已创建：pid=$pid 运行中=${session.isRunning}")
         return session to client
     }
 

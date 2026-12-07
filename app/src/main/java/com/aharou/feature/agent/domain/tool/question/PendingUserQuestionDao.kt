@@ -42,4 +42,10 @@ interface PendingUserQuestionDao {
 
     @Query("DELETE FROM pending_user_questions WHERE id IN (:ids)")
     suspend fun deleteByIds(ids: List<String>)
+
+    @Query("DELETE FROM pending_user_questions WHERE sessionId = :sessionId")
+    suspend fun deleteBySession(sessionId: String): Int
+
+    @Query("DELETE FROM pending_user_questions WHERE sessionId IN (:sessionIds)")
+    suspend fun deleteBySessions(sessionIds: List<String>): Int
 }

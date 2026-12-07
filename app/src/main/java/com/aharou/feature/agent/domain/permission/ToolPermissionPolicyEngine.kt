@@ -139,14 +139,28 @@ class ToolPermissionPolicyEngine @Inject constructor(
 
         /**
          * 读取私密数据的工具：读它们会把当前会话标记为 tainted（[TaintTracker]）。
-         * 判定聚焦仓库里确实存在的「读外部私密数据」入口：记忆读取、读工作区外文件。屏幕/无障碍类
-         * 敏感点按由 [AgentTool.isCallSensitive] 钩子单独负责（其迁移不在本次范围内）。
+         * 覆盖记忆读取、工作区外文件读取（含 `~/`、`$HOME/` 容器家目录写法）以及宿主个人隐私读取动作。
+         * 屏幕/无障碍类敏感点按由 [AgentTool.isCallSensitive] 钩子单独负责。
          */
         const val MEMORY_TOOL = "memory"
         private val MEMORY_READ_ACTIONS = setOf("read", "list", "search", "log", "fact", "mindstream", "core")
+        const val PERSONAL_CONTEXT_TOOL = "personal_context"
+        private val PERSONAL_CONTEXT_READ_ACTIONS = setOf("sms_query", "call_log_query", "app_usage_query")
+        const val DEVICE_TOOL = "device"
+        private val DEVICE_PRIVATE_READ_ACTIONS = setOf(
+            "clipboard_read",
+            "contacts_search",
+            "notification_read",
+            "calendar_list",
+            "location",
+            "photos_recent",
+            "sms_results"
+        )
         const val READ_FILE_TOOL = "readFile"
         private val PRIVATE_READ_ACTIONS = mapOf(
-            MEMORY_TOOL to MEMORY_READ_ACTIONS
+            MEMORY_TOOL to MEMORY_READ_ACTIONS,
+            PERSONAL_CONTEXT_TOOL to PERSONAL_CONTEXT_READ_ACTIONS,
+            DEVICE_TOOL to DEVICE_PRIVATE_READ_ACTIONS
         )
 
         /** 工作区外文件读取的容器前缀（读这些路径算私密数据）。 */
@@ -474,12 +488,15 @@ class ToolPermissionPolicyEngine @Inject constructor(
         return false
     }
 
-    /** 读工作区外的文件算私密数据；相对路径默认落在工作区内，不算。 */
+    /** 读工作区外的文件算私密数据；先展开 `~` / `$HOME` 并折叠 `..`，相对路径未越出工作区的不算。 */
     private fun isOutsideWorkspace(rawPath: String?): Boolean {
         val path = rawPath?.trim()?.takeIf { it.isNotEmpty() } ?: return false
-        if (!path.startsWith("/")) return false
         val normalized = normalizePath(path)
-        return normalized != WORKSPACE_CONTAINER_PREFIX && !normalized.startsWith("$WORKSPACE_CONTAINER_PREFIX/")
+        if (normalized.startsWith("/")) {
+            return normalized != WORKSPACE_CONTAINER_PREFIX &&
+                !normalized.startsWith("$WORKSPACE_CONTAINER_PREFIX/")
+        }
+        return normalized == ".." || normalized.startsWith("../")
     }
 
     /** 污点会话里的出站调用且目标是「非白名单主机或未知」→ 需确认。 */

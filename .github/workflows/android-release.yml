@@ -154,7 +154,7 @@ jobs:
       # 发版质量门禁：跑单元测试，失败即中止，避免发出回归包。
       # 只跑 universal debug 变体：单测逻辑与 flavor 无关，跑全 flavor 6 变体是重复编译。
       - name: Run unit tests
-        run: ./gradlew :app:testUniversalDebugUnitTest
+        run: ./gradlew :core-pure:test :app:testUniversalDebugUnitTest
 
       # tawcroot 运行时（实验性）：NDK 只发 x86_64 宿主工具链，只能在这里交叉编译。
       - name: Build tawcroot runtime

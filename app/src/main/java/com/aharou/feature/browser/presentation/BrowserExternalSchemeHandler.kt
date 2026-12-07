@@ -35,7 +35,7 @@ import com.aharou.core.util.FileLogger
 object BrowserExternalSchemeHandler {
     private const val TAG = "BrowserExternalScheme"
 
-    private val INTERNAL_SCHEMES = setOf("http", "https", "about", "file")
+    private val INTERNAL_SCHEMES = setOf("http", "https", "about", "file", "aharou", "minis")
 
     /**
      * `intent://` schemes that require Intent.parseUri (NOT plain

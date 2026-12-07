@@ -121,7 +121,7 @@ jobs:
       - name: Build universal debug (smoke)
         run: ./gradlew :app:assembleUniversalDebug --stacktrace
 
-      # 单元测试（app/src/test 下的 Kotlin 单测）。
+      # 单元测试（:core-pure 纯 JVM 单测 + :app 单测）。
       # 只跑 universal debug 变体：单测逻辑与 flavor 无关（flavor 仅影响 abiFilters/assets），
       # 跑全 flavor 6 变体是重复编译，无额外覆盖。
       - name: Run unit tests
@@ -129,7 +129,7 @@ jobs:
         # 失败时完全看不到原因（2026-10-25 为此绕了一大圈）。pipefail 保证 gradle 的退出码不被 tee 吃掉。
         run: |
           set -o pipefail
-          ./gradlew :app:testUniversalDebugUnitTest --console=plain 2>&1 | tee /tmp/unit.log || touch /tmp/unit-tests-failed
+          ./gradlew :core-pure:test :app:testUniversalDebugUnitTest --console=plain 2>&1 | tee /tmp/unit.log || touch /tmp/unit-tests-failed
 
       - name: Upload unit test log
         if: always()
@@ -147,20 +147,26 @@ jobs:
       - name: Summarize unit test failures
         if: always()
         run: |
-          reports=app/build/test-results/testUniversalDebugUnitTest
           failed_files=""
           tests_failed=0
-          if compgen -G "$reports/*.xml" > /dev/null; then
-            failed_files=$(grep -l '<failure' "$reports"/*.xml 2>/dev/null || true)
-            if [ -n "$failed_files" ]; then
-              tests_failed=1
-              for f in $failed_files; do
-                echo "::error title=单测失败::$(basename "$f")"
-              done
+          any_report=0
+          for reports in core-pure/build/test-results/test app/build/test-results/testUniversalDebugUnitTest; do
+            if compgen -G "$reports/*.xml" > /dev/null; then
+              any_report=1
+              cur_failed=$(grep -l '<failure' "$reports"/*.xml 2>/dev/null || true)
+              if [ -n "$cur_failed" ]; then
+                failed_files="$failed_files $cur_failed"
+              fi
             fi
-          else
+          done
+          if [ "$any_report" = 0 ]; then
             tests_failed=1
             echo '::error title=单测无报告::测试进程在写出报告前就崩了（OOM / 超时）'
+          elif [ -n "$failed_files" ]; then
+            tests_failed=1
+            for f in $failed_files; do
+              echo "::error title=单测失败::$(basename "$f")"
+            done
           fi
           # 日志尾部只在失败时进注解：成功时也打 error 注解的话，每次跑绿都挂着一条红字。
           if [ "$tests_failed" = 1 ]; then
@@ -176,7 +182,7 @@ jobs:
               for f in $failed_files; do
                 echo "失败文件: $(basename "$f")"
               done
-            elif compgen -G "$reports/*.xml" > /dev/null; then
+            elif [ "$any_report" = 1 ]; then
               echo '全部用例通过'
             else
               echo '没有生成测试报告：测试进程可能在写出报告前就崩了（OOM / 超时）'
@@ -191,7 +197,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: unit-test-results
-          path: app/build/test-results/testUniversalDebugUnitTest/**
+          path: |
+            core-pure/build/test-results/test/**
+            app/build/test-results/testUniversalDebugUnitTest/**
           retention-days: 7
           if-no-files-found: warn
 
@@ -200,4 +208,5 @@ jobs:
         run: |
           set -e
           test ! -f /tmp/unit-tests-failed
+          python3 scripts/check_unit_test_results.py core-pure/build/test-results/test
           python3 scripts/check_unit_test_results.py app/build/test-results/testUniversalDebugUnitTest

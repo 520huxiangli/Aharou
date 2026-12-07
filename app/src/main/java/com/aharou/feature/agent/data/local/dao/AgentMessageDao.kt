@@ -16,7 +16,18 @@ interface AgentMessageDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(messages: List<AgentMessageEntity>)
 
-    @Query("SELECT * FROM agent_messages WHERE sessionId = :sessionId ORDER BY timestamp ASC")
+    @Query(
+        "SELECT id, sessionId, role, timestamp, toolCallId, toolName, isError, signature, " +
+            "isCompacted, isContextSummary, isCompactionMarker, inputTokens, outputTokens, cachedInputTokens, " +
+            "isContextExcluded, compactedBySummaryId, error, variantGroupId, variantIndex, " +
+            "substr(content, 1, 200000) AS content, " +
+            "substr(toolCallsJson, 1, 200000) AS toolCallsJson, " +
+            "substr(toolArgs, 1, 200000) AS toolArgs, " +
+            "substr(reasoning, 1, 200000) AS reasoning, " +
+            "substr(thinkingBlocksJson, 1, 200000) AS thinkingBlocksJson, " +
+            "substr(attachmentsJson, 1, 200000) AS attachmentsJson " +
+            "FROM agent_messages WHERE sessionId = :sessionId ORDER BY timestamp ASC"
+    )
     fun getMessagesBySession(sessionId: String): Flow<List<AgentMessageEntity>>
 
     /**
@@ -43,20 +54,38 @@ interface AgentMessageDao {
     )
     fun getMessagesBySessionPaged(sessionId: String, limit: Int): Flow<List<AgentMessageEntity>>
 
-    /** 一次性读取（非 Flow），用于跨请求重建上下文历史。 */
-    @Query("SELECT * FROM agent_messages WHERE sessionId = :sessionId ORDER BY timestamp ASC")
+    /** 一次性读取（非 Flow），用于跨请求重建上下文历史；同用有界投影防止历史超大行撑爆 CursorWindow。 */
+    @Query(
+        "SELECT id, sessionId, role, timestamp, toolCallId, toolName, isError, signature, " +
+            "isCompacted, isContextSummary, isCompactionMarker, inputTokens, outputTokens, cachedInputTokens, " +
+            "isContextExcluded, compactedBySummaryId, error, variantGroupId, variantIndex, " +
+            "substr(content, 1, 200000) AS content, " +
+            "substr(toolCallsJson, 1, 200000) AS toolCallsJson, " +
+            "substr(toolArgs, 1, 200000) AS toolArgs, " +
+            "substr(reasoning, 1, 200000) AS reasoning, " +
+            "substr(thinkingBlocksJson, 1, 200000) AS thinkingBlocksJson, " +
+            "substr(attachmentsJson, 1, 200000) AS attachmentsJson " +
+            "FROM agent_messages WHERE sessionId = :sessionId ORDER BY timestamp ASC"
+    )
     suspend fun getMessagesBySessionOnce(sessionId: String): List<AgentMessageEntity>
 
     /** 从新到旧分页读取（插件 chat API 用）；[before]/[after] 为当前页两端的时间戳锚点。 */
     @Query(
-        """
-        SELECT * FROM agent_messages
-        WHERE sessionId = :sessionId
-          AND (:before IS NULL OR timestamp < :before)
-          AND (:after IS NULL OR timestamp > :after)
-        ORDER BY timestamp DESC
-        LIMIT :limit
-        """
+        "SELECT id, sessionId, role, timestamp, toolCallId, toolName, isError, signature, " +
+            "isCompacted, isContextSummary, isCompactionMarker, inputTokens, outputTokens, cachedInputTokens, " +
+            "isContextExcluded, compactedBySummaryId, error, variantGroupId, variantIndex, " +
+            "substr(content, 1, 200000) AS content, " +
+            "substr(toolCallsJson, 1, 200000) AS toolCallsJson, " +
+            "substr(toolArgs, 1, 200000) AS toolArgs, " +
+            "substr(reasoning, 1, 200000) AS reasoning, " +
+            "substr(thinkingBlocksJson, 1, 200000) AS thinkingBlocksJson, " +
+            "substr(attachmentsJson, 1, 200000) AS attachmentsJson " +
+            "FROM agent_messages " +
+            "WHERE sessionId = :sessionId " +
+            "AND (:before IS NULL OR timestamp < :before) " +
+            "AND (:after IS NULL OR timestamp > :after) " +
+            "ORDER BY timestamp DESC " +
+            "LIMIT :limit"
     )
     suspend fun getMessagesPageDescending(
         sessionId: String,
@@ -67,12 +96,18 @@ interface AgentMessageDao {
 
     /**
      * 历史回放专用：只取 [com.aharou.feature.agent.domain.session.MessagePersistenceUseCase] 真正要用的列，
-     * 不拉 toolArgs（单行可达 150KB）。字段列表必须与 [HistoryRow] 一致。
+     * 不拉 toolArgs（单行可达 150KB），同时对大文本列做 20 万字符保护防止遗留超大行触发 CursorWindow 崩溃。
+     * 字段列表必须与 [HistoryRow] 一致。
      */
-    @Query("SELECT id, sessionId, role, content, timestamp, toolCallsJson, toolCallId, toolName, " +
-        "attachmentsJson, reasoning, signature, thinkingBlocksJson, inputTokens, isCompacted, " +
-        "isContextExcluded, isContextSummary, isCompactionMarker " +
-        "FROM agent_messages WHERE sessionId = :sessionId ORDER BY timestamp ASC")
+    @Query(
+        "SELECT id, sessionId, role, substr(content, 1, 200000) AS content, timestamp, " +
+            "substr(toolCallsJson, 1, 200000) AS toolCallsJson, toolCallId, toolName, " +
+            "substr(attachmentsJson, 1, 200000) AS attachmentsJson, " +
+            "substr(reasoning, 1, 200000) AS reasoning, signature, " +
+            "substr(thinkingBlocksJson, 1, 200000) AS thinkingBlocksJson, inputTokens, isCompacted, " +
+            "isContextExcluded, isContextSummary, isCompactionMarker " +
+            "FROM agent_messages WHERE sessionId = :sessionId ORDER BY timestamp ASC"
+    )
     suspend fun getHistoryRowsBySessionOnce(sessionId: String): List<HistoryRow>
 
     @Query("DELETE FROM agent_messages WHERE sessionId = :sessionId")
@@ -115,7 +150,18 @@ interface AgentMessageDao {
     @Query("DELETE FROM agent_messages")
     suspend fun deleteAllMessages()
 
-    @Query("SELECT * FROM agent_messages WHERE id = :id LIMIT 1")
+    @Query(
+        "SELECT id, sessionId, role, timestamp, toolCallId, toolName, isError, signature, " +
+            "isCompacted, isContextSummary, isCompactionMarker, inputTokens, outputTokens, cachedInputTokens, " +
+            "isContextExcluded, compactedBySummaryId, error, variantGroupId, variantIndex, " +
+            "substr(content, 1, 200000) AS content, " +
+            "substr(toolCallsJson, 1, 200000) AS toolCallsJson, " +
+            "substr(toolArgs, 1, 200000) AS toolArgs, " +
+            "substr(reasoning, 1, 200000) AS reasoning, " +
+            "substr(thinkingBlocksJson, 1, 200000) AS thinkingBlocksJson, " +
+            "substr(attachmentsJson, 1, 200000) AS attachmentsJson " +
+            "FROM agent_messages WHERE id = :id LIMIT 1"
+    )
     suspend fun getMessageById(id: String): AgentMessageEntity?
 
     /** 会话是否已有任何消息（LIMIT 1 快速判断，避免全量读取）。 */
@@ -190,7 +236,18 @@ interface AgentMessageDao {
         interruptedContent: String
     ): Int
 
-    @Query("SELECT * FROM agent_messages WHERE content LIKE '%' || :query || '%' ORDER BY timestamp ASC")
+    @Query(
+        "SELECT id, sessionId, role, timestamp, toolCallId, toolName, isError, signature, " +
+            "isCompacted, isContextSummary, isCompactionMarker, inputTokens, outputTokens, cachedInputTokens, " +
+            "isContextExcluded, compactedBySummaryId, error, variantGroupId, variantIndex, " +
+            "substr(content, 1, 200000) AS content, " +
+            "substr(toolCallsJson, 1, 200000) AS toolCallsJson, " +
+            "substr(toolArgs, 1, 200000) AS toolArgs, " +
+            "substr(reasoning, 1, 200000) AS reasoning, " +
+            "substr(thinkingBlocksJson, 1, 200000) AS thinkingBlocksJson, " +
+            "substr(attachmentsJson, 1, 200000) AS attachmentsJson " +
+            "FROM agent_messages WHERE content LIKE '%' || :query || '%' ORDER BY timestamp ASC"
+    )
     suspend fun searchMessages(query: String): List<AgentMessageEntity>
 
     /**
@@ -203,7 +260,7 @@ interface AgentMessageDao {
                m.sessionId AS sessionId,
                s.title AS sessionTitle,
                m.role AS role,
-               m.content AS content,
+               substr(m.content, 1, 200000) AS content,
                m.timestamp AS timestamp
         FROM agent_messages m
         JOIN chat_sessions s ON s.id = m.sessionId
@@ -223,15 +280,50 @@ interface AgentMessageDao {
     @Query("SELECT COUNT(*) FROM agent_messages WHERE sessionId = :sessionId AND timestamp >= :timestamp")
     suspend fun countMessagesFromTimestamp(sessionId: String, timestamp: Long): Int
 
-    @Query("SELECT * FROM agent_messages ORDER BY timestamp ASC")
+    @Query(
+        "SELECT id, sessionId, role, timestamp, toolCallId, toolName, isError, signature, " +
+            "isCompacted, isContextSummary, isCompactionMarker, inputTokens, outputTokens, cachedInputTokens, " +
+            "isContextExcluded, compactedBySummaryId, error, variantGroupId, variantIndex, " +
+            "substr(content, 1, 200000) AS content, " +
+            "substr(toolCallsJson, 1, 200000) AS toolCallsJson, " +
+            "substr(toolArgs, 1, 200000) AS toolArgs, " +
+            "substr(reasoning, 1, 200000) AS reasoning, " +
+            "substr(thinkingBlocksJson, 1, 200000) AS thinkingBlocksJson, " +
+            "substr(attachmentsJson, 1, 200000) AS attachmentsJson " +
+            "FROM agent_messages ORDER BY timestamp ASC"
+    )
     suspend fun getAllOnce(): List<AgentMessageEntity>
 
     /** 分页读取（keyset：按 timestamp,id 字典序取 [limit] 条），供备份流式导出。 */
-    @Query("SELECT * FROM agent_messages WHERE timestamp > :lastTimestamp OR (timestamp = :lastTimestamp AND id > :lastId) ORDER BY timestamp ASC, id ASC LIMIT :limit")
+    @Query(
+        "SELECT id, sessionId, role, timestamp, toolCallId, toolName, isError, signature, " +
+            "isCompacted, isContextSummary, isCompactionMarker, inputTokens, outputTokens, cachedInputTokens, " +
+            "isContextExcluded, compactedBySummaryId, error, variantGroupId, variantIndex, " +
+            "substr(content, 1, 200000) AS content, " +
+            "substr(toolCallsJson, 1, 200000) AS toolCallsJson, " +
+            "substr(toolArgs, 1, 200000) AS toolArgs, " +
+            "substr(reasoning, 1, 200000) AS reasoning, " +
+            "substr(thinkingBlocksJson, 1, 200000) AS thinkingBlocksJson, " +
+            "substr(attachmentsJson, 1, 200000) AS attachmentsJson " +
+            "FROM agent_messages WHERE timestamp > :lastTimestamp OR (timestamp = :lastTimestamp AND id > :lastId) " +
+            "ORDER BY timestamp ASC, id ASC LIMIT :limit"
+    )
     suspend fun getPageAfter(lastTimestamp: Long, lastId: String, limit: Int): List<AgentMessageEntity>
 
     /** 按会话分页读取（keyset），供单会话备份流式导出。 */
-    @Query("SELECT * FROM agent_messages WHERE sessionId = :sessionId AND (timestamp > :lastTimestamp OR (timestamp = :lastTimestamp AND id > :lastId)) ORDER BY timestamp ASC, id ASC LIMIT :limit")
+    @Query(
+        "SELECT id, sessionId, role, timestamp, toolCallId, toolName, isError, signature, " +
+            "isCompacted, isContextSummary, isCompactionMarker, inputTokens, outputTokens, cachedInputTokens, " +
+            "isContextExcluded, compactedBySummaryId, error, variantGroupId, variantIndex, " +
+            "substr(content, 1, 200000) AS content, " +
+            "substr(toolCallsJson, 1, 200000) AS toolCallsJson, " +
+            "substr(toolArgs, 1, 200000) AS toolArgs, " +
+            "substr(reasoning, 1, 200000) AS reasoning, " +
+            "substr(thinkingBlocksJson, 1, 200000) AS thinkingBlocksJson, " +
+            "substr(attachmentsJson, 1, 200000) AS attachmentsJson " +
+            "FROM agent_messages WHERE sessionId = :sessionId AND (timestamp > :lastTimestamp OR (timestamp = :lastTimestamp AND id > :lastId)) " +
+            "ORDER BY timestamp ASC, id ASC LIMIT :limit"
+    )
     suspend fun getPageBySessionAfter(sessionId: String, lastTimestamp: Long, lastId: String, limit: Int): List<AgentMessageEntity>
 
     /**
