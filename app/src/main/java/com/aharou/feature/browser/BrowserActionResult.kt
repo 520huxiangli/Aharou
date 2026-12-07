@@ -14,6 +14,8 @@ data class BrowserActionResult(
     val fetchedFileData: ByteArray? = null,
     /** Determined filename for the fetched file. */
     val fetchedFileName: String? = null,
+    /** Local host path where the fetched file was persisted, if any. */
+    val savedPath: String? = null,
     /** The page URL at the time this action was executed. */
     val pageURL: String? = null,
     /**

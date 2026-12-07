@@ -1,6 +1,7 @@
 package com.aharou.feature.browser
 
 import com.aharou.core.util.FileLogger
+import com.aharou.feature.agent.domain.model.AgentContext
 import com.aharou.feature.agent.domain.model.AgentImage
 import com.aharou.feature.agent.domain.tool.AgentTool
 import com.aharou.feature.agent.domain.tool.ParameterType
@@ -8,6 +9,8 @@ import com.aharou.feature.agent.domain.tool.ToolCapability
 import com.aharou.feature.agent.domain.tool.ToolParameter
 import com.aharou.feature.agent.domain.tool.ToolResult
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -90,18 +93,37 @@ class BrowserTool @Inject constructor(
         "limit" to ToolParameter("limit", ParameterType.INTEGER, "extract：最多返回记录数（默认 50，超出截断）", false),
     )
 
-    override suspend fun execute(args: Map<String, JsonElement>): ToolResult {
+    override suspend fun executeWithContext(
+        args: Map<String, JsonElement>,
+        context: AgentContext,
+    ): ToolResult {
+        tabPool.bindAgentContext(
+            sessionId = context.sessionId,
+            workspaceRoot = context.projectRoot,
+        )
+        return executeInternal(args, context.projectRoot)
+    }
+
+    override suspend fun execute(args: Map<String, JsonElement>): ToolResult =
+        executeInternal(args, explicitWorkspaceRoot = null)
+
+    private suspend fun executeInternal(
+        args: Map<String, JsonElement>,
+        explicitWorkspaceRoot: String?,
+    ): ToolResult {
         val json = JsonObject(args).toString()
         val input = BrowserActionInput.parse(json)
             ?: return ToolResult.Error("无效的 browser 参数（检查 action 与必填项）", "INVALID_INPUT")
         return try {
-            val result = tabPool.execute(input)
+            val rawResult = tabPool.execute(input)
+            val result = persistFetchedFileIfNeeded(rawResult, explicitWorkspaceRoot)
             val data = buildJsonObject {
                 put("result", result.text)
                 result.pageURL?.let { put("pageURL", it) }
                 result.tabId?.let { put("tabId", it) }
                 result.imageFilePath?.let { put("imagePath", it) }
                 result.fetchedFileName?.let { put("fetchedFileName", it) }
+                result.savedPath?.let { put("savedPath", it) }
             }
             if (result.success) {
                 val images = result.base64Image?.let {
@@ -117,6 +139,37 @@ class BrowserTool @Inject constructor(
         } catch (e: Exception) {
             FileLogger.e(TAG, "browser action failed: ${e.message}", e)
             ToolResult.Error("浏览器操作失败: ${e.message}")
+        }
+    }
+
+    /**
+     * `action="fetch"` 在页面上下文里拿到字节后只存在内存中，必须在此处写入当前有效工作区
+     * 并回填真实落盘文件名与路径，模型下一轮才能用 `readFile` / `Bash` 读取。
+     */
+    private suspend fun persistFetchedFileIfNeeded(
+        result: BrowserActionResult,
+        explicitWorkspaceRoot: String?,
+    ): BrowserActionResult {
+        val bytes = result.fetchedFileData ?: return result
+        val rawName = result.fetchedFileName ?: "fetch_${System.currentTimeMillis()}.bin"
+        return withContext(Dispatchers.IO) {
+            val wsDir = tabPool.resolveEffectiveWorkspaceDir(explicitWorkspaceRoot)
+            val dest = BrowserWorkspaceFiles.uniqueFile(wsDir, rawName)
+            dest.writeBytes(bytes)
+            val agentPath = BrowserWorkspaceFiles.formatAgentReadablePath(dest, wsDir)
+            val updatedText = buildString {
+                val replaced = if (result.text.contains("  Filename: $rawName")) {
+                    result.text.replaceFirst("  Filename: $rawName", "  Filename: ${dest.name}\n  Saved to: $agentPath")
+                } else {
+                    result.text + "\n  Saved to: $agentPath"
+                }
+                append(replaced)
+            }
+            result.copy(
+                text = updatedText,
+                fetchedFileName = dest.name,
+                savedPath = dest.absolutePath,
+            )
         }
     }
 }
