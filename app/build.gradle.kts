@@ -457,6 +457,9 @@ dependencies {
     // Testing
     testImplementation("junit:junit:4.13.2")
     testImplementation("androidx.room:room-testing:2.7.1")
+    // room-testing 只把 room-migration 作为 runtime 依赖传递，编译期看不到其 bundle 包；
+    // 迁移测试直接读取 SchemaBundle/DatabaseBundle 对账，需要显式声明为编译期依赖。
+    testImplementation("androidx.room:room-migration:2.7.1")
     testImplementation("androidx.sqlite:sqlite-bundled:2.5.0")
     testImplementation("org.robolectric:robolectric:4.15.1")
     testImplementation("androidx.test:core-ktx:1.6.1")
