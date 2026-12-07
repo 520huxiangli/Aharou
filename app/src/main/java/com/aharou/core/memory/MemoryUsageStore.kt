@@ -2,6 +2,10 @@ package com.aharou.core.memory
 
 import com.aharou.core.util.FileLogger
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.serialization.json.Json
@@ -79,6 +83,7 @@ class MemoryUsageStore @Inject constructor(
     }
 
     private fun persist() {
+        var temporary: File? = null
         runCatching {
             val payload = buildJsonObject {
                 entries.forEach { (k, entry) ->
@@ -87,10 +92,27 @@ class MemoryUsageStore @Inject constructor(
                         put("lastUsedAt", JsonPrimitive(entry.lastUsedAt))
                     })
                 }
+            }.toString()
+            val dst = target()
+            val parent = dst.absoluteFile.parentFile ?: memoryStore.dir
+            if (!parent.isDirectory && !parent.mkdirs()) return@runCatching
+            temporary = File.createTempFile(".memory-usage-", ".tmp", parent)
+            FileOutputStream(temporary!!).use { output ->
+                output.write(payload.toByteArray(Charsets.UTF_8))
+                output.fd.sync()
             }
-            memoryStore.dir.mkdirs()
-            target().writeText(payload.toString())
-        }.onFailure { FileLogger.w(TAG, "写入记忆使用统计失败", it) }
+            try {
+                Files.move(
+                    temporary!!.toPath(), dst.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(temporary!!.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        }.onFailure {
+            FileLogger.w(TAG, "写入记忆使用统计失败", it)
+        }
+        temporary?.delete()
     }
 
     private fun target(): File = file

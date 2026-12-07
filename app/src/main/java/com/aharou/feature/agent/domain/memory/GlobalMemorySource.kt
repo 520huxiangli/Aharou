@@ -19,13 +19,12 @@ class GlobalMemorySource @Inject constructor(
         MemorySource.pruneArchive(memoryRoot, keepDays, keepFiles)
 
     override fun listMemories(): List<Memory> {
-        if (!memoryRoot.exists()) return emptyList()
-        val files = memoryRoot.listFiles { file ->
-            file.isFile && file.extension == "md" && !isSoulFile(file)
-        } ?: return emptyList()
-        
-        return files.mapNotNull { file -> MemoryParser.parse(file, MemoryScope.GLOBAL) }
-            .sortedBy { it.name.lowercase() }
+        val dir = memoryStore.dir
+        if (!dir.exists()) {
+            MemoryFileCache.listMemories(dir, MemoryScope.GLOBAL)
+            return emptyList()
+        }
+        return MemoryFileCache.listMemories(memoryRoot, MemoryScope.GLOBAL)
     }
 
     override fun loadContent(name: String): String? {
@@ -61,6 +60,8 @@ class GlobalMemorySource @Inject constructor(
         if (!file.isFile || isSoulFile(file)) return@synchronized false
         // 删除是全链路唯一没有回滚路径的写操作：先留一份归档，误删还能用 memory(action=undo) 拉回。
         MemorySource.archiveExistingFile(memoryRoot, name)
-        file.delete()
+        file.delete().also { deleted ->
+            if (deleted) MemoryFileCache.invalidate(file)
+        }
     }
 }

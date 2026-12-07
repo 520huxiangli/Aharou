@@ -9,6 +9,10 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -64,6 +68,16 @@ class AharouMemoryStore @Inject constructor(
          */
         private val FILE_LOCK = Any()
 
+        /** 事实库内存快照缓存：避免连续写入或读取时每次全量重读并反序列化 JSONArray。 */
+        private data class CachedFacts(
+            val path: String,
+            val lastModified: Long,
+            val length: Long,
+            val items: MutableList<FactRecord>,
+        )
+
+        private var cachedFacts: CachedFacts? = null
+
         private val DEFAULT_CORE = """
             # 核心档案
 
@@ -102,6 +116,8 @@ class AharouMemoryStore @Inject constructor(
 
     data class MemoryFileInfo(val name: String, val sizeBytes: Long, val modifiedAt: Long)
 
+    data class FactRecord(val at: Long, val source: String, val text: String)
+
     /** 列出记忆目录下全部文件（按修改时间倒序）。 */
     fun listFiles(): List<MemoryFileInfo> =
         (dir.listFiles() ?: emptyArray()).filter { it.isFile }
@@ -109,18 +125,23 @@ class AharouMemoryStore @Inject constructor(
             .sortedByDescending { it.modifiedAt }
 
     /** 读取记忆文件（拒绝路径穿越）。 */
-    fun readFile(name: String): String? {
+    fun readFile(name: String): String? = synchronized(FILE_LOCK) {
         if (name.contains('/') || name.contains("..")) return null
         val target = File(dir, name)
-        return target.takeIf { it.exists() && it.isFile }?.let {
+        target.takeIf { it.exists() && it.isFile }?.let {
             runCatching { it.readText() }.getOrNull()
         }
     }
 
     /** 删除记忆文件（拒绝路径穿越）。 */
-    fun deleteFile(name: String): Boolean {
+    fun deleteFile(name: String): Boolean = synchronized(FILE_LOCK) {
         if (name.contains('/') || name.contains("..")) return false
-        return runCatching { File(dir, name).delete() }.getOrDefault(false)
+        val target = File(dir, name)
+        runCatching { target.delete() }.getOrDefault(false).also { deleted ->
+            if (deleted && cachedFacts?.path == target.absolutePath) {
+                cachedFacts = null
+            }
+        }
     }
 
     fun ensureExists() {
@@ -190,18 +211,96 @@ class AharouMemoryStore @Inject constructor(
         runCatching {
             dir.mkdirs()
             val target = File(dir, "facts.json")
-            val arr = runCatching { JSONArray(target.readText()) }.getOrDefault(JSONArray())
-            arr.put(
-                JSONObject()
-                    .put("t", System.currentTimeMillis())
-                    .put("src", source ?: "")
-                    .put("text", fact.trim())
+            val current = loadFactsLocked(target)
+            val record = FactRecord(
+                at = System.currentTimeMillis(),
+                source = source ?: "",
+                text = fact.trim()
             )
-            target.writeTextSafely(arr.toString(), TAG)
+            val next = ArrayList<FactRecord>(current.size + 1).apply {
+                addAll(current)
+                add(record)
+            }
+            val arr = JSONArray()
+            next.forEach { item ->
+                arr.put(
+                    JSONObject()
+                        .put("t", item.at)
+                        .put("src", item.source)
+                        .put("text", item.text)
+                )
+            }
+            val payload = arr.toString()
+            if (!writeAtomically(target, payload) && !target.writeTextSafely(payload, TAG)) {
+                return@synchronized false
+            }
+            cachedFacts = CachedFacts(target.absolutePath, target.lastModified(), target.length(), next)
             true
         }.getOrElse {
             FileLogger.w(TAG, "appendFact failed: ${it.message}")
             false
+        }
+    }
+
+    /** 读取事实库快照（命中 mtime + length 时直接返回内存副本，免去重复反序列化）。 */
+    fun readFacts(): List<FactRecord> = synchronized(FILE_LOCK) {
+        runCatching {
+            val target = File(dir, "facts.json")
+            loadFactsLocked(target).toList()
+        }.getOrElse {
+            FileLogger.w(TAG, "readFacts failed: ${it.message}")
+            emptyList()
+        }
+    }
+
+    private fun loadFactsLocked(target: File): MutableList<FactRecord> {
+        val path = target.absolutePath
+        if (!target.isFile) {
+            if (cachedFacts?.path == path) cachedFacts = null
+            return mutableListOf()
+        }
+        val mtime = target.lastModified()
+        val len = target.length()
+        val snap = cachedFacts
+        if (snap != null && snap.path == path && mtime > 0L && snap.lastModified == mtime && snap.length == len) {
+            return snap.items
+        }
+        val parsed = mutableListOf<FactRecord>()
+        runCatching {
+            val arr = JSONArray(target.readText())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                parsed += FactRecord(
+                    at = obj.optLong("t"),
+                    source = obj.optString("src"),
+                    text = obj.optString("text")
+                )
+            }
+        }
+        cachedFacts = CachedFacts(path, mtime, len, parsed)
+        return parsed
+    }
+
+    private fun writeAtomically(target: File, text: String): Boolean {
+        var temp: File? = null
+        return try {
+            val parent = target.absoluteFile.parentFile ?: return false
+            if (!parent.isDirectory && !parent.mkdirs()) return false
+            temp = File.createTempFile(".facts-", ".tmp", parent)
+            FileOutputStream(temp).use { out ->
+                out.write(text.toByteArray(Charsets.UTF_8))
+                out.fd.sync()
+            }
+            try {
+                Files.move(temp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        } finally {
+            temp?.delete()
         }
     }
 

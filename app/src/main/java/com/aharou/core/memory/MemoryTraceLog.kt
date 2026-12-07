@@ -6,6 +6,10 @@ import com.aharou.core.util.writeTextSafely
 import dagger.hilt.android.qualifiers.ApplicationContext
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -43,8 +47,16 @@ class MemoryTraceLog @Inject constructor(
         /** 保留条数上限：超过就重写文件只留最近的。 */
         private const val MAX_RECORDS = 300
 
+        /** 触发截断的水位线：攒出一批余量再重写，消灭每次追加都全量读盘的开销。 */
+        private const val TRIM_TRIGGER_RECORDS = 350
+
         /** 单条 detail 的字符上限。 */
         private const val MAX_DETAIL_CHARS = 400
+
+        /** 设置页等入口可能直接 new 实例，锁与行数统计必须进程内全局共享。 */
+        private val lock = Any()
+        private var knownLineCount: Int = -1
+        private var trackedPath: String? = null
 
         const val ACTION_SAVE = "save"
         const val ACTION_NEW = "new"
@@ -75,8 +87,7 @@ class MemoryTraceLog @Inject constructor(
         sessionId: String? = null
     ) {
         runCatching {
-            file.parentFile?.mkdirs()
-            val obj = JSONObject()
+            val line = JSONObject()
                 .put("t", System.currentTimeMillis())
                 .put("src", source)
                 .put("action", action)
@@ -84,16 +95,31 @@ class MemoryTraceLog @Inject constructor(
                 .put("scope", scope ?: "")
                 .put("detail", detail?.take(MAX_DETAIL_CHARS) ?: "")
                 .put("session", sessionId ?: "")
-            file.appendText(obj.toString() + "\n")
-            trimIfNeeded()
+                .toString() + "\n"
+            synchronized(lock) {
+                val target = file
+                target.parentFile?.mkdirs()
+                ensureLineCountInitialized(target)
+                target.appendText(line)
+                knownLineCount++
+                if (knownLineCount > TRIM_TRIGGER_RECORDS) {
+                    trimLocked(target)
+                }
+            }
         }.onFailure { FileLogger.w(TAG, "写记忆流水失败: ${it.message}") }
     }
 
     /** 最近 [limit] 条，最新的在最前。 */
     fun recent(limit: Int = 50): List<Record> = runCatching {
-        if (!file.isFile) return emptyList()
-        file.readLines()
-            .mapNotNull { parse(it) }
+        val lines = synchronized(lock) {
+            val target = file
+            if (!target.isFile) return emptyList()
+            target.readLines().also {
+                trackedPath = target.absolutePath
+                knownLineCount = it.size
+            }
+        }
+        lines.mapNotNull { parse(it) }
             .takeLast(limit)
             .asReversed()
     }.getOrElse {
@@ -114,9 +140,57 @@ class MemoryTraceLog @Inject constructor(
         )
     }.getOrNull()
 
-    private fun trimIfNeeded() {
-        val lines = file.readLines()
-        if (lines.size <= MAX_RECORDS) return
-        file.writeTextSafely(lines.takeLast(MAX_RECORDS).joinToString("\n", postfix = "\n"), TAG)
+    private fun ensureLineCountInitialized(target: File) {
+        val path = target.absolutePath
+        if (knownLineCount >= 0 && trackedPath == path) {
+            if (!target.isFile) knownLineCount = 0
+            return
+        }
+        trackedPath = path
+        knownLineCount = if (target.isFile) {
+            target.useLines { seq -> seq.count() }
+        } else {
+            0
+        }
+    }
+
+    private fun trimLocked(target: File) {
+        if (!target.isFile) {
+            knownLineCount = 0
+            return
+        }
+        val lines = target.readLines()
+        if (lines.size <= MAX_RECORDS) {
+            knownLineCount = lines.size
+            return
+        }
+        val kept = lines.takeLast(MAX_RECORDS)
+        val payload = kept.joinToString("\n", postfix = "\n")
+        if (writeAtomically(target, payload) || target.writeTextSafely(payload, TAG)) {
+            knownLineCount = kept.size
+        }
+    }
+
+    private fun writeAtomically(target: File, text: String): Boolean {
+        var temp: File? = null
+        return try {
+            val parent = target.absoluteFile.parentFile ?: return false
+            if (!parent.isDirectory && !parent.mkdirs()) return false
+            temp = File.createTempFile(".trace-", ".tmp", parent)
+            FileOutputStream(temp).use { out ->
+                out.write(text.toByteArray(Charsets.UTF_8))
+                out.fd.sync()
+            }
+            try {
+                Files.move(temp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        } finally {
+            temp?.delete()
+        }
     }
 }

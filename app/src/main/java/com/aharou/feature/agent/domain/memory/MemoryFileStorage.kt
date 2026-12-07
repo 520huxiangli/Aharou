@@ -4,6 +4,7 @@ import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.common.Frontmatter
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
@@ -82,10 +83,16 @@ internal object MemoryFileStorage {
                 output.write(content.toByteArray(Charsets.UTF_8))
                 output.fd.sync()
             }
-            Files.move(
-                temporary.toPath(), file.toPath(),
-                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING
-            )
+            try {
+                Files.move(
+                    temporary.toPath(), file.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+            // 秒级精度文件系统下同秒内重写且字节数巧合相等时 mtime/length 不变，写盘后主动失效避免命中旧缓存
+            MemoryFileCache.invalidate(file)
             true
         } catch (e: Exception) {
             FileLogger.w("MemoryFileStorage", "记忆写入失败: ${file.name}", e)
@@ -125,7 +132,9 @@ internal object MemoryFileStorage {
         )
         if (!write(target, payload)) return@synchronized false
         var deleted = true
-        files.filterNot { it == target }.forEach { if (!it.delete()) deleted = false }
+        files.filterNot { it == target }.forEach {
+            if (!it.delete()) deleted = false else MemoryFileCache.invalidate(it)
+        }
         deleted
     }
 
