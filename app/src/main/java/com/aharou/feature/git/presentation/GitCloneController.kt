@@ -150,4 +150,14 @@ class GitCloneController @Inject constructor(
         ClonePhase.CHECKOUT -> R.string.git_clone_phase_checkout
         ClonePhase.DONE -> R.string.git_clone_finalizing
     }
+
+    fun formatProgress(progress: CloneProgress): String {
+        val phaseLabel = context.getString(phaseLabelRes(progress.phase))
+        val pct = progress.percent ?: return phaseLabel
+        if (pct >= 100) return context.getString(R.string.git_clone_finalizing)
+        val parts = mutableListOf("$phaseLabel $pct%")
+        progress.receivedBytes?.let { parts += formatByteSize(it) }
+        progress.speedBytesPerSec?.let { parts += "${formatByteSize(it)}/s" }
+        return parts.joinToString(" · ")
+    }
 }

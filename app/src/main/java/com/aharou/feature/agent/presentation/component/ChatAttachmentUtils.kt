@@ -11,6 +11,8 @@ import com.aharou.feature.agent.presentation.DIRECTORY_MIME_TYPE
 import com.aharou.feature.workspace.domain.FileAccessProvider
 import com.aharou.feature.workspace.domain.WorkspacePathMapper
 import java.io.File
+import java.io.FilterInputStream
+import java.io.InputStream
 import java.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -108,16 +110,19 @@ internal fun AgentAttachment.toPendingAttachment(): PendingUploadAttachment {
 }
 
 /**
- * 附件图片进请求用的 base64：最长边超过 [ImageCompressor.HIGH_MAX_EDGE] 时走与截图同一条压缩管线，
- * 否则原样读出——小图重编码只会更大。压不动（格式怪、解码失败）时回退原字节，宁大不丢。
+ * 附件图片进请求用的 base64：最长边超过 [ImageCompressor.HIGH_MAX_EDGE] 或文件体积超过
+ * [ImageCompressor.HIGH_TARGET_BYTES] 时走采样压缩管线，避免几 MB 的 PNG/JPEG 原样读进内存再膨胀成 base64；
+ * 小图则原样读出——重编码反而可能变大。动图（GIF）不转静态 JPEG；压不动时回退原字节，宁大不丢。
  */
 private fun attachmentImageBase64(file: File, fallbackMime: String): Pair<String, String> {
-    val bounds = ImageCompressor.decodeBounds(file)
-    val longEdge = bounds?.let { maxOf(it.width, it.height) } ?: 0
-    if (longEdge > ImageCompressor.HIGH_MAX_EDGE) {
-        runCatching {
-            ImageCompressor.encodeToJpeg(file, ImageCompressor.HIGH_MAX_EDGE, ImageCompressor.HIGH_TARGET_BYTES)
-        }.getOrNull()?.let { return it.base64Data to "image/jpeg" }
+    if (fallbackMime != "image/gif") {
+        val bounds = ImageCompressor.decodeBounds(file)
+        val longEdge = bounds?.let { maxOf(it.width, it.height) } ?: 0
+        if (longEdge > ImageCompressor.HIGH_MAX_EDGE || file.length() > ImageCompressor.HIGH_TARGET_BYTES) {
+            runCatching {
+                ImageCompressor.encodeToJpeg(file, ImageCompressor.HIGH_MAX_EDGE, ImageCompressor.HIGH_TARGET_BYTES)
+            }.getOrNull()?.let { return it.base64Data to "image/jpeg" }
+        }
     }
     return ImageCompressor.rawBase64(file.readBytes()) to fallbackMime
 }
@@ -205,32 +210,30 @@ internal suspend fun copyUriToWorkspace(
         fileMimeType(context, uri, fileName)
     }
 
-    // 图片要整份读进来做 base64，先按 provider 报的大小拦一道；SIZE 拿不到时下面还有兜底判断。
+    // 图片先按 provider 报的大小拦一道；SIZE 拿不到时由下面流式限额包装流兜底拦截。
     if (includeImageData) {
         val declared = context.contentSize(uri)
         if (declared != null && declared > MAX_IMAGE_UPLOAD_BYTES) error(imageLimitError(context))
     }
 
-    val sizeBytes: Long
-    val image: AgentImage?
-    if (includeImageData) {
-        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            ?: error(unreadableFileMessage(context))
-        if (bytes.size > MAX_IMAGE_UPLOAD_BYTES) error(imageLimitError(context))
-        fileAccess.writeBytes(containerPath, bytes, overwrite = true)
-        sizeBytes = bytes.size.toLong()
-        val (base64, outMime) = attachmentImageBase64(fileAccess.copyToLocal(containerPath), mimeType)
-        image = AgentImage(mimeType = outMime, base64Data = base64, path = containerPath)
-    } else {
-        // 普通附件流式落盘：不再整份读进内存，于是文件多大都不会顶爆堆
-        sizeBytes = context.contentResolver.openInputStream(uri)?.use { input ->
-            fileAccess.writeStream(containerPath, input, overwrite = true)
+    val sizeBytes: Long = try {
+        context.contentResolver.openInputStream(uri)?.use { raw ->
+            val stream = if (includeImageData) BoundedUploadInputStream(raw, MAX_IMAGE_UPLOAD_BYTES) { imageLimitError(context) } else raw
+            fileAccess.writeStream(containerPath, stream, overwrite = true)
         } ?: error(unreadableFileMessage(context))
-        image = null
+    } catch (e: Exception) {
+        runCatching { fileAccess.delete(containerPath) }
+        throw e
     }
 
-    // 缩略图与图片数据需要本地文件：本地模式直接给宿主文件，远程模式下载到临时文件
+    // 缩略图与图片采样压缩需要本地文件：本地模式直接给宿主文件，远程模式下载到临时文件，避免 20MB 原图整块 readBytes() 进堆
     val localFile = fileAccess.copyToLocal(containerPath)
+    val image: AgentImage? = if (includeImageData) {
+        val (base64, outMime) = attachmentImageBase64(localFile, mimeType)
+        AgentImage(mimeType = outMime, base64Data = base64, path = containerPath)
+    } else {
+        null
+    }
 
     UploadedWorkspaceFile(
         fileName = fileName,
@@ -329,3 +332,28 @@ internal fun decodeAttachmentJson(raw: String?): List<AgentAttachment> {
 }
 
 private val ATTACHMENT_JSON = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+
+private class BoundedUploadInputStream(
+    delegate: InputStream,
+    private val maxBytes: Long,
+    private val errorMessage: () -> String,
+) : FilterInputStream(delegate) {
+    private var totalRead = 0L
+
+    override fun read(): Int {
+        val b = super.read()
+        if (b >= 0) account(1)
+        return b
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        val n = super.read(b, off, len)
+        if (n > 0) account(n)
+        return n
+    }
+
+    private fun account(n: Int) {
+        totalRead += n
+        if (totalRead > maxBytes) error(errorMessage())
+    }
+}

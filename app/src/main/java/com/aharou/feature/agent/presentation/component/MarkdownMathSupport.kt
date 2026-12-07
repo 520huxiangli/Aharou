@@ -1,6 +1,7 @@
 package com.aharou.feature.agent.presentation.component
 
 import android.content.ClipData
+import android.content.ComponentCallbacks2
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.widget.Toast
@@ -35,6 +36,7 @@ import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
 import com.aharou.R
 import com.aharou.core.util.FileLogger
+import com.aharou.core.util.MemoryTrimmer
 import com.mikepenz.markdown.model.ImageData
 import com.mikepenz.markdown.model.ImageTransformer
 import kotlinx.coroutines.CoroutineScope
@@ -86,7 +88,7 @@ private object LatexMeasureCache {
         }
 }
 
-private object LatexBitmapCache {
+internal object LatexBitmapCache {
     private data class Key(
         val link: String,
         val colorArgb: Int,
@@ -103,6 +105,32 @@ private object LatexBitmapCache {
     private const val MAX = 256
     private val bitmaps = object : LinkedHashMap<Key, Deferred<Bitmap?>>(MAX, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, Deferred<Bitmap?>>?): Boolean = size > MAX
+    }
+
+    init {
+        MemoryTrimmer.register { level -> trim(level) }
+    }
+
+    fun trim(level: Int) {
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE -> clear()
+            level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> trimHalf()
+        }
+    }
+
+    fun clear() = synchronized(bitmaps) {
+        bitmaps.values.forEach { if (!it.isCompleted) it.cancel() }
+        bitmaps.clear()
+    }
+
+    private fun trimHalf() = synchronized(bitmaps) {
+        val target = bitmaps.size / 2
+        val iter = bitmaps.entries.iterator()
+        while (iter.hasNext() && bitmaps.size > target) {
+            val eldest = iter.next()
+            if (!eldest.value.isCompleted) eldest.value.cancel()
+            iter.remove()
+        }
     }
     fun getOrStartBitmap(
         link: String,

@@ -188,8 +188,9 @@ private fun DiffContent(diffData: DiffData, padding: androidx.compose.foundation
     val textMeasurer = rememberTextMeasurer()
     val contentStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
     val density = LocalDensity.current
-    val contentWidth = remember(diffData, textMeasurer) {
-        val maxTextPx = diffData.lines.maxOfOrNull { textMeasurer.measure(it.text, contentStyle).size.width } ?: 0
+    val contentWidth = remember(diffData, textMeasurer, density, gutterWidth) {
+        val candidates = selectWidestCandidates(diffData.lines, limit = 8)
+        val maxTextPx = candidates.maxOfOrNull { textMeasurer.measure(it.text, contentStyle).size.width } ?: 0
         with(density) { (maxTextPx + 24).toDp() } + gutterWidth * 2 + 1.dp + 14.dp + Spacing.lg
     }
 
@@ -430,3 +431,60 @@ fun inferSyntaxLanguage(filePath: String): SyntaxLanguage? {
         else -> null
     }
 }
+
+/**
+ * 先按等宽字体的估算视觉列数（ASCII 计 1、CJK/全角计 2、Tab 按 4 列制表位对齐）筛选最宽的前 [limit] 行，
+ * 避免在组合期对全部 2000 行逐行同步调用昂贵的 `TextMeasurer.measure`。
+ */
+internal fun selectWidestCandidates(lines: List<DiffRow>, limit: Int = 8): List<DiffRow> {
+    if (lines.size <= limit) return lines
+    val topScores = IntArray(limit) { -1 }
+    val topRows = arrayOfNulls<DiffRow>(limit)
+    for (row in lines) {
+        val score = estimateMonospaceColumns(row.text)
+        if (score <= topScores[limit - 1]) continue
+        var pos = limit - 1
+        while (pos > 0 && score > topScores[pos - 1]) {
+            topScores[pos] = topScores[pos - 1]
+            topRows[pos] = topRows[pos - 1]
+            pos--
+        }
+        topScores[pos] = score
+        topRows[pos] = row
+    }
+    return topRows.filterNotNull()
+}
+
+internal fun estimateMonospaceColumns(text: String, tabSize: Int = 4): Int {
+    var col = 0
+    var i = 0
+    while (i < text.length) {
+        val cp = Character.codePointAt(text, i)
+        i += Character.charCount(cp)
+        when {
+            cp == '\t'.code -> col += tabSize - (col % tabSize)
+            cp < 0x20 || Character.getType(cp).let {
+                it == Character.NON_SPACING_MARK.toInt() ||
+                    it == Character.ENCLOSING_MARK.toInt() ||
+                    it == Character.FORMAT.toInt()
+            } -> Unit
+            isWideCodePoint(cp) -> col += 2
+            else -> col += 1
+        }
+    }
+    return col
+}
+
+private fun isWideCodePoint(cp: Int): Boolean =
+    cp in 0x1100..0x115F ||
+        cp in 0x2E80..0x303E ||
+        cp in 0x3040..0x33BF ||
+        cp in 0x3400..0x4DBF ||
+        cp in 0x4E00..0xA4CF ||
+        cp in 0xAC00..0xD7A3 ||
+        cp in 0xF900..0xFAFF ||
+        cp in 0xFE10..0xFE6F ||
+        cp in 0xFF01..0xFF60 ||
+        cp in 0xFFE0..0xFFE6 ||
+        cp in 0x1F300..0x1FAFF ||
+        cp in 0x20000..0x3FFFD

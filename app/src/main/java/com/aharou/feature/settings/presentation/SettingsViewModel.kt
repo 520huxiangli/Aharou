@@ -552,8 +552,8 @@ class SettingsViewModel @Inject constructor(
     /** 为不支持图片输入的模型自动做本机 OCR 的开关。 */
     val ocrForTextOnlyModels: StateFlow<Boolean> = _ocrForTextOnlyModels.asStateFlow()
 
-    /** 离线语音模型的当前状态（打开设置页时构造 VM 即算好）。 */
-    private val _voiceModelStatus = MutableStateFlow(voiceModelManager.statusAll())
+    /** 离线语音模型的当前状态（初始占位为空，init 后台 IO 线程异步扫描磁盘，避免冷启动首屏主线程卡顿）。 */
+    private val _voiceModelStatus = MutableStateFlow(VoiceModelStatus(emptyList()))
     val voiceModelStatus: StateFlow<VoiceModelStatus> = _voiceModelStatus.asStateFlow()
 
     /** 进行中的下载/解压状态；[VoiceModelState.Idle] 表示没在跑。 */
@@ -561,11 +561,11 @@ class SettingsViewModel @Inject constructor(
     val voiceModelState: StateFlow<VoiceModelState> = _voiceModelState.asStateFlow()
 
     fun refreshVoiceModelStatus() {
-        _voiceModelStatus.value = voiceModelManager.statusAll()
+        viewModelScope.launch(Dispatchers.IO) { _voiceModelStatus.value = voiceModelManager.statusAll() }
     }
 
-    /** OCR 语言包的当前状态（打开设置页时构造 VM 即算好）。 */
-    private val _tessdataStatus = MutableStateFlow(tessdataManager.status())
+    /** OCR 语言包的当前状态（初始占位为空，init 后台 IO 线程异步扫描磁盘）。 */
+    private val _tessdataStatus = MutableStateFlow(TessdataStatus(emptyList()))
     val tessdataStatus: StateFlow<TessdataStatus> = _tessdataStatus.asStateFlow()
 
     /** OCR 语言包下载状态；[TessdataState.Idle] 表示没在跑。 */
@@ -573,7 +573,7 @@ class SettingsViewModel @Inject constructor(
     val tessdataState: StateFlow<TessdataState> = _tessdataState.asStateFlow()
 
     fun refreshTessdataStatus() {
-        _tessdataStatus.value = tessdataManager.status()
+        viewModelScope.launch(Dispatchers.IO) { _tessdataStatus.value = tessdataManager.status() }
     }
 
     /** 下载（已下载则重新下载）OCR 语言包；进度与结果都走 [tessdataState]。 */
@@ -827,10 +827,12 @@ class SettingsViewModel @Inject constructor(
         .stateIn(viewModelScope, kotlinx.coroutines.flow.SharingStarted.Eagerly, emptyList())
 
     init {
-        // Token 统计自己订阅 Room 的调用记录：首次建 ViewModel 才启动，避免开机就挂一串 Flow。
-        tokenStatsController.ensureStarted()
         skillController.ensureStarted()
         containerImageController.ensureStarted()
+        viewModelScope.launch(Dispatchers.IO) {
+            _voiceModelStatus.value = voiceModelManager.statusAll()
+            _tessdataStatus.value = tessdataManager.status()
+        }
         // 公告按「内容哈希比对」判断是否弹出：首次（无哈希）或内容更新（哈希不一致）即弹。
         viewModelScope.launch {
             combine(_languageTag, containerSettingsRepository.announcementShownHashFlow) { tag, storedHash ->
@@ -840,41 +842,12 @@ class SettingsViewModel @Inject constructor(
             }.collect {}
         }
         viewModelScope.launch {
-            launch {
-                repository.getAllProviders().collectLatest {
-                    _providers.value = it
-                }
-            }
-
-            launch {
-                visionModelSettingsRepository.providerIdFlow.collectLatest {
-                    _visionProviderId.value = it
-                }
-            }
-
-            launch {
-                visionModelSettingsRepository.modelFlow.collectLatest {
-                    _visionModel.value = it
-                }
-            }
-
-            launch {
-                compactionModelSettingsRepository.providerIdFlow.collectLatest {
-                    _compactionProviderId.value = it
-                }
-            }
-
-            launch {
-                compactionModelSettingsRepository.modelFlow.collectLatest {
-                    _compactionModel.value = it
-                }
-            }
-
-            launch {
-                titleModelSettingsRepository.providerIdFlow.collectLatest {
-                    _titleProviderId.value = it
-                }
-            }
+            launch { repository.getAllProviders().collectLatest { _providers.value = it } }
+            launch { visionModelSettingsRepository.providerIdFlow.collectLatest { _visionProviderId.value = it } }
+            launch { visionModelSettingsRepository.modelFlow.collectLatest { _visionModel.value = it } }
+            launch { compactionModelSettingsRepository.providerIdFlow.collectLatest { _compactionProviderId.value = it } }
+            launch { compactionModelSettingsRepository.modelFlow.collectLatest { _compactionModel.value = it } }
+            launch { titleModelSettingsRepository.providerIdFlow.collectLatest { _titleProviderId.value = it } }
 
             launch {
                 titleModelSettingsRepository.modelFlow.collectLatest {
@@ -2229,7 +2202,9 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    // ── Token 统计：状态与聚合都在 [TokenStatsController]，这里只转发操作 ──
+    // ── Token 统计：状态与聚合都在 [TokenStatsController]，真正进入 Token 统计页时再启动 ──
+
+    fun ensureTokenStatsStarted() = tokenStatsController.ensureStarted()
 
     fun setTokenStatsPeriod(period: TokenStatsPeriod) = tokenStatsController.setPeriod(period)
 

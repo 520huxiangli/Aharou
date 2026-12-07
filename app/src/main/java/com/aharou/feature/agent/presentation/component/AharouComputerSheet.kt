@@ -51,6 +51,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.aharou.R
 import com.aharou.core.theme.Radius
 import com.aharou.core.ui.AdaptiveModalBottomSheet
@@ -330,12 +333,16 @@ private fun VdCard(
     capture: (suspend (Int) -> Bitmap?)?,
     running: Boolean,
 ) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     var frame by remember { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(capture, running) {
-        while (true) {
-            val shot = capture?.let { runCatching { it(VD_FRAME_SAMPLE) }.getOrNull() }
-            if (shot != null) frame = shot
-            delay(1500)
+    LaunchedEffect(capture, running, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            do {
+                val shot = capture?.let { runCatching { it(VD_FRAME_SAMPLE) }.getOrNull() }
+                if (shot != null) frame = shot
+                if (!running) break
+                delay(1500)
+            } while (running)
         }
     }
     val bmp = frame
@@ -441,17 +448,21 @@ private const val PREVIEW_FRAME_MAX_H = 800
 /** 浏览器实况：轮询浏览器池的活动 WebView 抓缩略帧（对齐 原版 的 3s 轮询机制）。 */
 @Composable
 private fun BrowserLivePreview(pool: BrowserTabPool?, running: Boolean) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     var frame by remember { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(pool, running) {
-        while (true) {
-            val active = pool?.activeManager
-            if (active != null) {
-                val shot = runCatching {
-                    active.captureLiveSnapshot(PREVIEW_FRAME_MAX_W, PREVIEW_FRAME_MAX_H)
-                }.getOrNull()
-                if (shot != null) frame = shot
-            }
-            delay(2500)
+    LaunchedEffect(pool, running, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            do {
+                val active = pool?.activeManager
+                if (active != null) {
+                    val shot = runCatching {
+                        active.captureLiveSnapshot(PREVIEW_FRAME_MAX_W, PREVIEW_FRAME_MAX_H)
+                    }.getOrNull()
+                    if (shot != null) frame = shot
+                }
+                if (!running) break
+                delay(2500)
+            } while (running)
         }
     }
     val bmp = frame

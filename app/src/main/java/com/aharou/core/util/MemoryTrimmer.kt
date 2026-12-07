@@ -22,6 +22,10 @@ object MemoryTrimmer {
         listeners.addIfAbsent(listener)
     }
 
+    fun unregister(listener: Listener) {
+        listeners.remove(listener)
+    }
+
     fun trimAll(level: Int) {
         listeners.forEach { listener ->
             runCatching { listener.trim(level) }

@@ -178,6 +178,10 @@ class AIEditorApp : Application(), Configuration.Provider {
     @Inject
     lateinit var editorLspManager: EditorLspManager
 
+    /** 容器进程账本：冷启动最早期统一核验并回收上次应用进程遗留的孤儿容器进程（含 NapCat/MaiBot/LSP/插件）。 */
+    @Inject
+    lateinit var runtimeProcessStore: com.aharou.feature.agent.domain.container.RuntimeProcessStore
+
     @Inject lateinit var configAppFields: com.aharou.feature.settings.data.ConfigAppFields
     @Inject lateinit var configAppearanceFields: com.aharou.feature.settings.data.ConfigAppearanceFields
     @Inject lateinit var configNetworkFields: com.aharou.feature.settings.data.ConfigNetworkFields
@@ -332,9 +336,19 @@ class AIEditorApp : Application(), Configuration.Provider {
         // 补记 Java 未捕获异常处理器覆盖不到的异常退出（native 崩溃 / ANR / 低内存被杀 / 被信号杀死）。
         appScope.launch { reportAbnormalExits() }
 
-        // IM 机器人：开关是打开的就重新拉服务，冷启动不再需要用户手动切开关
-        runCatching { imServiceRestore.restore(this, appScope) }
-            .onFailure { FileLogger.w(TAG, "恢复 IM 机器人服务失败", it) }
+        // 冷启动最早期先按强身份账本清扫上一次应用进程遗留的全部孤儿容器进程（NapCat/MaiBot/LSP/插件等），
+        // 必须在恢复 IM 服务前完成，避免旧孤儿占死端口或 run.lock 导致新服务拉起失败。
+        appScope.launch {
+            runCatching {
+                val orphans = runtimeProcessStore.stale()
+                if (orphans.isNotEmpty()) {
+                    val reaped = orphans.count { runtimeProcessStore.terminate(it) }
+                    FileLogger.i(TAG, "冷启动清扫遗留容器孤儿进程：$reaped/${orphans.size}")
+                }
+            }.onFailure { FileLogger.w(TAG, "冷启动清扫遗留容器孤儿进程失败", it) }
+            runCatching { imServiceRestore.restore(this@AIEditorApp, appScope) }
+                .onFailure { FileLogger.w(TAG, "恢复 IM 机器人服务失败", it) }
+        }
         // Aharou 配置通道 + 人格（SOUL.md）：初始化注册表/审计；首次运行释放默认模板文件（外置可改）
         com.aharou.core.config.ConfigRegistry.init(this)
         // 应用设置字段（app.* / appearance.* / editor.* / terminal.* / sound.* / network.*）注册：Agent 经配置通道改自身设置（无系统权限依赖）
@@ -576,6 +590,8 @@ class AIEditorApp : Application(), Configuration.Provider {
         // 首次触发时确保已加载缓存单例完成注册，再统一按压力级别裁剪。
         com.aharou.feature.agent.presentation.ThumbnailCache
         com.aharou.feature.agent.presentation.component.MarkdownPreprocessor
+        com.aharou.feature.agent.presentation.component.LatexBitmapCache
+        com.aharou.feature.editor.domain.EditorSessionManager
         MemoryTrimmer.trimAll(level)
     }
 

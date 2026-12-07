@@ -40,6 +40,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.aharou.R
 import com.aharou.feature.agent.presentation.AgentUIMessage
 import compose.icons.FeatherIcons
@@ -294,17 +297,21 @@ private fun BrowserMiniScreen(
     pool: com.aharou.feature.browser.BrowserTabPool?,
     running: Boolean,
 ) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     var frame by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
-    LaunchedEffect(pool, running) {
-        while (true) {
-            val active = pool?.activeManager
-            if (active != null) {
-                val shot = runCatching {
-                    active.captureLiveSnapshot(MINI_FRAME_MAX_W, MINI_FRAME_MAX_H)
-                }.getOrNull()
-                if (shot != null) frame = shot
-            }
-            delay(2000)
+    LaunchedEffect(pool, running, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            do {
+                val active = pool?.activeManager
+                if (active != null) {
+                    val shot = runCatching {
+                        active.captureLiveSnapshot(MINI_FRAME_MAX_W, MINI_FRAME_MAX_H)
+                    }.getOrNull()
+                    if (shot != null) frame = shot
+                }
+                if (!running) break
+                delay(2000)
+            } while (running)
         }
     }
     val bmp = frame
@@ -339,12 +346,16 @@ private fun VdMiniScreen(
     capture: (suspend (Int) -> android.graphics.Bitmap?)?,
     running: Boolean,
 ) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     var frame by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
-    LaunchedEffect(capture, running) {
-        while (true) {
-            val shot = capture?.let { runCatching { it(MINI_VD_SAMPLE) }.getOrNull() }
-            if (shot != null) frame = shot
-            delay(2000)
+    LaunchedEffect(capture, running, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            do {
+                val shot = capture?.let { runCatching { it(MINI_VD_SAMPLE) }.getOrNull() }
+                if (shot != null) frame = shot
+                if (!running) break
+                delay(2000)
+            } while (running)
         }
     }
     val bmp = frame
