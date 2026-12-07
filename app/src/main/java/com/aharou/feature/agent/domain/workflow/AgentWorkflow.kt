@@ -240,9 +240,11 @@ internal suspend fun runOneShotWithImage(
     timeoutMs: Long = ONE_SHOT_IMAGE_TIMEOUT_MS,
     resolve: suspend () -> Pair<AIProvider, OutboundMasker?>,
 ): String? {
+    var createdProvider: AIProvider? = null
     return try {
         withTimeoutOrNull(timeoutMs) {
             val (provider, masker) = resolve()
+            createdProvider = provider
             provider.complete(
                 systemPrompt = systemPrompt,
                 messages = listOf(
@@ -257,6 +259,8 @@ internal suspend fun runOneShotWithImage(
     } catch (e: Exception) {
         FileLogger.w(ONE_SHOT_TAG, "带图一次性调用失败", e)
         null
+    } finally {
+        createdProvider?.let { p -> com.aharou.core.util.runCancellationSafeTail { runCatching { p.close() } } }
     }
 }
 

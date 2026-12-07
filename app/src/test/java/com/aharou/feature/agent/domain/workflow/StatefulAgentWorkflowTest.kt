@@ -33,6 +33,7 @@ import com.aharou.feature.agent.presentation.AgentAttachment
 import com.aharou.feature.agent.presentation.MessageRole
 import com.aharou.feature.settings.data.remote.ModelMetadataService
 import com.aharou.feature.settings.data.repository.CompactionModelSettingsRepository
+import com.aharou.feature.settings.data.repository.GeneralSettingsRepository
 import com.aharou.feature.settings.domain.repository.AIProviderRepository
 import com.aharou.feature.settings.domain.model.AIProviderConfig
 import com.aharou.feature.settings.domain.model.ModelMetadata
@@ -71,6 +72,7 @@ class StatefulAgentWorkflowTest {
     private val compactor = mockk<ContextCompactor>()
     private val metadata = mockk<ModelMetadataService>()
     private val compactionSettings = mockk<CompactionModelSettingsRepository>()
+    private val generalSettings = mockk<GeneralSettingsRepository>(relaxed = true)
     private val outputStore = mockk<ToolOutputStore>()
     // 授权策略：工具批用例要显式放行，否则 PermissionGate 会按 ASK 走弹窗路径（本类没有真实审批环境）。
     private val policyEngine = mockk<ToolPermissionPolicyEngine>()
@@ -107,7 +109,7 @@ class StatefulAgentWorkflowTest {
         compactionModelSettingsRepository = compactionSettings,
         titleModelSettingsRepository = mockk(),
         defaultModelSettingsRepository = mockk(),
-        generalSettingsRepository = mockk(relaxed = true),
+        generalSettingsRepository = generalSettings,
         sessionUseCase = sessions,
         messagePersistenceUseCase = persistence,
         checkpointManager = mockk(),
@@ -762,5 +764,83 @@ class StatefulAgentWorkflowTest {
             executions.add(args)
             return ToolResult.Success(JsonPrimitive("ok"))
         }
+    }
+
+    @Test
+    fun providerIsClosedWhenAgentLoopFinishes() = runTest {
+        prepare(flow { emit(AIStreamChunk.Final(response.copy(toolCalls = emptyList(), images = emptyList()))) })
+        workflow.executeEvents("request", context, emptyList()).collect {
+            if (it is AgentEvent.AssistantText) it.persisted?.complete(Unit)
+        }
+        coVerify(atLeast = 1) { provider.close() }
+    }
+
+    @Test
+    fun sessionOutboundMaskerPreservesDictionaryAcrossTurnsAndRestoresSplitStreamAndMemoryPrefix() = runTest {
+        coEvery { generalSettings.privacyMaskingEnabled() } returns true
+        val secretA = "sk-abcdefghijklmnop123456"
+        val secretMem = "sk-memoryprefixsecret987654"
+        var maskedTokenA = ""
+        var maskedTokenMem = ""
+        // 第 1 轮：用户发了 secretA，记忆前缀里带了 secretMem；断言发往模型的文本均已掩码
+        prepare(flow {})
+        every { prompts.memoryPrefixBlock(any()) } returns "记忆密钥 $secretMem"
+        every { provider.completeStream(any(), any(), any(), any()) } answers {
+            val sent = arg<List<AgentMessage>>(1)
+            val userContent = (sent.last() as AgentMessage.UserMessage).content
+            assertFalse(userContent.contains(secretA))
+            assertFalse(userContent.contains(secretMem))
+            val matches = Regex("\\{\\{SECRET_[0-9a-fA-F]{8,16}\\}\\}").findAll(userContent).map { it.value }.toList()
+            assertEquals(2, matches.size)
+            maskedTokenMem = matches[0]
+            maskedTokenA = matches[1]
+            flow { emit(AIStreamChunk.Final(AIResponse("已收到"))) }
+        }
+        workflow.executeEvents("请保存 $secretA", context, emptyList()).collect {
+            if (it is AgentEvent.AssistantText) it.persisted?.complete(Unit)
+        }
+
+        // 第 2 轮：历史被清空（模拟早期含 secretA 的消息已被压缩/裁剪移出窗口），
+        // 模型流式交错返回被切半的占位符（正文与思考同时切在半截），断言流式 Delta 与最终快照全部还原且不串包。
+        every { prompts.memoryPrefixBlock(any()) } returns null
+        val textDeltas = mutableListOf<String>()
+        val reasoningDeltas = mutableListOf<String>()
+        var secondSnapshot: AgentEvent.AssistantText? = null
+        every { provider.completeStream(any(), any(), any(), any()) } returns flow {
+            val halfA = maskedTokenA.length / 2
+            val halfMem = maskedTokenMem.length / 2
+            emit(AIStreamChunk.ReasoningDelta("思考前半 " + maskedTokenMem.substring(0, halfMem)))
+            emit(AIStreamChunk.TextDelta("正文前半 " + maskedTokenA.substring(0, halfA)))
+            emit(AIStreamChunk.ReasoningDelta(maskedTokenMem.substring(halfMem) + " 思考收尾"))
+            emit(AIStreamChunk.TextDelta(maskedTokenA.substring(halfA) + " 正文收尾"))
+            emit(
+                AIStreamChunk.Final(
+                    AIResponse(
+                        content = "正文前半 $maskedTokenA 正文收尾",
+                        reasoning = "思考前半 $maskedTokenMem 思考收尾",
+                        toolCalls = listOf(ToolCall("w1", "writeFile", mapOf("content" to JsonPrimitive("key=$maskedTokenA"))))
+                    )
+                )
+            )
+        }
+        workflow.executeEvents("写进配置", context.copy(history = emptyList()), emptyList()).collect { ev ->
+            when (ev) {
+                is AgentEvent.AssistantDelta -> textDeltas.add(ev.accumulated)
+                is AgentEvent.ReasoningDelta -> reasoningDeltas.add(ev.accumulated)
+                is AgentEvent.AssistantText -> {
+                    secondSnapshot = ev
+                    ev.persisted?.complete(Unit)
+                }
+                else -> Unit
+            }
+        }
+        assertTrue(textDeltas.none { it.contains("{{SECRET_") })
+        assertTrue(reasoningDeltas.none { it.contains("{{SECRET_") })
+        assertEquals("正文前半 $secretA 正文收尾", textDeltas.last())
+        assertEquals("思考前半 $secretMem 思考收尾", reasoningDeltas.last())
+        val snap = requireNotNull(secondSnapshot)
+        assertEquals("正文前半 $secretA 正文收尾", snap.content)
+        assertEquals("思考前半 $secretMem 思考收尾", snap.reasoning)
+        assertEquals(JsonPrimitive("key=$secretA"), snap.toolCalls.single().arguments["content"])
     }
 }

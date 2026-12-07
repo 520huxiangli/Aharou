@@ -102,9 +102,11 @@ import javax.inject.Singleton
 import com.aharou.core.db.MigrationLoader
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.checkpoint.CheckpointManager
+import com.aharou.feature.agent.domain.mcp.McpManager
 import com.aharou.feature.agent.domain.notification.AgentEventInjector
 import com.aharou.feature.agent.domain.notification.AgentNotificationCenter
 import com.aharou.feature.agent.domain.notification.DefaultAgentEventInjector
+import com.aharou.feature.agent.domain.provider.ProviderInstanceFactory
 import com.aharou.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aharou.feature.agent.domain.session.SessionUseCase
 import com.aharou.feature.agent.domain.tool.config.ConfigTool
@@ -561,44 +563,48 @@ object AgentModule {
         vault: VaultRepository,
         reminderEngine: com.aharou.feature.agent.domain.reminder.ReminderEngine,
         idempotencyStore: ToolCallIdempotencyStore,
-        evidenceLedger: com.aharou.feature.agent.domain.verify.EvidenceLedger
+        evidenceLedger: com.aharou.feature.agent.domain.verify.EvidenceLedger,
+        providerInstanceFactory: ProviderInstanceFactory,
+        mcpManager: McpManager
     ): AgentWorkflow {
         return StatefulAgentWorkflow(
-            toolRegistry,
-            aiProviderRepository,
-            openAIApi,
-            anthropicApi,
-            geminiApi,
-            promptProvider,
-            permissionManager,
-            remoteDeviceSettings,
-            policyEngine,
-            contextCompactor,
-            planApprovalManager,
-            toolOutputStore,
-            modelMetadataService,
-            compactionModelSettingsRepository,
-            titleModelSettingsRepository,
-            defaultModelSettingsRepository,
-            generalSettingsRepository,
-            sessionUseCase,
-            messagePersistenceUseCase,
-            checkpointManager,
-            llmCallRecordDao,
-            keyRotator,
-            generatedImagePersister,
-            failoverCoordinator,
-            agentNotificationCenter,
-            eventInjector,
-            memoryCurator,
-            fileAccess,
-            receiptRepository,
-            ocrEngine,
-            vault,
-            reminderEngine,
-            memoryCompactor,
-            idempotencyStore,
-            evidenceLedger
+            toolRegistry = toolRegistry,
+            aiProviderRepository = aiProviderRepository,
+            openAIApi = openAIApi,
+            anthropicApi = anthropicApi,
+            geminiApi = geminiApi,
+            promptProvider = promptProvider,
+            permissionManager = permissionManager,
+            remoteDeviceSettings = remoteDeviceSettings,
+            policyEngine = policyEngine,
+            contextCompactor = contextCompactor,
+            planApprovalManager = planApprovalManager,
+            toolOutputStore = toolOutputStore,
+            modelMetadataService = modelMetadataService,
+            compactionModelSettingsRepository = compactionModelSettingsRepository,
+            titleModelSettingsRepository = titleModelSettingsRepository,
+            defaultModelSettingsRepository = defaultModelSettingsRepository,
+            generalSettingsRepository = generalSettingsRepository,
+            sessionUseCase = sessionUseCase,
+            messagePersistenceUseCase = messagePersistenceUseCase,
+            checkpointManager = checkpointManager,
+            llmCallRecordDao = llmCallRecordDao,
+            keyRotator = keyRotator,
+            generatedImagePersister = generatedImagePersister,
+            failoverCoordinator = failoverCoordinator,
+            agentNotificationCenter = agentNotificationCenter,
+            eventInjector = eventInjector,
+            memoryCurator = memoryCurator,
+            fileAccess = fileAccess,
+            receiptRepository = receiptRepository,
+            ocrEngine = ocrEngine,
+            vault = vault,
+            reminderEngine = reminderEngine,
+            memoryCompactor = memoryCompactor,
+            idempotencyStore = idempotencyStore,
+            evidenceLedger = evidenceLedger,
+            providerInstanceFactory = providerInstanceFactory,
+            mcpManager = mcpManager
         )
     }
 }
