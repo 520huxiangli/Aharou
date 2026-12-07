@@ -460,7 +460,9 @@ dependencies {
     // room-testing 只把 room-migration 作为 runtime 依赖传递，编译期看不到其 bundle 包；
     // 迁移测试直接读取 SchemaBundle/DatabaseBundle 对账，需要显式声明为编译期依赖。
     testImplementation("androidx.room:room-migration:2.7.1")
-    testImplementation("androidx.sqlite:sqlite-bundled:2.5.0")
+    // 单测跑在 JVM 上，android 变体的 .so 不会进 java.library.path；jvm 变体自带
+    // linux_x64/arm64 等原生库，BundledSQLiteDriver 才能加载。
+    testImplementation("androidx.sqlite:sqlite-bundled-jvm:2.5.0")
     testImplementation("org.robolectric:robolectric:4.15.1")
     testImplementation("androidx.test:core-ktx:1.6.1")
     testImplementation("androidx.test.ext:junit:1.1.5")
