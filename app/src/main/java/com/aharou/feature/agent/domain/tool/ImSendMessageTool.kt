@@ -1,5 +1,6 @@
 package com.aharou.feature.agent.domain.tool
 
+import com.aharou.feature.agent.domain.model.AgentContext
 import com.aharou.feature.im.data.repository.DingTalkSettingsRepository
 import com.aharou.feature.im.data.repository.FeishuSettingsRepository
 import com.aharou.feature.im.data.repository.NapCatSettingsRepository
@@ -90,6 +91,17 @@ class ImSendMessageTool @Inject constructor(
 
     override val name = "send_im_message"
 
+    override val capabilities: Set<ToolCapability> = setOf(ToolCapability.NETWORK_WRITE)
+
+    override fun effectiveCapabilities(args: Map<String, JsonElement>): Set<ToolCapability> {
+        val filePath = args["filePath"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        return if (filePath.isNotEmpty()) {
+            setOf(ToolCapability.READ_WORKSPACE, ToolCapability.NETWORK_WRITE)
+        } else {
+            capabilities
+        }
+    }
+
     override val description =
         "主动往已配置的 IM 会话发一条消息（可选带一个文件），用于定时任务结果、后台任务完成通知这类" +
             "没有正在进行的对话的场景。target 填别名（如 tgt-1a2b3c4d5e6f7a8b）或「渠道:chatId」直填，渠道取 " +
@@ -124,13 +136,30 @@ class ImSendMessageTool @Inject constructor(
         )
     )
 
-    override suspend fun execute(args: Map<String, JsonElement>): ToolResult {
+    override suspend fun execute(args: Map<String, JsonElement>): ToolResult =
+        executeInternal(args, projectRoot = null)
+
+    override suspend fun executeWithContext(args: Map<String, JsonElement>, context: AgentContext): ToolResult =
+        executeInternal(args, projectRoot = context.projectRoot)
+
+    private suspend fun executeInternal(args: Map<String, JsonElement>, projectRoot: String?): ToolResult {
         val rawTarget = args["target"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         val text = args["text"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
         val filePath = args["filePath"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
 
         if (rawTarget.isEmpty()) return ToolResult.Error(noTargetHint(), "NO_TARGET")
         if (text.isEmpty()) return ToolResult.Error("缺少 text 参数", "INVALID_ARGS")
+
+        // 先校验本地附件路径，避免敏感私有存储访问失败时提前污染已登记的目标别名表
+        val file = if (filePath.isNotEmpty()) {
+            when (val resolvedFile = ImOutboundFileGuard.resolveAndValidate(filePath, projectRoot)) {
+                is ImOutboundFileGuard.Resolution.Ok -> resolvedFile.file
+                is ImOutboundFileGuard.Resolution.Denied -> return ToolResult.Error(resolvedFile.message, "ACCESS_DENIED")
+                is ImOutboundFileGuard.Resolution.NotFound -> return ToolResult.Error(resolvedFile.message, "NOT_FOUND")
+            }
+        } else {
+            null
+        }
 
         val resolved = resolveRoute(rawTarget)
         val (channelId, chatId) = when (resolved) {
@@ -165,16 +194,6 @@ class ImSendMessageTool @Inject constructor(
             is TargetLookup.Existing -> resolved.target
             is TargetLookup.Direct -> store.register(channelId, chatId)
             is TargetLookup.Invalid -> return ToolResult.Error(resolved.message, "NO_TARGET")
-        }
-
-        val file = if (filePath.isNotEmpty()) {
-            val candidate = File(filePath)
-            if (!candidate.exists() || !candidate.isFile) {
-                return ToolResult.Error("文件不存在：$filePath", "NOT_FOUND")
-            }
-            candidate
-        } else {
-            null
         }
 
         return if (file == null) {

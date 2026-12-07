@@ -122,6 +122,7 @@ class MavenRepositoryClient @Inject constructor(
             OkHttpClient.Builder()
                 .connectTimeout(8, TimeUnit.SECONDS)
                 .readTimeout(15, TimeUnit.SECONDS)
+                .dns(UrlSafetyPolicy.safeDns())
                 .proxyAuthenticator(AppProxy.okHttpAuthenticator)
                 .build()
         }

@@ -1,5 +1,6 @@
 package com.aharou.core.net
 
+import okhttp3.Dns
 import java.net.InetAddress
 import java.net.UnknownHostException
 
@@ -26,7 +27,8 @@ object UrlSafetyPolicy {
         return addresses.any { isBlockedAddress(it) }
     }
 
-    private fun isBlockedAddress(addr: InetAddress): Boolean {
+    /** 单个已解析 [InetAddress] 是否落在环回、私网、链路本地或保留网段。 */
+    fun isBlockedAddress(addr: InetAddress): Boolean {
         // isSiteLocalAddress 覆盖 10/8、172.16/12、192.168/16；isLinkLocalAddress 覆盖 169.254/16 与 fe80::/10
         if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress ||
             addr.isSiteLocalAddress || addr.isMulticastAddress
@@ -54,4 +56,26 @@ object UrlSafetyPolicy {
             else -> false
         }
     }
+
+    /**
+     * 供 OkHttp 客户端挂载的防 DNS Rebinding 解析器：连接实际建立时对 [delegate] 返回的同一批
+     * [InetAddress] 当场校验，任一地址落入禁用网段即抛 [BlockedAddressException] 中止连接，
+     * 彻底消除「预检一次 DNS、发请求再解一次 DNS」之间的 TOCTOU 窗口。
+     */
+    fun safeDns(delegate: Dns = Dns.SYSTEM): Dns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val clean = hostname.trim().removeSurrounding("[", "]")
+            if (clean.isEmpty()) throw UnknownHostException("empty hostname")
+            val resolved = delegate.lookup(hostname)
+            if (resolved.isEmpty()) throw UnknownHostException("no addresses for $hostname")
+            if (resolved.any { isBlockedAddress(it) }) {
+                throw BlockedAddressException(clean)
+            }
+            return resolved
+        }
+    }
+
+    /** DNS 解析结果命中内网/本机网段时抛出（继承 [UnknownHostException] 以满足 [Dns.lookup] 契约）。 */
+    class BlockedAddressException(val host: String) :
+        UnknownHostException("拒绝访问本机或内网地址：$host")
 }
