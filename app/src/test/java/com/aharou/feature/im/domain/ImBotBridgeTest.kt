@@ -171,20 +171,28 @@ class ImBotBridgeTest {
             )
             until { f.settings.saved == "4" }
             assertEquals(3, f.calls.size)
-            val expectedSenders = listOf("123", "456", "789")
-            val expectedNames = listOf("甲", "乙", "丙")
-            f.calls.forEachIndexed { index, request ->
+            val byBody = f.calls.associateBy { it.bodyText() }
+            assertEquals(setOf("first", "second", "private"), byBody.keys)
+            // 同群聊（chat）内的两条消息严格按入站顺序先后执行；不同聊天（other）并发互不阻塞
+            assertEquals(listOf("first", "second"), f.calls.filter { it.sessionId == "im-qq_napcat-chat" }.map { it.bodyText() })
+            listOf(
+                Triple("first", "123", "甲") to ("chat" to true),
+                Triple("second", "456", "乙") to ("chat" to true),
+                Triple("private", "789", "丙") to ("other" to false),
+            ).forEach { (who, where) ->
+                val (body, senderId, senderName) = who
+                val (chatId, isGroup) = where
+                val request = byBody.getValue(body)
                 assertEquals(request.text, request.modelRequest)
                 val data = messageContext(request.text)
                 assertEquals("qq_napcat", data.getValue("channelId").jsonPrimitive.content)
-                assertEquals(if (index < 2) "chat" else "other", data.getValue("chatId").jsonPrimitive.content)
-                assertEquals(expectedSenders[index], data.getValue("senderId").jsonPrimitive.content)
-                assertEquals(expectedNames[index], data.getValue("senderName").jsonPrimitive.content)
-                assertEquals(if (index < 2) "测试群" else "私聊", data.getValue("chatTitle").jsonPrimitive.content)
-                assertEquals(index < 2, data.getValue("isGroup").jsonPrimitive.boolean)
-                assertEquals(if (index < 2) "im-qq_napcat-chat" else "im-qq_napcat-other", request.sessionId)
+                assertEquals(chatId, data.getValue("chatId").jsonPrimitive.content)
+                assertEquals(senderId, data.getValue("senderId").jsonPrimitive.content)
+                assertEquals(senderName, data.getValue("senderName").jsonPrimitive.content)
+                assertEquals(if (isGroup) "测试群" else "私聊", data.getValue("chatTitle").jsonPrimitive.content)
+                assertEquals(isGroup, data.getValue("isGroup").jsonPrimitive.boolean)
+                assertEquals("im-qq_napcat-$chatId", request.sessionId)
             }
-            assertEquals(listOf("first", "second", "private"), f.calls.map { it.bodyText() })
         } finally { f.stop() }
     }
 
@@ -518,6 +526,35 @@ class ImBotBridgeTest {
             until { f.settings.saved == "2" }
             assertEquals(ImStage.SEND, f.bridge.lastOperationDiagnostic?.stage)
         } finally {
+            f.stop()
+        }
+    }
+
+    @Test fun `different chats execute concurrently without head of line blocking`(): Unit = runBlocking {
+        val f = Fixture(id = "qq_napcat")
+        val firstStarted = CompletableDeferred<Unit>()
+        val releaseFirst = CompletableDeferred<Unit>()
+        f.turn = { request ->
+            if (request.sessionId == "im-qq_napcat-chat") {
+                firstStarted.complete(Unit)
+                releaseFirst.await()
+            }
+        }
+        try {
+            f.start()
+            f.push(
+                message(1, "slow", chat = "chat", group = true, mentioned = true),
+                message(2, "fast", chat = "other")
+            )
+            withTimeout(5_000) { firstStarted.await() }
+            until { f.calls.any { it.bodyText() == "fast" } && f.client.sent.isNotEmpty() }
+            // 第一条还没跑完，游标必须停在连续前缀起点，不越过未完成的 updateId=1
+            assertEquals("1", f.settings.saved)
+            releaseFirst.complete(Unit)
+            until { f.settings.saved == "3" }
+            assertEquals(2, f.calls.size)
+        } finally {
+            releaseFirst.complete(Unit)
             f.stop()
         }
     }

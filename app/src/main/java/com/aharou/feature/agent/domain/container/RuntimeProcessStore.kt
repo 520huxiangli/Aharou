@@ -61,6 +61,13 @@ class RuntimeProcessStore @Inject constructor(
         )
     }
 
+    /** 按已知原生 pid（如 Termux PTY fork 出的子进程）读取 `/proc/<pid>/stat` 启动时钟并登记。 */
+    fun recordPid(pid: Int, command: String) {
+        if (pid <= 0) return
+        val ticks = readProcStartTimeTicks(pid) ?: return
+        record(pid, ticks, command)
+    }
+
     /** 进程已确认终止时清掉它的记录。 */
     @Synchronized
     fun clear(pid: Int) {
@@ -120,5 +127,12 @@ class RuntimeProcessStore @Inject constructor(
     private companion object {
         const val TAG = "RuntimeProcessStore"
         const val MAX_COMMAND_CHARS = 200
+        const val STAT_START_TIME_INDEX = 19
+
+        fun readProcStartTimeTicks(pid: Int): Long? = runCatching {
+            val text = File("/proc/$pid/stat").readText()
+            val close = text.lastIndexOf(')')
+            if (close < 0) null else text.substring(close + 2).split(' ').getOrNull(STAT_START_TIME_INDEX)?.toLongOrNull()
+        }.getOrNull()
     }
 }

@@ -62,11 +62,8 @@ class RemoteSshEngine @Inject constructor(
 
     private companion object {
         const val TAG = "RemoteSshEngine"
-        /** 共享区回拉间隔：0 表示每条远程命令都拉一次。
-         *
-         * 原本定 5 分钟，实测写完信立刻看手机是拿不到的（要等下一个窗口），
-         * 而共享区实际只有几十 KB（大文件不入镜像），每次拉一遍的开销可以忽略。 */
-        const val SHARED_PULL_INTERVAL_MS = 0L
+        /** 共享区回拉短节流窗口：避免连续高频短命令每条都触发两次 SFTP 扫描往返造成卡顿。 */
+        const val SHARED_PULL_INTERVAL_MS = 3_000L
     }
 
     init {
@@ -246,6 +243,8 @@ class RemoteSshEngine @Inject constructor(
             runCatching { session.close() }
             val exitCode = session.exitStatus
             watchdog.cancel()
+            // 命令执行完毕后若已过节流窗口则顺手补拉一次，让命令期间写入远端 ~/shared 的文件及时回到本机
+            maybePullShared()
             if (timedOut.get()) {
                 send(CommandEvent.Line("[命令执行超时：超过 ${effectiveTimeout}ms 已被强制终止]"))
                 send(CommandEvent.Exit(null))
@@ -350,6 +349,7 @@ class RemoteSshEngine @Inject constructor(
         } finally {
             runCatching { session.close() }
         }
+        maybePullShared()
         FileLogger.v(TAG, "命令完成(远程, 退出码 $exitCode，输出 ${output.totalChars} 字符): ${sanitizeCommandForLog(command)}")
         CommandResult(output.build(), exitCode, output.truncated)
     }

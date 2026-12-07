@@ -110,4 +110,21 @@ class BackupRestoreChangesTest {
         assertEquals(permissions, Files.getPosixFilePermissions(target.toPath()))
         assertEquals("old", target.readText())
     }
+
+    @Test
+    fun recoverPendingRollbacksRestoresOriginalAndRemovesStagingDirectory() = runBlocking {
+        val root = temporary.newFolder("app-recover")
+        val existing = File(root, "existing").apply { writeText("original") }
+        val changes = BackupRestoreChanges(File(root, ".backup-restore-crash").apply { mkdirs() })
+        changes.write(existing, "corrupted-half".byteInputStream())
+        val added = File(root, "workspace/sub/added")
+        changes.write(added, "new-file".byteInputStream())
+
+        BackupRestoreChanges.recoverPendingRollbacks(root)
+
+        assertEquals("original", existing.readText())
+        assertFalse(added.exists())
+        assertFalse(File(root, "workspace").exists())
+        assertFalse(changes.directory.exists())
+    }
 }

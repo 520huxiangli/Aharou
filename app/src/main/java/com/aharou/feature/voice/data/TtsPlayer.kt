@@ -68,6 +68,10 @@ internal class TtsPlayer @Inject constructor(
     @Volatile
     private var playbackId = 0L
 
+    /** 当前播放轮次持有的音频焦点令牌；只释放自己这一路的令牌，不影响另一路并发播报。 */
+    @Volatile
+    private var focusToken: Any? = null
+
     /** 是否正在播放。 */
     val isPlaying: Boolean
         get() = player?.isPlaying == true ||
@@ -96,20 +100,20 @@ internal class TtsPlayer @Inject constructor(
                 runCatching { file.delete() }
                 return@withContext false
             }
-        // 播放期持有音频焦点；被别的 App 抢占或输出设备被切走时停掉当前这段
-        audioSession.onInterrupted = { stop() }
-        audioSession.requestFocus()
+        // 播放期持有专属音频焦点令牌；被别的 App 抢占或输出设备被切走时停掉当前这段
+        val token = audioSession.acquireFocus { stop() }
+        focusToken = token
         try {
             val mp = MediaPlayer().apply {
                 setAudioAttributes(playbackAttributes())
                 setDataSource(file.absolutePath)
                 setOnCompletionListener {
-                    finishPlayback(id, file, onCompletion)
+                    finishPlayback(id, file, token, onCompletion)
                 }
                 setOnErrorListener { _, what, extra ->
                     FileLogger.e(TAG, "朗读播放出错 what=$what extra=$extra")
                     // onError 返回 true 时框架不会回调 onCompletion，这里自己收尾并唤醒等待方
-                    finishPlayback(id, file, onCompletion)
+                    finishPlayback(id, file, token, onCompletion)
                     true
                 }
                 prepare()
@@ -121,7 +125,8 @@ internal class TtsPlayer @Inject constructor(
         } catch (e: Exception) {
             FileLogger.e(TAG, "朗读播放失败", e)
             runCatching { file.delete() }
-            audioSession.abandonFocus()
+            if (focusToken === token) focusToken = null
+            audioSession.abandonFocus(token)
             false
         }
     }
@@ -141,8 +146,8 @@ internal class TtsPlayer @Inject constructor(
         stop()
         val id = ++playbackId
         activeStream = stream
-        audioSession.onInterrupted = { stop() }
-        audioSession.requestFocus()
+        val token = audioSession.acquireFocus { stop() }
+        focusToken = token
 
         val channelCount = stream.channelCount.coerceIn(1, 2)
         val channelMask =
@@ -177,7 +182,8 @@ internal class TtsPlayer @Inject constructor(
         if (track == null || track.state != AudioTrack.STATE_INITIALIZED) {
             runCatching { track?.release() }
             closeStream(stream)
-            if (id == playbackId) audioSession.abandonFocus()
+            if (focusToken === token) focusToken = null
+            audioSession.abandonFocus(token)
             return@withContext StreamOutcome(StreamPlayResult.NotStarted)
         }
         this@TtsPlayer.track = track
@@ -246,7 +252,8 @@ internal class TtsPlayer @Inject constructor(
             val cancelled = id != playbackId
             if (cancelled) abortTrack(track) else finishTrack(track)
             closeStream(stream)
-            if (!cancelled) audioSession.abandonFocus()
+            if (focusToken === token) focusToken = null
+            audioSession.abandonFocus(token)
         }
 
         val cancelled = id != playbackId
@@ -272,12 +279,16 @@ internal class TtsPlayer @Inject constructor(
      * 收尾并回调，但只对仍是当前这一轮的播放生效；已被下一段接管的迟到回调直接忽略，
      * 否则会误删新段的文件、误释放新段的 player。
      */
-    private fun finishPlayback(id: Long, file: File, onCompletion: () -> Unit) {
-        if (id != playbackId) return
+    private fun finishPlayback(id: Long, file: File, token: Any, onCompletion: () -> Unit) {
+        if (id != playbackId) {
+            audioSession.abandonFocus(token)
+            return
+        }
         releasePlayer()
         runCatching { file.delete() }
         currentFile = null
-        audioSession.abandonFocus()
+        if (focusToken === token) focusToken = null
+        audioSession.abandonFocus(token)
         onCompletion()
     }
 
@@ -310,7 +321,9 @@ internal class TtsPlayer @Inject constructor(
         currentFile = null
         pendingCompletion?.complete(Unit)
         pendingCompletion = null
-        audioSession.abandonFocus()
+        val token = focusToken
+        focusToken = null
+        audioSession.abandonFocus(token)
     }
 
     private fun closeStream(stream: PcmSpeechStream) {

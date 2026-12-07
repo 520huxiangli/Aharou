@@ -47,6 +47,23 @@ class PluginBackupArchiveService @Inject constructor(
 
     data class Section(val pluginId: String, val directory: String)
 
+    /** 返回当前已启用、声明备份能力且获使用者授权的插件 ID 集合，供默认应用设置导出时自动打包插件区段。 */
+    suspend fun eligibleExportPluginIds(): Set<String> = withContext(Dispatchers.IO) {
+        try {
+            pluginManager.ensureLoaded()
+            val granted = permissionRepository.grants.first().keys
+            pluginManager.plugins.value
+                .filter { it.isActive && it.content.backup != null && it.id in granted }
+                .map { it.id }
+                .toSet()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FileLogger.w(TAG, "枚举可导出插件失败", e)
+            emptySet()
+        }
+    }
+
     /** 让选中的插件写入导出暂存目录；返回需要打包的区段。 */
     suspend fun prepareExport(pluginIds: Set<String>): List<Section> = withContext(Dispatchers.IO) {
         if (pluginIds.isEmpty()) return@withContext emptyList()

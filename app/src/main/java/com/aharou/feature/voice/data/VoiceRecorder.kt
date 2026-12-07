@@ -28,6 +28,8 @@ internal class VoiceRecorder @Inject constructor(
     @param:ApplicationContext private val context: Context,
 ) {
 
+    private val stateLock = Any()
+
     private var record: AudioRecord? = null
     private var worker: Thread? = null
     private var buffer: MutableList<Float>? = null
@@ -59,9 +61,8 @@ internal class VoiceRecorder @Inject constructor(
      *                否则一边播报一边收音时 AI 会听见自己说的话。
      */
     @SuppressLint("MissingPermission")
-    fun start(onChunk: ((FloatArray) -> Unit)? = null, forCall: Boolean = false): RecordStartResult {
+    fun start(onChunk: ((FloatArray) -> Unit)? = null, forCall: Boolean = false): RecordStartResult = synchronized(stateLock) {
         if (recording) return RecordStartResult.Failed
-        chunkListener = onChunk
         if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
         ) {
@@ -92,12 +93,24 @@ internal class VoiceRecorder @Inject constructor(
         // 只有调用方会回读整段录音（onChunk == null）时才累积：流式路径与通话/唤醒是常驻录音，
         // 从不读 stop() 返回值，累积只会随挂机时长无限增长直至 OOM。
         val samples = if (onChunk == null) ArrayList<Float>(SAMPLE_RATE * 8) else null
+        chunkListener = onChunk
         buffer = samples
         recording = true
         record = recorder
         startedAtMs = System.currentTimeMillis()
 
-        recorder.startRecording()
+        try {
+            recorder.startRecording()
+        } catch (e: Exception) {
+            FileLogger.e(TAG, "启动 AudioRecord 失败", e)
+            recording = false
+            chunkListener = null
+            buffer = null
+            record = null
+            releaseAudioEffects()
+            runCatching { recorder.release() }
+            return RecordStartResult.Failed
+        }
         worker = Thread({
             val chunk = ShortArray(bufferBytes / 2)
             try {
@@ -119,10 +132,12 @@ internal class VoiceRecorder @Inject constructor(
                         }
                     }
                     // 流式识别：把同一块 PCM 交给回调（拷贝一份，避免与累积缓冲共享引用）
-                    chunkListener?.let { listener ->
-                        val copy = FloatArray(n)
-                        for (i in 0 until n) copy[i] = chunk[i] / 32768f
-                        listener(copy)
+                    onChunk?.let { listener ->
+                        if (recording) {
+                            val copy = FloatArray(n)
+                            for (i in 0 until n) copy[i] = chunk[i] / 32768f
+                            listener(copy)
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -142,25 +157,26 @@ internal class VoiceRecorder @Inject constructor(
      * @return 归一化到 [-1, 1] 的样本；太短（< [MIN_DURATION_MS]）或全程静音时返回空数组，
      *         调用方据此提示「没听清」而不是把噪声当语音发出去。
      */
-    fun stop(): FloatArray {
+    fun stop(): FloatArray = synchronized(stateLock) {
         val elapsed = System.currentTimeMillis() - startedAtMs
-        FileLogger.i(TAG, "stop() 入口：recording=$recording 缓冲=${buffer?.size ?: 0} 已录=${elapsed}ms")
+        val acc = buffer
+        FileLogger.i(TAG, "stop() 入口：recording=$recording 缓冲=${acc?.size ?: 0} 已录=${elapsed}ms")
         if (!recording) return FloatArray(0)
         recording = false
         chunkListener = null
-        record?.let {
-            runCatching { if (it.recordingState == AudioRecord.RECORDSTATE_RECORDING) it.stop() }
-            runCatching { it.release() }
-        }
+        val targetRecord = record
+        val targetWorker = worker
         record = null
-        worker?.let { runCatching { it.join(500) } }
         worker = null
-        releaseAudioEffects()
-
-        val samples = synchronized(buffer ?: mutableListOf<Float>()) {
-            (buffer ?: mutableListOf<Float>()).toFloatArray()
-        }
         buffer = null
+        targetRecord?.let {
+            runCatching { if (it.recordingState == AudioRecord.RECORDSTATE_RECORDING) it.stop() }
+        }
+        targetWorker?.let { runCatching { it.join(500) } }
+        releaseAudioEffects()
+        targetRecord?.let { runCatching { it.release() } }
+
+        val samples = if (acc != null) synchronized(acc) { acc.toFloatArray() } else FloatArray(0)
 
         val durationMs = samples.size * 1000L / SAMPLE_RATE
         if (durationMs < MIN_DURATION_MS) {
@@ -176,20 +192,24 @@ internal class VoiceRecorder @Inject constructor(
 
     /** 丢弃当前录音，不返回数据（权限被拒 / 用户取消时用）。 */
     fun cancel() {
-        val elapsed = System.currentTimeMillis() - startedAtMs
-        FileLogger.i(TAG, "cancel() 入口：recording=$recording 缓冲=${buffer?.size ?: 0} 已录=${elapsed}ms")
-        if (!recording) return
-        recording = false
-        chunkListener = null
-        record?.let {
-            runCatching { if (it.recordingState == AudioRecord.RECORDSTATE_RECORDING) it.stop() }
-            runCatching { it.release() }
+        synchronized(stateLock) {
+            val elapsed = System.currentTimeMillis() - startedAtMs
+            FileLogger.i(TAG, "cancel() 入口：recording=$recording 缓冲=${buffer?.size ?: 0} 已录=${elapsed}ms")
+            if (!recording) return
+            recording = false
+            chunkListener = null
+            val targetRecord = record
+            val targetWorker = worker
+            record = null
+            worker = null
+            buffer = null
+            targetRecord?.let {
+                runCatching { if (it.recordingState == AudioRecord.RECORDSTATE_RECORDING) it.stop() }
+            }
+            targetWorker?.let { runCatching { it.join(300) } }
+            releaseAudioEffects()
+            targetRecord?.let { runCatching { it.release() } }
         }
-        record = null
-        worker?.let { runCatching { it.join(300) } }
-        worker = null
-        buffer = null
-        releaseAudioEffects()
     }
 
     /**

@@ -71,12 +71,12 @@ import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
 import org.apache.commons.compress.compressors.gzip.GzipCompressorOutputStream
 import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -115,6 +115,7 @@ class BackupManagerImpl @Inject constructor(
 
     private val importStaging = BackupImportStaging(context.cacheDir)
     private val importMutex = Mutex()
+    private val rollbacksRecovered = AtomicBoolean(false)
     private lateinit var restoreChanges: BackupRestoreChanges
     private lateinit var restoreArchiveStore: MessageArchiveStore
 
@@ -123,9 +124,15 @@ class BackupManagerImpl @Inject constructor(
         context = context,
         internalWorkspaces = { backupLocalWorkspaces().filter { it.type == WorkspaceType.INTERNAL } },
         resolveWorkspace = { name, mapping -> resolveWorkspaceForRestore(name, mapping) },
-        writeRestoreFile = { target, bytes -> bytes.inputStream().use { restoreChanges.write(target, it) } },
+        writeRestoreStream = { target, stream -> restoreChanges.write(target, stream) },
         checkRestoreTarget = { restoreChanges.checkTarget(it) }
     )
+
+    private fun ensurePendingRollbacksRecovered() {
+        if (rollbacksRecovered.compareAndSet(false, true)) {
+            BackupRestoreChanges.recoverPendingRollbacks(context.filesDir)
+        }
+    }
 
     private fun currentSchemaVersion(): Int = AgentDatabase.SCHEMA_VERSION
 
@@ -143,8 +150,12 @@ class BackupManagerImpl @Inject constructor(
         pluginIds: Set<String>
     ) {
         withContext(Dispatchers.IO) {
+            ensurePendingRollbacksRecovered()
             val pw = password?.takeIf { it.isNotEmpty() }
-            val sections = pluginArchive.prepareExport(pluginIds)
+            val effectivePlugins = pluginIds.ifEmpty {
+                if (options.appSettings) pluginArchive.eligibleExportPluginIds() else emptySet()
+            }
+            val sections = pluginArchive.prepareExport(effectivePlugins)
             try {
                 if (pw == null) {
                     // 明文备份直连调用方输出流，省掉一次「落临时文件再拷回」的往返。
@@ -170,7 +181,10 @@ class BackupManagerImpl @Inject constructor(
         withContext(Dispatchers.IO) { importStaging.prepare(input, password) }
 
     override suspend fun cleanupStaleStagingFiles() =
-        withContext(Dispatchers.IO) { importStaging.cleanupStale() }
+        withContext(Dispatchers.IO) {
+            ensurePendingRollbacksRecovered()
+            importStaging.cleanupStale()
+        }
 
     override suspend fun exportSession(sessionId: String, output: OutputStream) {
         withContext(Dispatchers.IO) {
@@ -233,14 +247,20 @@ class BackupManagerImpl @Inject constructor(
             FileLogger.i(TAG, "导入备份开始（${if (pw != null) "加密" else "明文"}${if (selectedWorkspaces != null) "，勾选工作区=${selectedWorkspaces.size}个" else "，全量"}，供应商冲突处置=$providerConflict）")
             runCatching {
                 importMutex.withLock {
+                    ensurePendingRollbacksRecovered()
                     val directory = restoreDirectory()
                     val changes = BackupRestoreChanges(directory)
+                    val pluginTracker = PluginRestoreTracker(pluginArchive)
                     var committed = false
                     try {
                         unreadableSecrets.set(0)
+                        val validatedPlugins = HashSet<String>()
                         val plan = openTar(input, pw).use { source ->
-                            BackupRestorePlan.prepare(source, directory, json, ::checkVersion)
+                            BackupRestorePlan.prepare(source, directory, json, ::checkVersion) { pluginId ->
+                                if (validatedPlugins.add(pluginId)) pluginArchive.importTarget(pluginId) != null else true
+                            }
                         }
+                        pluginArchive.cleanupImport(validatedPlugins)
                         restoreChanges = changes
                         restoreArchiveStore = MessageArchiveStore(File(directory, "message-archive"))
                         val importContext = currentCoroutineContext()
@@ -248,7 +268,7 @@ class BackupManagerImpl @Inject constructor(
                             database.withTransaction {
                                 withContext(requireNotNull(importContext[kotlinx.coroutines.Job])) {
                                     val result = TarArchiveInputStream(plan.tarFile.inputStream().buffered()).use { tar ->
-                                        restoreFromTar(tar, selectedWorkspaces, providerConflict)
+                                        restoreFromTar(tar, selectedWorkspaces, providerConflict, pluginTracker)
                                     }
                                     publishRestoredArchives()
                                     restoreSettings.apply(plan.metadata, changes)
@@ -257,12 +277,14 @@ class BackupManagerImpl @Inject constructor(
                                 }
                             }.also { committed = true }
                         }
+                        pluginTracker.finish(stats)
                         runCatching { workspaceRepository.refreshAfterBackupRestore() }
                             .onFailure { FileLogger.w(TAG, "导入已提交，刷新工作区失败", it) }
                         if (plan.metadata.mcpServers.isNotEmpty()) runCatching { mcpManager.reload() }
                             .onFailure { FileLogger.w(TAG, "导入已提交，重载 MCP 失败", it) }
                         stats
                     } catch (failure: Throwable) {
+                        pluginTracker.cleanup()
                         if (!committed) changes.rollback(failure)
                         if (changes.rollbackFailed) FileLogger.e(TAG, "恢复补偿未完成，底稿保留：${directory.path}", failure)
                         throw failure
@@ -556,7 +578,8 @@ class BackupManagerImpl @Inject constructor(
     private suspend fun restoreFromTar(
         tar: TarArchiveInputStream,
         selectedWorkspaces: Set<String>?,
-        providerConflict: ProviderConflictStrategy
+        providerConflict: ProviderConflictStrategy,
+        pluginTracker: PluginRestoreTracker
     ): RestoreStats {
         val restoreMapping = mutableMapOf<String, Workspace>()
         var metadata: BackupMetadata? = null
@@ -609,6 +632,8 @@ class BackupManagerImpl @Inject constructor(
                         stats += memorySection.restoreProjectMemoryEntry(tar, entry, selectedWorkspaces, restoreMapping)
                     } else if (entry.name.startsWith(GLOBAL_MEMORY_PREFIX)) {
                         stats += memorySection.restoreGlobalMemoryEntry(tar, entry)
+                    } else if (entry.name.startsWith(PLUGIN_ARCHIVE_PREFIX)) {
+                        pluginTracker.restoreEntry(tar, entry)
                     }
                 }
             }
@@ -835,59 +860,34 @@ class BackupManagerImpl @Inject constructor(
     // ── Entity ↔ DTO 转换 ──────────────────────────────────────
 
     private fun AIProviderEntity.toDto() = ProviderDto(
-        id = id,
-        name = name,
-        type = type,
+        id = id, name = name, type = type,
         // 导出不再解密：备份包里只留本机密文，否则 tar 中的明文凭据一旦外流即等于全部密钥泄露。
         // 代价是换机恢复时这些密文解不开（Keystore 与设备绑定），导入侧会留空待重填。
-        apiKey = apiKey,
-        baseUrl = baseUrl,
-        defaultModel = defaultModel,
-        models = models,
-        selectedModel = selectedModel,
-        isEnabled = isEnabled,
-        useFullUrl = useFullUrl,
-        useResponseApi = useResponseApi,
-        useResponseWebSocket = useResponseWebSocket,
-        anthropicCacheBreakpoints = anthropicCacheBreakpoints,
-        openaiChatCacheKey = openaiChatCacheKey,
-        dashboardScriptPath = dashboardScriptPath,
-        dashboardRefreshInterval = dashboardRefreshInterval,
-        sortOrder = sortOrder,
-        multiKeyEnabled = multiKeyEnabled,
-        apiKeys = apiKeys,
-        keyRotationStrategy = keyRotationStrategy,
-        keyFailoverThreshold = keyFailoverThreshold,
-        keyCooldownMinutes = keyCooldownMinutes,
-        scriptParams = scriptParams,
-        keySwitchStatusCodes = keySwitchStatusCodes,
-        customIcon = customIcon, maxConcurrentRequests = maxConcurrentRequests
+        apiKey = apiKey, baseUrl = baseUrl, defaultModel = defaultModel, models = models,
+        selectedModel = selectedModel, isEnabled = isEnabled, useFullUrl = useFullUrl,
+        useResponseApi = useResponseApi, useResponseWebSocket = useResponseWebSocket,
+        anthropicCacheBreakpoints = anthropicCacheBreakpoints, openaiChatCacheKey = openaiChatCacheKey,
+        dashboardScriptPath = dashboardScriptPath, dashboardRefreshInterval = dashboardRefreshInterval,
+        sortOrder = sortOrder, multiKeyEnabled = multiKeyEnabled, apiKeys = apiKeys,
+        keyRotationStrategy = keyRotationStrategy, keyFailoverThreshold = keyFailoverThreshold,
+        keyCooldownMinutes = keyCooldownMinutes, scriptParams = scriptParams,
+        keySwitchStatusCodes = keySwitchStatusCodes, customIcon = customIcon,
+        maxConcurrentRequests = maxConcurrentRequests
     )
 
     private fun ProviderDto.toEntity() = AIProviderEntity(
-        id = id,
-        name = name,
-        type = type,
-        apiKey = restoreSecret(apiKey),
-        baseUrl = baseUrl,
-        defaultModel = defaultModel,
-        models = models,
-        selectedModel = selectedModel,
-        isEnabled = isEnabled,
-        useFullUrl = useFullUrl,
-        useResponseApi = useResponseApi, useResponseWebSocket = useResponseWebSocket ?: false,
+        id = id, name = name, type = type, apiKey = restoreSecret(apiKey), baseUrl = baseUrl,
+        defaultModel = defaultModel, models = models, selectedModel = selectedModel,
+        isEnabled = isEnabled, useFullUrl = useFullUrl, useResponseApi = useResponseApi,
+        useResponseWebSocket = useResponseWebSocket ?: false,
         anthropicCacheBreakpoints = anthropicCacheBreakpoints ?: true,
         openaiChatCacheKey = openaiChatCacheKey ?: false,
         dashboardScriptPath = dashboardScriptPath ?: "",
         dashboardRefreshInterval = dashboardRefreshInterval ?: 5,
-        sortOrder = sortOrder ?: 0,
-        multiKeyEnabled = multiKeyEnabled ?: false,
-        apiKeys = restoreSecret(apiKeys),
-        keyRotationStrategy = keyRotationStrategy ?: "SEQUENTIAL",
-        keyFailoverThreshold = keyFailoverThreshold ?: 2,
-        keyCooldownMinutes = keyCooldownMinutes ?: 5,
-        scriptParams = restoreSecret(scriptParams),
-        keySwitchStatusCodes = keySwitchStatusCodes ?: "",
+        sortOrder = sortOrder ?: 0, multiKeyEnabled = multiKeyEnabled ?: false,
+        apiKeys = restoreSecret(apiKeys), keyRotationStrategy = keyRotationStrategy ?: "SEQUENTIAL",
+        keyFailoverThreshold = keyFailoverThreshold ?: 2, keyCooldownMinutes = keyCooldownMinutes ?: 5,
+        scriptParams = restoreSecret(scriptParams), keySwitchStatusCodes = keySwitchStatusCodes ?: "",
         customIcon = customIcon ?: "", maxConcurrentRequests = (maxConcurrentRequests ?: 0).coerceAtLeast(0)
     )
 
@@ -980,21 +980,5 @@ class BackupManagerImpl @Inject constructor(
         const val FILE_TODOS = "todoItems.jsonl"
         const val FILE_LEGACY_SNAPSHOT = "snapshot.json"
         const val WORKSPACE_PREFIX = "workspaces/"
-    }
-}
-
-/** 带内部缓冲的 jsonl 写入器：行缓冲满 64KB 时刷入 tar 流，避免逐行写系统调用。 */
-private class JsonlWriter(private val out: OutputStream) {
-    private val buffer = ByteArrayOutputStream(64 * 1024)
-
-    fun writeLine(line: String) {
-        buffer.write(line.toByteArray(Charsets.UTF_8))
-        buffer.write('\n'.code)
-        if (buffer.size() >= 64 * 1024) flush()
-    }
-
-    fun flush() {
-        buffer.writeTo(out)
-        buffer.reset()
     }
 }
