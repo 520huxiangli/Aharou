@@ -19,6 +19,7 @@ dependencyResolutionManagement {
 rootProject.name = "app"
 
 include(":app")
+include(":core-pure")
 include(":terminal-emulator")
 include(":terminal-view")
 include(":benchmark")

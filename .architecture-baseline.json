@@ -1,16 +1,16 @@
 {
   "//": "棘轮基线：登记既有违规，只许缩减不许新增或上涨。修好一处就从这里删掉对应条目，脚本会在 [WARN] 里提示可清理项。",
   "fileLines": {
-    "app/src/main/java/com/aharou/feature/settings/presentation/SettingsViewModel.kt": 3384,
-    "app/src/main/java/com/aharou/feature/settings/presentation/component/ProviderEditorScreen.kt": 3254,
+    "app/src/main/java/com/aharou/feature/settings/presentation/SettingsViewModel.kt": 2515,
+    "app/src/main/java/com/aharou/feature/settings/presentation/component/ProviderEditorScreen.kt": 1295,
     "app/src/main/java/com/aharou/feature/agent/presentation/AIAgentViewModel.kt": 2422,
-    "app/src/main/java/com/aharou/feature/agent/presentation/component/AIChatPanel.kt": 1901,
-    "app/src/main/java/com/aharou/feature/browser/BrowserUseManager.kt": 1908,
-    "app/src/main/java/com/aharou/feature/settings/presentation/component/SettingsScreen.kt": 1758,
-    "app/src/main/java/com/aharou/feature/agent/domain/workflow/StatefulAgentWorkflow.kt": 1525,
+    "app/src/main/java/com/aharou/feature/agent/presentation/component/AIChatPanel.kt": 1860,
+    "app/src/main/java/com/aharou/feature/browser/BrowserUseManager.kt": 1875,
+    "app/src/main/java/com/aharou/feature/settings/presentation/component/SettingsScreen.kt": 1715,
+    "app/src/main/java/com/aharou/feature/agent/domain/workflow/StatefulAgentWorkflow.kt": 1375,
     "app/src/main/java/com/aharou/MainActivity.kt": 1371,
-    "app/src/main/java/com/aharou/feature/browser/BrowserTabPool.kt": 1283,
-    "app/src/main/java/com/aharou/feature/agent/presentation/component/ChatInputBar.kt": 1403
+    "app/src/main/java/com/aharou/feature/browser/BrowserTabPool.kt": 1280,
+    "app/src/main/java/com/aharou/feature/agent/presentation/component/ChatInputBar.kt": 1345
   },
   "bannedImports": {}
 }

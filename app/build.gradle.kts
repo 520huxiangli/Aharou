@@ -397,6 +397,7 @@ dependencies {
     // Termux 开源终端组件：terminal-emulator 负责 VT100/ANSI 解析与 PTY（自带 native .so），
     // terminal-view 是渲染用的 Android View。经 JitPack 分发（com.github.<user>.<repo> 坐标形式），
     // 避免自行实现终端模拟器。
+    implementation(project(":core-pure"))
     implementation(project(":terminal-emulator"))
     implementation(project(":terminal-view"))
 
@@ -455,8 +456,8 @@ dependencies {
 
     // Testing
     testImplementation("junit:junit:4.13.2")
-    // 迁移测试：MigrationTestHelper + Robolectric（在 JVM 上跑 Room 迁移，需真实 resources）
     testImplementation("androidx.room:room-testing:2.7.1")
+    testImplementation("androidx.sqlite:sqlite-bundled:2.5.0")
     testImplementation("org.robolectric:robolectric:4.15.1")
     testImplementation("androidx.test:core-ktx:1.6.1")
     testImplementation("androidx.test.ext:junit:1.1.5")

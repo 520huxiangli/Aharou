@@ -25,7 +25,7 @@ private const val CRITICAL_FREE_SPACE_MB = 1024L
  * 只有消息为空时才按类型兜底，绝不用 `throwable.toString()` 那种带类名的机器文本
  * 顶上去——那等于把「不知道原因」伪装成「有原因」。
  */
-internal fun initFailureMessage(cause: Throwable, freeSpaceMb: Long): String {
+fun initFailureMessage(cause: Throwable, freeSpaceMb: Long): String {
     val raw = cause.message?.trim().orEmpty()
     val head = when {
         raw.isNotEmpty() -> raw
@@ -49,7 +49,7 @@ internal fun initFailureMessage(cause: Throwable, freeSpaceMb: Long): String {
  *
  * 默认重试，是因为解压本身幂等（有 `.installed` 标记），重试的代价只是时间。
  */
-internal fun isRetryableInitFailure(cause: Throwable): Boolean = when (cause) {
+fun isRetryableInitFailure(cause: Throwable): Boolean = when (cause) {
     is CancellationException -> false
     is OutOfMemoryError -> false
     // verifyRootfsReady 的三种判定（布局缺失 / 启动失败 / 启动超时）都走这里：
@@ -67,7 +67,7 @@ internal fun isRetryableInitFailure(cause: Throwable): Boolean = when (cause) {
  * 取消必须原样抛出——初始化跑在引擎级作用域，调用方（终端页）退出不该中断它，
  * 但真正的取消（进程退出、作用域关闭）仍要生效。
  */
-internal suspend fun retryInit(
+suspend fun retryInit(
     attempts: Int = 2,
     delayMs: Long = 800L,
     shouldRetry: (Throwable) -> Boolean = ::isRetryableInitFailure,

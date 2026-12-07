@@ -65,13 +65,24 @@ def iter_sources(roots):
                     yield os.path.relpath(abs_path, ROOT).replace(os.sep, "/")
 
 
+def resolved_source_roots(policy):
+    """返回 policy.sourceRoots，并兜底补上 core-pure 与遗留 app core/pure 目录。"""
+    roots = list(policy.get("sourceRoots") or [])
+    for extra in ("core-pure/src/main/kotlin", "app/src/main/java/com/aharou/core/pure"):
+        if os.path.isdir(os.path.join(ROOT, extra)) and not any(
+            extra == r or extra.startswith(r.rstrip("/") + "/") for r in roots
+        ):
+            roots.append(extra)
+    return roots
+
+
 def check_banned_imports(policy, baseline, errors, notes):
     rules = _require(policy, "bannedImports", errors, "禁用 import 检查")
     if rules is None:
         return
     baseline_map = baseline.get("bannedImports", {})
     seen = {rule["import"]: set() for rule in rules}
-    for rel in iter_sources(policy.get("sourceRoots", [])):
+    for rel in iter_sources(resolved_source_roots(policy)):
         with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
             text = f.read()
         for rule in rules:
@@ -99,7 +110,7 @@ def check_file_lines(policy, baseline, errors, notes):
         errors.append("architecture-policy.json 的 maxFileLines 必须是正整数（当前 %r）" % (limit,))
         return
     baseline_map = baseline.get("fileLines", {})
-    for rel in iter_sources(policy.get("sourceRoots", [])):
+    for rel in iter_sources(resolved_source_roots(policy)):
         with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
             count = len(f.readlines())
         recorded = baseline_map.get(rel)
@@ -172,7 +183,7 @@ def sync_baseline(policy, baseline):
         print("[FAIL] architecture-policy.json 缺少有效的 maxFileLines，无法同步基线")
         return 1
     file_lines = baseline.setdefault("fileLines", {})
-    for rel in iter_sources(policy.get("sourceRoots", [])):
+    for rel in iter_sources(resolved_source_roots(policy)):
         with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
             count = len(f.readlines())
         if count > limit:
@@ -217,6 +228,22 @@ def check_ratchet(errors, ref="origin/master"):
             errors.append("%s：新增禁用 import 豁免登记（%s）" % (rel, imp))
 
 
+def check_pure_logic(errors):
+    """串联校验 core/pure 下不含 Android 或业务框架依赖。"""
+    script = os.path.join(ROOT, "scripts", "check_pure_logic.py")
+    if not os.path.exists(script):
+        errors.append("缺少 scripts/check_pure_logic.py，无法执行纯逻辑防污染检查")
+        return
+    proc = subprocess.run(
+        [sys.executable, script],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stdout + "\n" + proc.stderr).strip()
+        errors.append("纯逻辑防污染校验失败：\n%s" % detail)
+
+
 def main():
     policy = load_json(POLICY_REL)
     baseline = load_json(BASELINE_REL)
@@ -234,6 +261,7 @@ def main():
         check_file_lines(policy, baseline, errors, notes)
         check_strings_parity(policy, errors)
         check_translation_parity(policy, notes)
+        check_pure_logic(errors)
     for note in notes:
         print("[WARN] %s" % note)
     if errors:
@@ -244,7 +272,7 @@ def main():
     if ratchet_only:
         print("[OK] 架构基线未上涨")
     else:
-        print("[OK] 架构门禁通过：无新增禁用组件、文件行数未越基线、双语 strings 一致")
+        print("[OK] 架构门禁通过：无新增禁用组件、文件行数未越基线、双语 strings 一致、core/pure 纯逻辑无污染")
     return 0
 
 
