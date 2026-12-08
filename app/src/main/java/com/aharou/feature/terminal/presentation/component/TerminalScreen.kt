@@ -124,10 +124,6 @@ fun TerminalScreen(
     val prepareState by viewModel.prepareState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val containerInit by viewModel.containerInit.collectAsStateWithLifecycle()
-    val tabs by viewModel.tabs.collectAsStateWithLifecycle()
-    val activeTabId by viewModel.activeTabId.collectAsStateWithLifecycle()
-    val revision by viewModel.revision.collectAsStateWithLifecycle()
-    val creatingTab by viewModel.creatingTab.collectAsStateWithLifecycle()
     val tabError by viewModel.tabError.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val terminalSettings by viewModel.terminalSettings.collectAsStateWithLifecycle()
@@ -188,48 +184,11 @@ fun TerminalScreen(
                     onAction = { viewModel.prepare() }
                 )
 
-                is TerminalViewModel.PrepareState.Ready -> {
-                    @Suppress("UNUSED_EXPRESSION") revision
-
-                    if (!compactForIme) {
-                        TabBar(
-                            tabs = tabs,
-                            activeTabId = activeTabId,
-                            creating = creatingTab,
-                            onSelect = { viewModel.activate(it) },
-                            onClose = { viewModel.closeTab(it) },
-                            onNew = { viewModel.newTab() }
-                        )
-                    }
-
-                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        val active = tabs.firstOrNull { it.id == activeTabId }
-                        if (active == null) {
-                            StatusView(
-                                loading = creatingTab,
-                                message = stringResource(R.string.terminal_no_open_tabs),
-                                actionLabel = stringResource(R.string.common_new_tab),
-                                onAction = { viewModel.newTab() }
-                            )
-                        } else {
-                            key(active.id) {
-                                TerminalSurface(
-                                    tab = active,
-                                    viewModel = viewModel,
-                                    settings = terminalSettings
-                                )
-                            }
-                        }
-                    }
-
-                    if (activeTabId != null) {
-                        KeyboardAccessoryBar(
-                            viewModel = viewModel,
-                            tabs = tabs,
-                            activeTabId = activeTabId,
-                        )
-                    }
-                }
+                is TerminalViewModel.PrepareState.Ready -> TerminalReadyContent(
+                    viewModel = viewModel,
+                    compactForIme = compactForIme,
+                    terminalSettings = terminalSettings,
+                )
             }
         }
 
@@ -243,6 +202,65 @@ fun TerminalScreen(
                 onChangeFontPath = { viewModel.setFontPath(it) }
             )
         }
+    }
+}
+
+/**
+ * 就绪后的终端主体。
+ *
+ * 单独拆成 Composable 而不是写在 Scaffold 的 content lambda 里：那个 lambda 已捕获大量状态，
+ * 再叠 5 个委托会让 JVM 后端在 release 优化下内联 Column 失败
+ *（Couldn't inline method call，仅 armsolo/x86solo release 复现）。
+ */
+@Composable
+private fun TerminalReadyContent(
+    viewModel: TerminalViewModel,
+    compactForIme: Boolean,
+    terminalSettings: TerminalSettings,
+) {
+    val tabs by viewModel.tabs.collectAsStateWithLifecycle()
+    val activeTabId by viewModel.activeTabId.collectAsStateWithLifecycle()
+    val revision by viewModel.revision.collectAsStateWithLifecycle()
+    val creatingTab by viewModel.creatingTab.collectAsStateWithLifecycle()
+    @Suppress("UNUSED_EXPRESSION") revision
+
+    if (!compactForIme) {
+        TabBar(
+            tabs = tabs,
+            activeTabId = activeTabId,
+            creating = creatingTab,
+            onSelect = { viewModel.activate(it) },
+            onClose = { viewModel.closeTab(it) },
+            onNew = { viewModel.newTab() }
+        )
+    }
+
+    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+        val active = tabs.firstOrNull { it.id == activeTabId }
+        if (active == null) {
+            StatusView(
+                loading = creatingTab,
+                message = stringResource(R.string.terminal_no_open_tabs),
+                actionLabel = stringResource(R.string.common_new_tab),
+                onAction = { viewModel.newTab() }
+            )
+        } else {
+            key(active.id) {
+                TerminalSurface(
+                    tab = active,
+                    viewModel = viewModel,
+                    settings = terminalSettings
+                )
+            }
+        }
+    }
+
+    if (activeTabId != null) {
+        KeyboardAccessoryBar(
+            viewModel = viewModel,
+            tabs = tabs,
+            activeTabId = activeTabId,
+        )
     }
 }
 
