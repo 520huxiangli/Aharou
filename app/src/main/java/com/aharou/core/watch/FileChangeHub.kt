@@ -13,6 +13,8 @@ import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -20,6 +22,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ClosedReceiveChannelException
+import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -105,7 +109,14 @@ class FileChangeHub @Inject constructor(
             FileObserver.MOVED_FROM or FileObserver.CLOSE_WRITE
     }
 
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /**
+     * 后台协程兜底：文件监听只是增量刷新能力，单次失败丢一批事件即可，
+     * 不能让漏网异常冒到进程级未捕获处理器去弹崩溃页。
+     */
+    private val backgroundExceptionHandler = CoroutineExceptionHandler { _, e ->
+        FileLogger.e(TAG, "文件监听后台协程未捕获异常", e)
+    }
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + backgroundExceptionHandler)
 
     /** FileObserver 必须绑定有 Looper 的线程创建与 startWatching，故观察器起停统一走主线程。 */
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -298,6 +309,9 @@ class FileChangeHub @Inject constructor(
         }
 
         fun stop() {
+            // 先关通道再取消作业：让卡在 send/receive 上的合并循环以通道关闭正常退出，
+            // 避免取消收尾时撞上已关闭的通道、把异常冒到默认处理器。
+            batchesChannel.close()
             mergeJob?.cancel()
             mergeJob = null
             pollJob?.cancel()
@@ -306,7 +320,6 @@ class FileChangeHub @Inject constructor(
             attachJob = null
             for (path in myDirs) dirWatches[path]?.unsubscribe(this)
             myDirs.clear()
-            batchesChannel.close()
         }
 
         private fun attachTree() {
@@ -446,6 +459,18 @@ class FileChangeHub @Inject constructor(
         }
 
         private suspend fun mergeLoop() {
+            try {
+                mergeLoopOrThrow()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ClosedSendChannelException) {
+                FileLogger.d(TAG, "订阅收尾时批次通道已关闭，合并循环退出: ${rootDir.absolutePath}")
+            } catch (e: ClosedReceiveChannelException) {
+                FileLogger.d(TAG, "订阅收尾时事件通道已关闭，合并循环退出: ${rootDir.absolutePath}")
+            }
+        }
+
+        private suspend fun mergeLoopOrThrow() {
             while (true) {
                 val first = events.receive()
                 val merged = LinkedHashMap<String, ChangeKind>()

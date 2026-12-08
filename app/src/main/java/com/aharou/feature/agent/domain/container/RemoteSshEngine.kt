@@ -19,6 +19,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -259,6 +260,8 @@ class RemoteSshEngine @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            // 取消时 session.close() 会让阻塞读抛 IO 异常，先确认协程是否已取消，别把取消当普通错误。
+            currentCoroutineContext().ensureActive()
             watchdog.cancel()
             if (timedOut.get()) {
                 send(CommandEvent.Line("[命令执行超时：超过 ${effectiveTimeout}ms 已被强制终止]"))
@@ -302,6 +305,8 @@ class RemoteSshEngine @Inject constructor(
         if (!isContainerInstalled()) return null
         return runCatching { execCaptured(command, projectPath, timeoutMs) }
             .getOrElse {
+                // 取消不是命令失败：吞掉它会让上层把用户停止当普通错误上报。
+                if (it is CancellationException) throw it
                 FileLogger.w(TAG, "远程命令执行失败(连接可能已断): ${sanitizeCommandForLog(command)}", it)
                 null
             }
