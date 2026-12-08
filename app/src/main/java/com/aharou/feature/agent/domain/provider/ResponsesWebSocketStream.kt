@@ -159,7 +159,7 @@ internal suspend fun OpenAIAdapter.streamViaResponsesWebSocket(
     reasoningEffort: String?,
     fastMode: Boolean
 ) {
-    val triedKeys = mutableSetOf(apiKey)
+    val triedKeys = mutableSetOf(currentKeyId())
     var state = prepareResponsesSocketRequest(systemPrompt, messages, tools, reasoningEffort, fastMode)
     val seq = AILogger.logRequest(logSessionId, "OpenAI", model, "WS", responsesWebSocketUrl(), state.request)
     var contentReceived = false

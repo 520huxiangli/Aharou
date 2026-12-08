@@ -50,6 +50,16 @@ class ProviderKeyRotatorTest {
         keyCooldownMinutes = cooldownMinutes
     )
 
+    /** 轮换器按条目身份调度，断言只关心选中了哪条 Key 值。 */
+    private fun ProviderKeyRotator.selected(config: AIProviderConfig, sessionId: String?) =
+        activeKey(config, sessionId)?.value
+
+    private fun ProviderKeyRotator.selectedCurrent(config: AIProviderConfig) =
+        currentKey(config)?.value
+
+    /** 无专属地址的条目身份就是 `值 + 分隔符`。 */
+    private fun keyId(value: String) = ProviderKey(value).id
+
     // ---------- activeKey ----------
 
     /** 单 Key 直接返回，无需任何选择逻辑。 */
@@ -57,7 +67,7 @@ class ProviderKeyRotatorTest {
     fun activeKey_singleKey_returnsIt() {
         val rotator = ProviderKeyRotator()
 
-        assertEquals("key-1", rotator.activeKey(config(), "session-1"))
+        assertEquals("key-1", rotator.selected(config(), "session-1"))
     }
 
     /** 没有任何可用 Key（单 Key 为空、多 Key 未配置）时返回 null。 */
@@ -74,9 +84,9 @@ class ProviderKeyRotatorTest {
         val rotator = ProviderKeyRotator()
         val cfg = multiKeyConfig(keys = listOf("key-a", "key-b"))
 
-        val first = rotator.activeKey(cfg, "session-1")
+        val first = rotator.selected(cfg, "session-1")
         repeat(5) {
-            assertEquals(first, rotator.activeKey(cfg, "session-1"))
+            assertEquals(first, rotator.selected(cfg, "session-1"))
         }
     }
 
@@ -86,9 +96,9 @@ class ProviderKeyRotatorTest {
         val rotator = ProviderKeyRotator()
         val cfg = multiKeyConfig(keys = listOf("key-a", "key-b"))
 
-        assertEquals("key-a", rotator.activeKey(cfg, "session-1"))
-        assertEquals("key-a", rotator.activeKey(cfg, "session-2"))
-        assertEquals("key-a", rotator.activeKey(cfg, "session-3"))
+        assertEquals("key-a", rotator.selected(cfg, "session-1"))
+        assertEquals("key-a", rotator.selected(cfg, "session-2"))
+        assertEquals("key-a", rotator.selected(cfg, "session-3"))
     }
 
     /** 轮询策略：新会话轮流取起始 Key。 */
@@ -100,10 +110,10 @@ class ProviderKeyRotatorTest {
             strategy = KeyRotationStrategy.ROUND_ROBIN
         )
 
-        assertEquals("key-a", rotator.activeKey(cfg, "session-1"))
-        assertEquals("key-b", rotator.activeKey(cfg, "session-2"))
-        assertEquals("key-c", rotator.activeKey(cfg, "session-3"))
-        assertEquals("key-a", rotator.activeKey(cfg, "session-4"))
+        assertEquals("key-a", rotator.selected(cfg, "session-1"))
+        assertEquals("key-b", rotator.selected(cfg, "session-2"))
+        assertEquals("key-c", rotator.selected(cfg, "session-3"))
+        assertEquals("key-a", rotator.selected(cfg, "session-4"))
     }
 
     /** 轮询策略下同一会话仍粘住同一个 Key，不随游标漂移。 */
@@ -115,12 +125,12 @@ class ProviderKeyRotatorTest {
             strategy = KeyRotationStrategy.ROUND_ROBIN
         )
 
-        val first = rotator.activeKey(cfg, "session-1")
+        val first = rotator.selected(cfg, "session-1")
         repeat(3) {
-            assertEquals(first, rotator.activeKey(cfg, "session-1"))
+            assertEquals(first, rotator.selected(cfg, "session-1"))
         }
         // 其它会话不受影响，继续轮转
-        assertEquals("key-b", rotator.activeKey(cfg, "session-2"))
+        assertEquals("key-b", rotator.selected(cfg, "session-2"))
     }
 
     /** sessionId 为 null 时不建绑定：轮询策略每次调用都推进游标。 */
@@ -132,9 +142,9 @@ class ProviderKeyRotatorTest {
             strategy = KeyRotationStrategy.ROUND_ROBIN
         )
 
-        assertEquals("key-a", rotator.activeKey(cfg, null))
-        assertEquals("key-b", rotator.activeKey(cfg, null))
-        assertEquals("key-a", rotator.activeKey(cfg, null))
+        assertEquals("key-a", rotator.selected(cfg, null))
+        assertEquals("key-b", rotator.selected(cfg, null))
+        assertEquals("key-a", rotator.selected(cfg, null))
     }
 
     /** 冷却中的 Key 不被新会话选中。 */
@@ -143,13 +153,13 @@ class ProviderKeyRotatorTest {
         val rotator = ProviderKeyRotator()
         val cfg = multiKeyConfig(keys = listOf("key-a", "key-b"), cooldownMinutes = 60)
 
-        // 先建立配置快照并选中 key-a，随后 key-a 连续失败达阈值进入冷却
-        rotator.activeKey(cfg, "session-1")
-        rotator.reportFailure("provider-1", "session-1", "key-a")
-        rotator.reportFailure("provider-1", "session-1", "key-a")
+        // 先建立配置快照并选中 key-a，随后 key-a 失败切走并进入冷却
+        rotator.selected(cfg, "session-1")
+        rotator.reportFailure("provider-1", "session-1", keyId("key-a"))
+        rotator.reportFailure("provider-1", "session-1", keyId("key-a"))
 
         // 新会话不能再选冷却中的 key-a
-        assertEquals("key-b", rotator.activeKey(cfg, "session-2"))
+        assertEquals("key-b", rotator.selected(cfg, "session-2"))
     }
 
     // ---------- currentKey ----------
@@ -160,9 +170,9 @@ class ProviderKeyRotatorTest {
         val rotator = ProviderKeyRotator()
         val cfg = multiKeyConfig(keys = listOf("key-a", "key-b"))
 
-        rotator.activeKey(cfg, "session-1") // 选中 key-a
+        rotator.selected(cfg, "session-1") // 选中 key-a
 
-        assertEquals("key-a", rotator.currentKey(cfg))
+        assertEquals("key-a", rotator.selectedCurrent(cfg))
     }
 
     /** currentKey 不推进轮询游标：只读调用后第一个新会话仍从原游标位置起步。 */
@@ -175,11 +185,11 @@ class ProviderKeyRotatorTest {
         )
 
         // 只调用 currentKey（不调用 activeKey）
-        rotator.currentKey(cfg)
-        rotator.currentKey(cfg)
+        rotator.selectedCurrent(cfg)
+        rotator.selectedCurrent(cfg)
 
         // 游标未被推进，第一个新会话仍从 key-a 开始
-        assertEquals("key-a", rotator.activeKey(cfg, "session-1"))
+        assertEquals("key-a", rotator.selected(cfg, "session-1"))
     }
 
     /** 冷启动（无任何历史调用）时，currentKey 返回第一个未冷却 Key。 */
@@ -189,7 +199,7 @@ class ProviderKeyRotatorTest {
         val cfg = multiKeyConfig(keys = listOf("key-a", "key-b"))
 
         // currentKey 不依赖 activeKey 建立的配置快照，直接可用
-        assertEquals("key-a", rotator.currentKey(cfg))
+        assertEquals("key-a", rotator.selectedCurrent(cfg))
     }
 
     // ---------- reportFailure ----------
@@ -200,12 +210,12 @@ class ProviderKeyRotatorTest {
         val rotator = ProviderKeyRotator()
         val cfg = multiKeyConfig(keys = listOf("key-a", "key-b"))
 
-        rotator.activeKey(cfg, "session-1") // 建立配置快照
+        rotator.selected(cfg, "session-1") // 建立配置快照
 
-        val switched = rotator.reportFailure("provider-1", "session-1", "key-a")
+        val switched = rotator.reportFailure("provider-1", "session-1", keyId("key-a"))
 
         assertNotNull(switched)
-        assertEquals("key-b", switched!!.newKey)
+        assertEquals("key-b", switched!!.newEntry.value)
         assertEquals(2, switched.newIndex)
         assertEquals(2, switched.total)
     }
@@ -216,25 +226,24 @@ class ProviderKeyRotatorTest {
         val rotator = ProviderKeyRotator()
         val cfg = multiKeyConfig(keys = listOf("key-a", "key-b"))
 
-        rotator.activeKey(cfg, "session-1") // key-a
+        rotator.selected(cfg, "session-1") // key-a
 
-        val switched = rotator.reportFailure("provider-1", "session-1", "key-a")
+        val switched = rotator.reportFailure("provider-1", "session-1", keyId("key-a"))
 
         assertNotNull(switched)
-        assertEquals("key-b", switched!!.newKey)
+        assertEquals("key-b", switched!!.newEntry.value)
         assertEquals(2, switched.newIndex)
         assertEquals(2, switched.total)
         // 会话重绑到新 Key
-        assertEquals("key-b", rotator.activeKey(cfg, "session-1"))
+        assertEquals("key-b", rotator.selected(cfg, "session-1"))
     }
 
     /** 从未建立配置快照（没调用过 activeKey）时直接返回 null。 */
     @Test
     fun reportFailure_withoutPriorSetup_returnsNull() {
         val rotator = ProviderKeyRotator()
-        val cfg = multiKeyConfig(keys = listOf("key-a", "key-b"))
 
-        assertNull(rotator.reportFailure("provider-1", "session-1", "key-a"))
+        assertNull(rotator.reportFailure("provider-1", "session-1", keyId("key-a")))
     }
 
     /** 单 Key 配置无可切换目标：返回 null。 */
@@ -243,10 +252,10 @@ class ProviderKeyRotatorTest {
         val rotator = ProviderKeyRotator()
         val cfg = config()
 
-        rotator.activeKey(cfg, "session-1")
+        rotator.selected(cfg, "session-1")
 
-        assertNull(rotator.reportFailure("provider-1", "session-1", "key-1"))
-        assertNull(rotator.reportFailure("provider-1", "session-1", "key-1"))
+        assertNull(rotator.reportFailure("provider-1", "session-1", keyId("key-1")))
+        assertNull(rotator.reportFailure("provider-1", "session-1", keyId("key-1")))
     }
 
     /** 上报不属于该 provider 的 Key：返回 null。 */
@@ -255,9 +264,9 @@ class ProviderKeyRotatorTest {
         val rotator = ProviderKeyRotator()
         val cfg = multiKeyConfig(keys = listOf("key-a", "key-b"))
 
-        rotator.activeKey(cfg, "session-1")
+        rotator.selected(cfg, "session-1")
 
-        assertNull(rotator.reportFailure("provider-1", "session-1", "key-unknown"))
+        assertNull(rotator.reportFailure("provider-1", "session-1", keyId("key-unknown")))
     }
 
     /** 失败切换后，原 Key 进入冷却（冷却时长非零时）。 */
@@ -266,12 +275,12 @@ class ProviderKeyRotatorTest {
         val rotator = ProviderKeyRotator()
         val cfg = multiKeyConfig(keys = listOf("key-a", "key-b"), cooldownMinutes = 60)
 
-        rotator.activeKey(cfg, "session-1") // key-a
-        rotator.reportFailure("provider-1", "session-1", "key-a")
-        rotator.reportFailure("provider-1", "session-1", "key-a")
+        rotator.selected(cfg, "session-1") // key-a
+        rotator.reportFailure("provider-1", "session-1", keyId("key-a"))
+        rotator.reportFailure("provider-1", "session-1", keyId("key-a"))
 
         // key-a 冷却中，新会话不再选它
-        assertEquals("key-b", rotator.activeKey(cfg, "session-2"))
+        assertEquals("key-b", rotator.selected(cfg, "session-2"))
     }
 
     /** 冷却时长为 0 表示不冷却：切换后原 Key 仍可被新会话选中。 */
@@ -280,12 +289,12 @@ class ProviderKeyRotatorTest {
         val rotator = ProviderKeyRotator()
         val cfg = multiKeyConfig(keys = listOf("key-a", "key-b"), cooldownMinutes = 0)
 
-        rotator.activeKey(cfg, "s1") // key-a
-        rotator.reportFailure("provider-1", "s1", "key-a")
-        rotator.reportFailure("provider-1", "s1", "key-a")
+        rotator.selected(cfg, "s1") // key-a
+        rotator.reportFailure("provider-1", "s1", keyId("key-a"))
+        rotator.reportFailure("provider-1", "s1", keyId("key-a"))
 
         // 无冷却，key-a 重新可用；顺序策略下新会话从第一个未冷却 Key 开始
-        assertEquals("key-a", rotator.activeKey(cfg, "s2"))
+        assertEquals("key-a", rotator.selected(cfg, "s2"))
     }
 
     /** 轮询策略下失败切换同样生效，且切换会继续推进轮询游标。 */
@@ -297,13 +306,13 @@ class ProviderKeyRotatorTest {
             strategy = KeyRotationStrategy.ROUND_ROBIN
         )
 
-        rotator.activeKey(cfg, "s1") // key-a（游标 0→1）
-        val switched = rotator.reportFailure("provider-1", "s1", "key-a")
+        rotator.selected(cfg, "s1") // key-a（游标 0→1）
+        val switched = rotator.reportFailure("provider-1", "s1", keyId("key-a"))
 
         // 游标=1：候选 [b,c,a]，避开 key-a → key-b
-        assertEquals("key-b", switched!!.newKey)
+        assertEquals("key-b", switched!!.newEntry.value)
         // 游标被推进（1→2），下一个新会话从 key-c 起步
-        assertEquals("key-c", rotator.activeKey(cfg, "s2"))
+        assertEquals("key-c", rotator.selected(cfg, "s2"))
     }
 
     /** 已试过的 Key 不再重复返回；候选全部试完时返回 null。 */
@@ -312,9 +321,10 @@ class ProviderKeyRotatorTest {
         val rotator = ProviderKeyRotator()
         val cfg = multiKeyConfig(keys = listOf("key-a", "key-b", "key-c"))
 
-        rotator.activeKey(cfg, "session-1")
+        rotator.selected(cfg, "session-1")
         val switched = rotator.reportFailure(
-            "provider-1", "session-1", "key-c", setOf("key-a", "key-b", "key-c")
+            "provider-1", "session-1", keyId("key-c"),
+            setOf(keyId("key-a"), keyId("key-b"), keyId("key-c"))
         )
 
         assertNull(switched)
@@ -326,12 +336,12 @@ class ProviderKeyRotatorTest {
         val rotator = ProviderKeyRotator()
         val cfg = multiKeyConfig(keys = listOf("key-a", "key-b"), cooldownMinutes = 60)
 
-        rotator.activeKey(cfg, "s1") // key-a
-        rotator.reportFailure("provider-1", "s1", "key-a") // 切到 key-b，key-a 冷却
+        rotator.selected(cfg, "s1") // key-a
+        rotator.reportFailure("provider-1", "s1", keyId("key-a")) // 切到 key-b，key-a 冷却
 
         // key-b 是最后一个可用候选：返回 null 且不冷却它
-        assertNull(rotator.reportFailure("provider-1", "s1", "key-b"))
-        assertEquals("key-b", rotator.activeKey(cfg, "s2"))
+        assertNull(rotator.reportFailure("provider-1", "s1", keyId("key-b")))
+        assertEquals("key-b", rotator.selected(cfg, "s2"))
     }
 
     // ---------- 加权轮询 ----------
@@ -348,7 +358,7 @@ class ProviderKeyRotatorTest {
 
         val counts = mutableMapOf<String, Int>()
         repeat(40) { i ->
-            val key = rotator.activeKey(cfg, "session-$i")!!
+            val key = rotator.selected(cfg, "session-$i")!!
             counts[key] = (counts[key] ?: 0) + 1
         }
 
@@ -367,7 +377,7 @@ class ProviderKeyRotatorTest {
         )
 
         repeat(5) { i ->
-            assertEquals("key-b", rotator.activeKey(cfg, "session-$i"))
+            assertEquals("key-b", rotator.selected(cfg, "session-$i"))
         }
     }
 

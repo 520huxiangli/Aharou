@@ -350,7 +350,8 @@ class ViewImageTool @Inject constructor(
             }
         }
         provider.apiKey = config.firstUsableApiKey
-        provider.baseUrl = config.baseUrlForKey(provider.apiKey)
+        provider.keyEntry = config.effectiveApiKeys.firstOrNull { it.value == provider.apiKey }
+        provider.baseUrl = provider.keyEntry?.let { config.baseUrlForEntry(it) } ?: config.baseUrlForKey(provider.apiKey)
         provider.model = config.effectiveModel
         provider.useFullUrl = config.useFullUrl
         provider.useResponseApi = config.useResponseApi

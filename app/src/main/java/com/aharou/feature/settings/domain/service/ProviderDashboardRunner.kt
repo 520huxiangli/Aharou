@@ -746,15 +746,17 @@ class ProviderDashboardRunner @Inject constructor(
     private fun buildEnvPrefix(provider: AIProviderConfig, context: DashboardContext? = null): String {
         val effectiveModel = context?.model?.ifBlank { null }
             ?: provider.selectedModel.ifBlank { provider.defaultModel }
-        // 多 Key 模式下查当前活动的 Key，否则面板会报一个已被切走的 Key 的余额。
-        val effectiveApiKey = keyRotator.currentKey(provider) ?: provider.apiKey
+        // 多 Key 模式下查当前活动的条目，否则面板会报一个已被切走的 Key 的余额。
+        val effectiveEntry = keyRotator.currentKey(provider)
+        val effectiveApiKey = effectiveEntry?.value ?: provider.apiKey
+        val effectiveBaseUrl = effectiveEntry?.let { provider.baseUrlForEntry(it) } ?: provider.baseUrl
 
         val envs = mutableListOf(
             "AICODE_PROVIDER_ID=${shellQuote(provider.id)}",
             "AICODE_PROVIDER_NAME=${shellQuote(provider.name)}",
             "AICODE_PROVIDER_TYPE=${shellQuote(provider.type.name)}",
             "AICODE_PROVIDER_API_KEY=${shellQuote(effectiveApiKey)}",
-            "AICODE_PROVIDER_BASE_URL=${shellQuote(provider.baseUrl)}",
+            "AICODE_PROVIDER_BASE_URL=${shellQuote(effectiveBaseUrl)}",
             "AICODE_PROVIDER_DEFAULT_MODEL=${shellQuote(provider.defaultModel)}",
             "AICODE_PROVIDER_SELECTED_MODEL=${shellQuote(provider.selectedModel)}",
             "AICODE_MODEL=${shellQuote(effectiveModel)}"

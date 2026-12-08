@@ -1,7 +1,9 @@
 package com.aharou.feature.agent.domain.shizuku
 
 import android.os.Bundle
-import com.aharou.feature.agent.domain.container.BoundedOutput
+import android.os.ParcelFileDescriptor
+import java.io.File
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /**
@@ -23,28 +25,29 @@ class ShizukuShellService : IShizukuShellService.Stub() {
         val result = Bundle()
         var process: Process? = null
         try {
-            process = ProcessBuilder("sh", "-c", command)
+            val target = createOutputFile()
+            val running = ProcessBuilder("sh", "-c", command)
                 .redirectErrorStream(true)
                 .start()
+            process = running
             // 输出读取与等待结束必须并行：管道写满会阻塞子进程，先 waitFor 再读会死锁。
-            // 同时限幅：Binder 事务缓冲上限 1MB，超大输出直接回传会抛 TransactionTooLargeException。
-            val output = BoundedOutput()
+            // 输出落盘后只回传 FD：Binder 事务缓冲上限 1MB，直接放进 Bundle 只能截断输出。
             val reader = Thread {
                 runCatching {
-                    process.inputStream.bufferedReader().useLines { lines ->
-                        lines.forEach { line ->
-                            output.append(line)
-                            output.append("\n")
-                        }
+                    target.outputStream().buffered().use { output ->
+                        running.inputStream.use { input -> input.copyTo(output, BUFFER_SIZE) }
                     }
                 }
             }
             reader.start()
-            val finished = process.waitFor(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
-            if (!finished) process.destroyForcibly()
+            val finished = running.waitFor(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+            if (!finished) running.destroyForcibly()
             reader.join(READER_JOIN_TIMEOUT_MS)
-            result.putString(KEY_OUTPUT, output.build())
-            result.putInt(KEY_EXIT_CODE, if (finished) process.exitValue() else EXIT_TIMEOUT)
+            result.putParcelable(
+                KEY_OUTPUT_FD,
+                ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY)
+            )
+            result.putInt(KEY_EXIT_CODE, if (finished) running.exitValue() else EXIT_TIMEOUT)
         } catch (e: Exception) {
             result.putString(KEY_OUTPUT, e.message ?: "执行失败")
             result.putInt(KEY_EXIT_CODE, EXIT_FAILURE)
@@ -54,8 +57,19 @@ class ShizukuShellService : IShizukuShellService.Stub() {
         return result
     }
 
+    private fun createOutputFile(): File {
+        val dir = TEMP_DIRS.map(::File).firstOrNull { it.isDirectory && it.canWrite() }
+            ?: throw IOException("没有可写的临时目录")
+        // 客户端读完只关 FD，拿不到路径来删；顺便清掉自己一天前的残留。
+        val now = System.currentTimeMillis()
+        dir.listFiles { file -> file.name.startsWith(FILE_PREFIX) && now - file.lastModified() > STALE_MS }
+            ?.forEach { it.delete() }
+        return File.createTempFile(FILE_PREFIX, ".out", dir)
+    }
+
     companion object {
         const val KEY_OUTPUT = "output"
+        const val KEY_OUTPUT_FD = "outputFd"
         const val KEY_EXIT_CODE = "exitCode"
 
         /** 命令超时（进程被强杀）时的退出码。 */
@@ -65,5 +79,13 @@ class ShizukuShellService : IShizukuShellService.Stub() {
         const val EXIT_FAILURE = -1
 
         private const val READER_JOIN_TIMEOUT_MS = 2_000L
+        private const val BUFFER_SIZE = 64 * 1024
+        private const val FILE_PREFIX = "aharou-shizuku-"
+        private const val STALE_MS = 24 * 60 * 60 * 1000L
+
+        private val TEMP_DIRS = listOf(
+            System.getProperty("java.io.tmpdir").orEmpty(),
+            "/data/local/tmp"
+        ).filter { it.isNotEmpty() }
     }
 }

@@ -44,8 +44,10 @@ class ProviderInstanceFactory @Inject constructor(
         }
         // 多 Key 由轮换器决定本次用哪个（同一作用域内粘住）；无 Key 供应商（免鉴权本地网关等）置空照发。
         val activeKeys = config.effectiveApiKeys
-        provider.apiKey = keyRotator.activeKey(config, scopeId)
+        val activeEntry = keyRotator.activeKey(config, scopeId)
+        provider.apiKey = activeEntry?.value
             ?: if (activeKeys.isEmpty()) "" else throw IllegalStateException("「${config.name}」的 Key 均在冷却中，请稍后重试")
+        provider.keyEntry = activeEntry
         // 只有真正的多 Key 才需要自动切换：单 Key 冷却后没有可切换目标，只会把用户锁死一段时间。
         val keySwitcher: (suspend (Throwable, String, Set<String>) -> KeySwitchOutcome?)? =
             if (activeKeys.size > 1) {
@@ -66,14 +68,20 @@ class ProviderInstanceFactory @Inject constructor(
                                 e
                             )
                         }
-                        KeySwitchOutcome(switched.newKey, switched.newIndex, switched.total, config.baseUrlForKey(switched.newKey))
+                        KeySwitchOutcome(
+                            newKey = switched.newEntry.value,
+                            newIndex = switched.newIndex,
+                            total = switched.total,
+                            newBaseUrl = config.baseUrlForEntry(switched.newEntry),
+                            newEntry = switched.newEntry
+                        )
                     }
                 }
             } else {
                 null
             }
         provider.keySwitcher = keySwitcher
-        provider.baseUrl = config.baseUrlForKey(provider.apiKey)
+        provider.baseUrl = activeEntry?.let { config.baseUrlForEntry(it) } ?: config.baseUrlForKey(provider.apiKey)
         // 声明式中间件：模型映射只改真正发出去的模型名，UI/会话仍显示用户选的原名。
         provider.model = applyProviderMiddleware(
             config.requestMiddleware, config.id, config.type.name, config.effectiveModel, ""

@@ -80,6 +80,7 @@ import com.aharou.feature.agent.domain.provider.isKeySwitchFailure
 import com.aharou.feature.agent.domain.provider.isQuotaExhausted
 import com.aharou.feature.settings.domain.model.ProviderType
 import com.aharou.feature.settings.domain.model.ModelContextPolicy
+import com.aharou.feature.settings.domain.model.ModelMetadata
 import com.aharou.feature.agent.domain.provider.StreamApiException
 import com.aharou.feature.settings.domain.repository.AIProviderRepository
 import com.aharou.feature.workspace.domain.FileAccessProvider
@@ -468,6 +469,7 @@ class StatefulAgentWorkflow @Inject constructor(
                                 aiProvider = aiProvider,
                                 ownedProviders = ownedProviders,
                                 inputBudget = inputBudget,
+                                modelMetadata = metadata,
                                 budget = llmBudget,
                                 actionQueue = actionQueue,
                                 emit = emit,
@@ -551,6 +553,7 @@ class StatefulAgentWorkflow @Inject constructor(
         aiProvider: AIProvider,
         ownedProviders: MutableSet<AIProvider>,
         inputBudget: Int,
+        modelMetadata: ModelMetadata,
         budget: LlmCallBudgetState,
         actionQueue: ArrayDeque<AgentAction>,
         emit: suspend (AgentEvent) -> Unit,
@@ -680,6 +683,13 @@ class StatefulAgentWorkflow @Inject constructor(
             var samplingLoopCut = false
             var userInterruptCut = false
             callId = telemetry.llmRequest(providerInUse.providerId, providerInUse.model, messagesToSend.size, promptTools.size, predictedInput)
+            if (providerInUse is AnthropicAdapter) {
+                // 部分 Messages 端点会在生成前校验「输入 + max_tokens」总和不超上下文窗口，
+                // 输入越接近上限越容易 400；按本次剩余窗口收窄输出上限，每次请求重算。
+                val contextWindow = modelMetadata.contextTokens.takeIf { it > 0 } ?: ModelContextPolicy.DEFAULT_CONTEXT_TOKENS
+                val remaining = (contextWindow - predictedInput).coerceAtLeast(1)
+                providerInUse.maxOutputTokens = minOf(ModelContextPolicy.outputReserveTokens(modelMetadata), remaining)
+            }
             providerInUse.completeStream(requestSystemPrompt, messagesToSend, promptTools, currentContext.reasoningEffort, fastMode = currentContext.fastMode)
                 .takeWhile { !samplingLoopCut && !userInterruptCut }
                 .collect { chunk ->
@@ -814,7 +824,7 @@ class StatefulAgentWorkflow @Inject constructor(
                     if (target != null) {
                         val fb = createStandaloneProvider(target, currentContext.sessionId).also { ownedProviders.add(it) }
                         return executeLlmEffect(state, currentContext, currentTools, systemPrompt, fb,
-                            ownedProviders, inputBudget, budget, actionQueue, emit, telemetry)
+                            ownedProviders, inputBudget, modelMetadata, budget, actionQueue, emit, telemetry)
                     }
                 }
             }

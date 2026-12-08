@@ -5,6 +5,7 @@ import com.aharou.feature.agent.domain.model.AgentImage
 import com.aharou.feature.agent.domain.model.AgentMessage
 import com.aharou.feature.agent.domain.tool.AgentTool
 import com.aharou.feature.agent.domain.tool.ToolCall
+import com.aharou.feature.settings.domain.model.ProviderKey
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
@@ -102,7 +103,8 @@ data class KeySwitchOutcome(
     val newKey: String,
     val newIndex: Int,
     val total: Int,
-    val newBaseUrl: String? = null
+    val newBaseUrl: String? = null,
+    val newEntry: ProviderKey? = null
 )
 
 /**
@@ -261,6 +263,16 @@ internal class ToolArgProgressSampler {
 
 interface AIProvider {
     var apiKey: String
+
+    /**
+     * 当前使用的 Key 条目。同一个 Key 值可配多条（不同地址），轮换、排除集与地址都必须按条目走；
+     * 为 null 时退回「只有 [apiKey]」的单 Key 行为。
+     */
+    var keyEntry: ProviderKey?
+
+    /** 本次请求的 Key 身份：优先条目 id，未装配时退回 Key 值。 */
+    fun currentKeyId(): String = keyEntry?.id ?: apiKey
+
     var baseUrl: String
     var useFullUrl: Boolean
 
@@ -474,11 +486,12 @@ fun fixedTemperature(modelId: String): Float? {
  */
 suspend fun AIProvider.switchKeyOnFailure(error: Throwable, triedKeys: MutableSet<String>): KeySwitchOutcome? {
     val switcher = keySwitcher ?: return null
-    val outcome = switcher(error, apiKey, triedKeys) ?: return null
+    val outcome = switcher(error, currentKeyId(), triedKeys) ?: return null
     apiKey = outcome.newKey
+    outcome.newEntry?.let { keyEntry = it }
     // 换 Key 同时换地址：一条 Key 走官方、一条走中转时，只换鉴权头会把请求发错家。
     outcome.newBaseUrl?.let { baseUrl = it }
-    triedKeys += outcome.newKey
+    triedKeys += outcome.newEntry?.id ?: outcome.newKey
     return outcome
 }
 

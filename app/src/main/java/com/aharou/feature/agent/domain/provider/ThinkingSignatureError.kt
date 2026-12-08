@@ -1,5 +1,6 @@
 package com.aharou.feature.agent.domain.provider
 
+import com.aharou.core.util.UpstreamErrorBodyCarrier
 import retrofit2.HttpException
 import java.io.IOException
 
@@ -48,8 +49,23 @@ internal fun thinkingSignatureError(body: String, sourceIds: List<String>): Thin
  * `IllegalStateException: Can't overwrite cause`，等于恢复路径自己先崩。
  */
 internal fun Throwable.asThinkingSignatureInvalid(sourceIds: List<String> = emptyList()): ThinkingSignatureInvalidException? {
-    if (this !is HttpException || code() != 400) return null
-    val body = extractRawErrorBody() ?: return null
+    // 适配器在抛出前会用 enrichWithHttpErrorBody 把 HttpException 包成 EnrichedHttpException
+    //（继承 IllegalStateException，原始异常挂在 cause 上），只认最外层类型会让签名 400 的
+    // 自动清理在真实链路上永远不触发，因此沿 cause 链找状态码与错误体。
+    val chain = generateSequence(this) { it.cause }.toList()
+    val status = chain.firstNotNullOfOrNull { error ->
+        when (error) {
+            is HttpException -> error.code()
+            is EnrichedHttpException -> error.statusCode
+            else -> null
+        }
+    } ?: return null
+    if (status != 400) return null
+    // errorBody 只能读一次，enrich 阶段已消费过；优先取载体里保存的原文。
+    val body = chain.firstNotNullOfOrNull { error ->
+        (error as? UpstreamErrorBodyCarrier)?.upstreamErrorBody?.takeIf { it.isNotBlank() }
+            ?: (error as? HttpException)?.extractRawErrorBody()
+    } ?: return null
     val parsed = thinkingSignatureError(body, sourceIds) ?: return null
     return ThinkingSignatureInvalidException(
         fromMessageId = parsed.fromMessageId,

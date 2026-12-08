@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.os.ParcelFileDescriptor
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
@@ -268,9 +269,21 @@ class ShizukuManager @Inject constructor(
             exitCode = ShizukuShellService.EXIT_TIMEOUT
         )
         return ShizukuCommandResult(
-            output = bundle.getString(ShizukuShellService.KEY_OUTPUT).orEmpty(),
+            output = readOutput(bundle),
             exitCode = bundle.getInt(ShizukuShellService.KEY_EXIT_CODE, ShizukuShellService.EXIT_FAILURE)
         )
+    }
+
+    /** 命令输出经 FD 回传（完整输出）；异常路径只有短字符串。 */
+    private fun readOutput(bundle: android.os.Bundle): String {
+        @Suppress("DEPRECATION")
+        val descriptor = bundle.getParcelable<ParcelFileDescriptor>(ShizukuShellService.KEY_OUTPUT_FD)
+        if (descriptor != null) {
+            return ParcelFileDescriptor.AutoCloseInputStream(descriptor)
+                .bufferedReader()
+                .use { it.readText() }
+        }
+        return bundle.getString(ShizukuShellService.KEY_OUTPUT).orEmpty()
     }
 
     /** 幂等绑定 UserService，返回可用的 AIDL 代理。超时后重试一次再报错。 */

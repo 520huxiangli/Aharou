@@ -185,10 +185,13 @@ class GenerateImageTool @Inject constructor(
         return@withContext try {
             val provider = resolveImageGenProvider()
             lastProviderId = provider.id
-            activeApiKey = keyRotator.activeKey(provider, context.sessionId) ?: provider.firstUsableApiKey
+            val activeEntry = keyRotator.activeKey(provider, context.sessionId)
+            activeApiKey = activeEntry?.value ?: provider.firstUsableApiKey
             // 多 Key 各自可带地址：把当前 Key 的地址烘进副本，主通道与回退通道共用同一份，
             // 不改 generate(...) 签名，避免牵连所有调用点与测试。
-            val keyedProvider = provider.copy(baseUrl = provider.baseUrlForKey(activeApiKey))
+            val keyedProvider = provider.copy(
+                baseUrl = activeEntry?.let { provider.baseUrlForEntry(it) } ?: provider.baseUrlForKey(activeApiKey)
+            )
             val model = provider.effectiveModel
             // Gemini 官方图像模型走 Interactions 协议（v1beta/interactions），OpenAI 的
             // /v1/images/generations 端点打不通；设了 Gemini 生图模型时切独立通道，

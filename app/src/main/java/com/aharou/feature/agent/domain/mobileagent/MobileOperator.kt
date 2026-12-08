@@ -470,8 +470,10 @@ class MobileOperator @Inject constructor(
             ProviderType.GEMINI -> GeminiAdapter(geminiApi)
             else -> OpenAIAdapter(openAIApi).also { it.chatCacheKeyEnabled = config.openaiChatCacheKey }
         }
-        provider.apiKey = providerKeyRotator.activeKey(config, sessionId) ?: return null
-        provider.baseUrl = config.baseUrl
+        val activeEntry = providerKeyRotator.activeKey(config, sessionId) ?: return null
+        provider.apiKey = activeEntry.value
+        provider.keyEntry = activeEntry
+        provider.baseUrl = config.baseUrlForEntry(activeEntry)
         provider.model = config.effectiveModel
         provider.useFullUrl = config.useFullUrl
         provider.useResponseApi = config.useResponseApi

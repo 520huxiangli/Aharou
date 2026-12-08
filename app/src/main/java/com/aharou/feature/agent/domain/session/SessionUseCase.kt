@@ -14,8 +14,12 @@ import com.aharou.feature.agent.presentation.MessageRole
 import dagger.Lazy
 import java.util.ArrayDeque
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 
 @Singleton
 class SessionUseCase private constructor(
@@ -101,6 +105,18 @@ class SessionUseCase private constructor(
         private const val ORPHAN_CHECKPOINT_RETENTION_MS = 7L * 24 * 60 * 60 * 1000
     }
 
+    /**
+     * 新建会话信号：`upsertSession` 确认是首次落库后发一次，插件侧据此派发 `chat.session.created`。
+     *
+     * 每轮新建也都会触发「会话切换」，但与 selected 不同：这里同一 sessionId 只发一次。
+     * 会话被删除时同步移出 [createdSessionIds]，IM 这类固定 id 的会话删后重建才能重新触发。
+     */
+    private val _createdSessions = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val createdSessions: SharedFlow<String> = _createdSessions.asSharedFlow()
+
+    /** 已经发过 created 的会话 id；upsert 可能来自 IO 线程，用并发集合。 */
+    private val createdSessionIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
     /** 冷启动收尾：上次进程被杀时若有工具正在执行，其占位行会永久显示「执行中」；同时定期回收已撤销压缩大快照与孤儿检查点。 */
     suspend fun initColdStartCleanup() {
         runCatching {
@@ -167,6 +183,7 @@ class SessionUseCase private constructor(
         targetIds.chunked(SQL_ID_CHUNK).forEach { chunk ->
             if (chunk.size == 1) chatSessionDao.delete(chunk[0]) else chatSessionDao.deleteByIds(chunk)
         }
+        createdSessionIds.removeAll(targetIds.toSet())
         return targetIds
     }
 
@@ -182,6 +199,7 @@ class SessionUseCase private constructor(
         extraDescendantIds.chunked(SQL_ID_CHUNK).forEach { chunk ->
             chatSessionDao.deleteByIds(chunk)
         }
+        createdSessionIds.removeAll(allSessionIds.toSet())
         return allSessionIds.size
     }
 
@@ -300,7 +318,12 @@ class SessionUseCase private constructor(
     }
 
     suspend fun upsertSession(entity: ChatSessionEntity) {
+        // 所有调用点都是首次落库，但先查一次主键，避免将来有更新型 upsert 被误报成新建。
+        val alreadyExists = chatSessionDao.getById(entity.id) != null
         chatSessionDao.upsert(entity)
+        if (!alreadyExists && createdSessionIds.add(entity.id)) {
+            _createdSessions.tryEmit(entity.id)
+        }
     }
 
     suspend fun updateTitle(sessionId: String, title: String) {

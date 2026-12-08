@@ -84,8 +84,12 @@ data class AIProviderConfig(
      * 单条坏地址只应该影响它自己那条 Key，不能让整个 provider 报错；非法地址只记一次日志，
      * 原值照样保留，用户能在设置里看到并修正。
      */
-    fun baseUrlForKey(keyValue: String?): String {
-        val custom = effectiveApiKeys.firstOrNull { it.value == keyValue }?.baseUrl?.trim().orEmpty()
+    fun baseUrlForKey(keyValue: String?): String =
+        effectiveApiKeys.firstOrNull { it.value == keyValue }?.let { baseUrlForEntry(it) } ?: baseUrl
+
+    /** 按条目取生效地址；单条坏地址只影响它自己那条 Key。 */
+    fun baseUrlForEntry(key: ProviderKey): String {
+        val custom = key.baseUrl?.trim().orEmpty()
         if (custom.isEmpty()) return baseUrl
         if (!isValidProviderEndpoint(custom)) {
             if (warnedKeyEndpoints.add("$id|$custom")) {
@@ -133,7 +137,13 @@ data class ProviderKey(
     val value: String,
     val weight: Int = DEFAULT_KEY_WEIGHT,
     val baseUrl: String? = null
-)
+) {
+    /**
+     * 条目身份：Key 值 + 专属地址。同一个 Key 值可以同时配「官方」与「中转」两条，
+     * 轮换、冷却、会话粘性都得按条目区分，否则切换永远落回第一条地址。
+     */
+    val id: String get() = "$value\u0000${baseUrl.orEmpty()}"
+}
 
 /** 调度权重默认值与上限。 */
 const val DEFAULT_KEY_WEIGHT: Int = 1
@@ -259,7 +269,7 @@ fun AIProviderConfig.sanitized(): AIProviderConfig = copy(
             )
         }
         .filter { it.value.isNotEmpty() }
-        .distinctBy { it.value },
+        .distinctBy { it.id },
     keySwitchStatusCodes = keySwitchStatusCodes.filter { it in 100..599 }.distinct(),
     // 负数没有意义，且会让闸门把它当成「已开启」而永远排不上，保存前一并拉回 0。
     maxConcurrentRequests = maxConcurrentRequests.coerceAtLeast(0),
