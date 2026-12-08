@@ -56,6 +56,7 @@ import com.aharou.feature.settings.presentation.ScheduledTasksViewModel
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.Check
 import compose.icons.feathericons.Clock
+import compose.icons.feathericons.Pause
 import compose.icons.feathericons.Plus
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -97,6 +98,17 @@ internal fun ScheduledTasksSection(viewModel: ScheduledTasksViewModel = hiltView
             .padding(bottom = Spacing.xl),
         verticalArrangement = Arrangement.spacedBy(Spacing.sm)
     ) {
+        // 总开关置顶：进页面第一眼就能看到当前是否被暂停。
+        SettingsGroup {
+            SettingsRow(
+                icon = FeatherIcons.Pause,
+                title = stringResource(R.string.scheduled_tasks_paused),
+                trailing = {
+                    AppSwitch(checked = paused, onCheckedChange = { viewModel.setPaused(it) })
+                }
+            )
+        }
+
         SettingsGroupHeader(text = stringResource(R.string.settings_scheduled_tasks))
         SettingsGroup {
             Text(
@@ -107,14 +119,6 @@ internal fun ScheduledTasksSection(viewModel: ScheduledTasksViewModel = hiltView
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = Spacing.lg, vertical = 12.dp)
-            )
-        }
-
-        SettingsGroup {
-            SwitchRow(
-                title = stringResource(R.string.scheduled_tasks_paused),
-                checked = paused,
-                onCheckedChange = { viewModel.setPaused(it) }
             )
         }
 
@@ -919,7 +923,9 @@ private fun SwitchRow(
     onCheckedChange: (Boolean) -> Unit
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = Spacing.lg, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(

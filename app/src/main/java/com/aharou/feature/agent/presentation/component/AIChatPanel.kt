@@ -1330,7 +1330,11 @@ fun AIChatPanel(
                         // firstVisibleItemIndex 向下 clamp → 视口上跳（旧症状2根因）。item 数量恒为 1，
                         // anchor 不会被 clamp：showReasoning 时渲染思考气泡（内部自带折叠），否则为空；
                         // tailKind 为 NONE 时尾巴为空 Box（0 高度）。流结束落库后跟随 effect 会把新消息贴底。
-                        item(key = "__active__", contentType = "tail") {
+                        // key 必须带 tailKind：固定 key + 固定 contentType 时 Compose 会把这一个 item
+                        // 当成没变而复用旧测量。上下文超限触发自动压缩时流式思考项的 messageId 会换新
+                        //（StreamingAssistantStore 单槽位覆盖），旧项消失、新项在原位插入，此时沿用旧
+                        // 测量会把状态提示永久卡在列表底部，后续工具与思考都排到它上方直到页面重建。
+                        item(key = "__active__:$tailKind", contentType = "tail:$tailKind") {
                             Column {
                                 if (showReasoning) {
                                     // 流式实时：默认收起，折叠行跟着正在写的那一行滚动；点开看全文

@@ -2,6 +2,7 @@ package com.aharou.feature.terminal.presentation.component
 
 import android.content.Context
 import android.graphics.Typeface
+import android.view.inputmethod.InputMethodManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -62,7 +64,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInParent
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -145,17 +149,24 @@ fun TerminalScreen(
         viewModel.clearTabError()
     }
 
+    val density = LocalDensity.current
+    val configuration = LocalConfiguration.current
+    val imeHeightDp = with(density) { WindowInsets.ime.getBottom(density).toDp() }
+    val compactForIme = shouldCollapseTerminalChrome(configuration.screenHeightDp, imeHeightDp.value)
+
     Scaffold(
         containerColor = TerminalBg,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
-            TerminalTopBar(
-                embedded = embedded,
-                onClose = onNavigateBack,
-                onClear = { viewModel.writeBytes(0x0C) },
-                onTools = { showToolsSheet = true },
-            )
+            if (!compactForIme) {
+                TerminalTopBar(
+                    embedded = embedded,
+                    onClose = onNavigateBack,
+                    onClear = { viewModel.writeBytes(0x0C) },
+                    onTools = { showToolsSheet = true },
+                )
+            }
         }
     ) { padding ->
         Column(
@@ -180,14 +191,16 @@ fun TerminalScreen(
                 is TerminalViewModel.PrepareState.Ready -> {
                     @Suppress("UNUSED_EXPRESSION") revision
 
-                    TabBar(
-                        tabs = tabs,
-                        activeTabId = activeTabId,
-                        creating = creatingTab,
-                        onSelect = { viewModel.activate(it) },
-                        onClose = { viewModel.closeTab(it) },
-                        onNew = { viewModel.newTab() }
-                    )
+                    if (!compactForIme) {
+                        TabBar(
+                            tabs = tabs,
+                            activeTabId = activeTabId,
+                            creating = creatingTab,
+                            onSelect = { viewModel.activate(it) },
+                            onClose = { viewModel.closeTab(it) },
+                            onNew = { viewModel.newTab() }
+                        )
+                    }
 
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         val active = tabs.firstOrNull { it.id == activeTabId }
@@ -448,7 +461,15 @@ private fun TerminalSurface(
             view.attachSession(tab.session)
 
             applyTerminalColors(view, tab, settings)
-            view.requestFocus()
+            // 新标签的 View 可能还没挂上窗口，直接 requestFocus 会被系统忽略；
+            // 挂载后再请求焦点并重启输入法，键盘才会跟着切到新标签。
+            view.post {
+                if (view.isAttachedToWindow) {
+                    view.requestFocus()
+                    val imm = view.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                    imm?.restartInput(view)
+                }
+            }
             view
         },
         update = { view ->
@@ -516,6 +537,19 @@ private fun containerInitMessage(context: Context, state: ContainerInitState): S
         context.getString(R.string.terminal_preparing_env_first_run)
 }
 
+
+/** 键盘弹起后可用高度低于该值时，收起终端页的顶栏与标签栏（横屏手机、窄分屏）。 */
+internal const val TERMINAL_COMPACT_HEIGHT_THRESHOLD_DP = 320f
+
+/**
+ * 是否收起终端页的顶栏与标签栏。
+ *
+ * 终端内容区在 Column 里按 weight 占剩余高度；顶栏、标签栏与底部键盘内边距都是固定开销。
+ * 横屏键盘弹起时屏幕高度减去键盘高度后往往只剩一百多 dp，固定开销会把内容区压到 0，
+ * TerminalView 拿不到尺寸，输入与回车都不会生效。收起顶栏与标签栏把高度还给终端。
+ */
+internal fun shouldCollapseTerminalChrome(screenHeightDp: Int, imeHeightDp: Float): Boolean =
+    imeHeightDp > 0f && screenHeightDp - imeHeightDp < TERMINAL_COMPACT_HEIGHT_THRESHOLD_DP
 
 /** 原版 风格终端顶栏：圆形按钮 + 居中 Mono 标题（Aharou 移植）。 */
 @Composable
