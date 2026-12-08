@@ -49,6 +49,14 @@ class ExternalSessionService @Inject constructor(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    // 必须早于 init 初始化：init 里的常驻协程在首个插件列表发射时就会走 syncDeclaredSources()，
+    // 声明在后面会与构造器赋值形成竞态，读到 null。
+    private val attachmentLock = Any()
+    private val attachmentIndex = object : LinkedHashMap<String, AttachmentIdentity>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, AttachmentIdentity>?): Boolean =
+            size > MAX_TRACKED_ATTACHMENTS
+    }
+
     init {
         // 插件启用/停用/更新后重算声明的外部会话源；同步失败只记日志，不影响插件本身。
         scope.launch {
@@ -68,12 +76,6 @@ class ExternalSessionService @Inject constructor(
         val mimeType: String,
         val size: Long
     )
-
-    private val attachmentLock = Any()
-    private val attachmentIndex = object : LinkedHashMap<String, AttachmentIdentity>() {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, AttachmentIdentity>?): Boolean =
-            size > MAX_TRACKED_ATTACHMENTS
-    }
 
     /** 订阅块正文由宿主历史解析器统一解码；缺稳定 ID 时返回 null，不生成分页兜底 ID。 */
     private val watchMessageDecoder = ExternalSessionMessageDecoder { messageObj ->

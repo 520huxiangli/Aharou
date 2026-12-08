@@ -73,6 +73,19 @@ class EditorLspManager @Inject constructor(
     /** 常驻订阅与「扫残留」用的独立作用域：不随任何页面/调用方取消而中断。 */
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    // 这几个 map 必须先于 init 块初始化：init 里的常驻协程会立刻走到 closeAll() 去遍历它们，
+    // 声明在 init 之后时构造器还没赋值，工作线程抢先执行就会 NPE（2.86.0 启动期崩溃）。
+    private val projects = ConcurrentHashMap<String, LspProject>()
+
+    /**
+     * 串行化挂载：同一编辑器被组合两次时会连着触发两回，而 stdio 名额是全局的，
+     * 第二次再抢必然失败并把第一次的成功结果覆盖成 false（2026-10-07 实测：顶栏箭头不出现）。
+     */
+    private val attachLock = Mutex()
+
+    /** 已挂到语言服务器上的文件：容器内绝对路径 → 编辑器实例，供主动请求（如查定义）复用同一条连接。 */
+    private val editors = ConcurrentHashMap<String, LspEditor>()
+
     init {
         // 容器 profile 变化：旧语言服务器钉在旧 rootfs 上，关掉，之后按需在新容器里重起。
         scope.launch {
@@ -151,17 +164,6 @@ class EditorLspManager @Inject constructor(
     /** 容器内项目根（LSP 的 rootUri）：`~/workspace` 展开成 `/root/workspace`。 */
     private val projectRoot: String
         get() = pathHomeResolver.expandHome(WorkspacePathMapper.CONTAINER_ROOT)
-
-    private val projects = ConcurrentHashMap<String, LspProject>()
-
-    /**
-     * 串行化挂载：同一编辑器被组合两次时会连着触发两回，而 stdio 名额是全局的，
-     * 第二次再抢必然失败并把第一次的成功结果覆盖成 false（2026-10-07 实测：顶栏箭头不出现）。
-     */
-    private val attachLock = Mutex()
-
-    /** 已挂到语言服务器上的文件：容器内绝对路径 → 编辑器实例，供主动请求（如查定义）复用同一条连接。 */
-    private val editors = ConcurrentHashMap<String, LspEditor>()
 
     /**
      * 把编辑器挂到语言服务器上，成功返回 true。顺序由 editor-lsp 的设计定死，不能改：
