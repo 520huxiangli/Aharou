@@ -10,6 +10,7 @@ import com.aharou.feature.workspace.data.repository.WorkspaceRepository
 import com.aharou.feature.workspace.domain.PathHomeResolver
 import com.aharou.feature.workspace.domain.WorkspacePathMapper
 import io.mockk.mockk
+import com.aharou.feature.plugin.domain.PluginManager
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -37,6 +38,7 @@ class EditorLspManagerTest {
             mockk<RuntimeProcessStore>(relaxed = true),
             mockk<WorkspaceRepository>(relaxed = true),
             mockk<ContainerSettingsRepository>(relaxed = true),
+            mockk<PluginManager>(relaxed = true),
         )
     }
 
