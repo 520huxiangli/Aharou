@@ -13,6 +13,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -213,7 +214,7 @@ fun TerminalScreen(
  *（Couldn't inline method call，仅 armsolo/x86solo release 复现）。
  */
 @Composable
-private fun TerminalReadyContent(
+private fun ColumnScope.TerminalReadyContent(
     viewModel: TerminalViewModel,
     compactForIme: Boolean,
     terminalSettings: TerminalSettings,
