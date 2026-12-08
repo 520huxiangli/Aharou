@@ -19,6 +19,7 @@ import com.aharou.feature.workspace.data.repository.WorkspaceRepository
 import com.aharou.feature.workspace.domain.FileAccessProvider
 import com.aharou.feature.workspace.domain.PathHomeResolver
 import java.io.File
+import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
@@ -27,13 +28,45 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+
+/** 插件运行时容器的环境状态：未安装、已安装但未初始化、已就绪。 */
+enum class PluginRuntimeStatus {
+    NOT_INSTALLED,
+    NOT_INITIALIZED,
+    READY
+}
+
+/**
+ * 单个插件运行时进程的只读快照。
+ *
+ * [running] 以进程条目是否注册为准：进程退出时 transport 会回调移除条目，[closePlugin] 也会移除，
+ * 所以它表示「运行时是否已加载」；transport 没有暴露 OS 进程存活探测，这里也不另外去猜。
+ * [lastError] 只保留最近一次调用失败的信息，调用成功或关闭进程后清空。
+ */
+data class PluginRuntimeProcessStatus(
+    val pluginId: String,
+    val version: String,
+    val running: Boolean,
+    val resident: Boolean,
+    val lastUsedAt: Long?,
+    val lastError: String?
+)
+
+/** 最近一次失败；版本用于进程条目已经不存在时仍能填出快照。 */
+private data class PluginRuntimeFailure(val version: String, val message: String)
 
 /**
  * 插件运行时的宿主门面：按插件版本管理容器内进程，把工具/hook 调用转成 JSON-RPC。
@@ -61,12 +94,22 @@ class PluginRuntimeManager @Inject constructor(
     private class Entry(
         val pluginId: String,
         val key: String,
+        val version: String,
         val transport: PluginProcessTransport,
         var lastUsed: Long,
         var resident: Boolean
-    )
+    ) {
+        /** 启动阶段就失败时不算「运行中」；下一次调用成功会复位。 */
+        var startFailed: Boolean = false
+    }
 
     private val processes = ConcurrentHashMap<String, Entry>()
+    private val failures = ConcurrentHashMap<String, PluginRuntimeFailure>()
+
+    private val _processStatuses = MutableStateFlow<Map<String, PluginRuntimeProcessStatus>>(emptyMap())
+
+    /** 各插件运行时进程的只读状态，进程建立、失败、退出或关闭后更新。 */
+    val processStatuses: StateFlow<Map<String, PluginRuntimeProcessStatus>> = _processStatuses.asStateFlow()
 
     /** 打开中的面板给进程打的租约计数，键与 [processes] 一致：`<插件ID>@<版本>`。 */
     private val leases = ConcurrentHashMap<String, Int>()
@@ -122,13 +165,68 @@ class PluginRuntimeManager @Inject constructor(
         }
         entry.lastUsed = System.currentTimeMillis()
         return try {
-            entry.transport.request(
+            val result = entry.transport.request(
                 method = method,
                 params = buildJsonObject {
                     put("handler", handler)
                     put("args", args)
                 },
                 timeoutMs = timeoutMs
+            )
+            entry.startFailed = false
+            failures.remove(pluginId)
+            publishStatuses()
+            result
+        } catch (e: PluginProcessException) {
+            if (e.code in START_FAILURE_CODES) entry.startFailed = true
+            failures[pluginId] = PluginRuntimeFailure(
+                version = version,
+                message = (e.message ?: e.code).take(MAX_ERROR_CHARS)
+            )
+            if (e.code == "PLUGIN_EXITED" || (e.code == "PLUGIN_TIMEOUT" && !entry.resident)) {
+                synchronized(processes) { processes.remove(entry.key, entry) }
+                entry.transport.close()
+            }
+            publishStatuses()
+            throw e
+        }
+    }
+
+    /**
+     * 通过二进制 IPC 通道开启流式调用，逐块交付插件推送的数据。
+     * 通道未就绪（插件没发 `ipc.ready`、建连或握手失败）时抛 `PLUGIN_IPC_UNAVAILABLE`，
+     * 调用方按 `shouldFallBackToHistory` 退回历史分页，不重试。
+     */
+    fun openBinaryStream(
+        pluginId: String,
+        version: String,
+        runtime: PluginRuntime,
+        handler: String,
+        args: JsonObject = JsonObject(emptyMap()),
+        payload: ByteArray = BinaryFrame.EMPTY_BYTES,
+        method: String = BACKEND_INVOKE_METHOD,
+        timeoutMs: Long = TOOL_TIMEOUT_MS
+    ): Flow<BinaryStreamChunk> = flow {
+        requireActive(pluginId)
+        val entry = getOrCreate(pluginId, version, runtime)
+        if (!isActive(pluginId)) {
+            synchronized(processes) { processes.remove(entry.key, entry) }
+            entry.transport.close()
+            throw PluginProcessException("PLUGIN_INACTIVE", "[$pluginId] 插件已停用或卸载")
+        }
+        entry.lastUsed = System.currentTimeMillis()
+        val metaParams = buildJsonObject {
+            put("handler", handler)
+            put("args", args)
+        }
+        try {
+            emitAll(
+                entry.transport.openBinaryStream(
+                    method = method,
+                    metaParams = metaParams,
+                    payload = payload,
+                    timeoutMs = timeoutMs
+                )
             )
         } catch (e: PluginProcessException) {
             if (e.code == "PLUGIN_EXITED" || (e.code == "PLUGIN_TIMEOUT" && !entry.resident)) {
@@ -149,6 +247,7 @@ class PluginRuntimeManager @Inject constructor(
                     entry.transport.close()
                 }
         }
+        publishStatuses()
     }
 
     /**
@@ -181,12 +280,15 @@ class PluginRuntimeManager @Inject constructor(
                     entry.transport.close()
                 }
         }
+        failures.remove(pluginId)
+        publishStatuses()
     }
 
     private suspend fun getOrCreate(pluginId: String, version: String, runtime: PluginRuntime): Entry {
         val key = "$pluginId@$version"
         processes[key]?.let { entry ->
             entry.resident = runtime.resident
+            publishStatuses()
             return entry
         }
         val profile = runtimeProfile()
@@ -198,9 +300,11 @@ class PluginRuntimeManager @Inject constructor(
         // 上面的挂起调用期间可能已有并发调用创建了同一版本的进程。
         processes[key]?.let { entry ->
             entry.resident = runtime.resident
+            publishStatuses()
             return entry
         }
         var createdEntry: Entry? = null
+        val ipc = createIpcConfig(pluginId)
         val transport = PluginProcessTransport(
             pluginId = pluginId,
             engine = engine,
@@ -214,6 +318,10 @@ class PluginRuntimeManager @Inject constructor(
                 put("AICODE_PLUGIN_VERSION", version)
                 put("AICODE_DATA_DIR", dataDir)
                 put("AICODE_WORKSPACE", wsRoot)
+                if (ipc != null) {
+                    put("AICODE_IPC_SOCKET", ipc.containerSockPath)
+                    put("AICODE_IPC_TOKEN", ipc.token)
+                }
                 // Operit 转换来的插件入口会 require 这个 shim 才能拿到 Tools.*；
                 // 拿不到就根本没接上，所以只要落盘成功就必须带出去。
                 operitShimPath()?.let { put("AHAROU_OPERIT_SHIM", it) }
@@ -224,16 +332,22 @@ class PluginRuntimeManager @Inject constructor(
                 createdEntry?.let { entry ->
                     synchronized(processes) { processes.remove(key, entry) }
                 }
+                publishStatuses()
             },
-            closeOnTimeout = !runtime.resident
+            closeOnTimeout = !runtime.resident,
+            ipcSocketFile = ipc?.hostSockFile,
+            ipcToken = ipc?.token,
+            onBinaryRequest = { request -> binaryHostRequest(pluginId, runtime, request) }
         )
-        val entry = Entry(pluginId, key, transport, System.currentTimeMillis(), runtime.resident)
+        val entry = Entry(pluginId, key, version, transport, System.currentTimeMillis(), runtime.resident)
         createdEntry = entry
         val existing = synchronized(processes) { processes.putIfAbsent(key, entry) }
         if (existing != null) {
             transport.close()
+            publishStatuses()
             return existing
         }
+        publishStatuses()
         return entry
     }
 
@@ -256,6 +370,65 @@ class PluginRuntimeManager @Inject constructor(
         throw PluginProcessException(e.code, e.message)
     }
 
+    /**
+     * 插件经二进制通道发来的 host 请求。结果按上游约定包成 `{"result": …}`；
+     * 超过单帧上限时改走 payload（meta 标 `encoding=json`），避免把大结果塞进帧元数据。
+     */
+    private suspend fun binaryHostRequest(
+        pluginId: String,
+        runtime: PluginRuntime,
+        request: BinaryIncomingRequest
+    ): BinaryResult {
+        val params = (request.meta["args"] as? JsonObject)
+            ?: (request.meta["params"] as? JsonObject)
+            ?: request.meta
+        val result = hostRequest(pluginId, runtime, request.method, params)
+        val wrapped = buildJsonObject { put("result", result) }
+        return if (wrapped.toString().toByteArray(Charsets.UTF_8).size <= PluginBinaryCodec.DEFAULT_CHUNK_BYTES) {
+            BinaryResult(meta = wrapped)
+        } else {
+            BinaryResult(
+                meta = buildJsonObject { put("encoding", "json") },
+                payload = result.toString().toByteArray(Charsets.UTF_8)
+            )
+        }
+    }
+
+    /**
+     * 为一次进程启动生成 IPC socket 路径与握手 token：socket 由插件在容器内 bind，
+     * 宿主连同一份文件（`.aharou` 是绑定挂载）。Unix socket 路径有 108 字节上限，
+     * 这里按 100 字节保守校验，超了就不建二进制通道，进程仍走 NDJSON。
+     */
+    internal fun createIpcConfig(pluginId: String): IpcConfig? {
+        val ipcDir = File(installer.aharouDir, IPC_DIR)
+        if (!ipcDir.isDirectory && !ipcDir.mkdirs() && !ipcDir.isDirectory) {
+            FileLogger.w(TAG, "[$pluginId] 无法创建 IPC 目录，回退 NDJSON: ${ipcDir.absolutePath}")
+            return null
+        }
+        val hostSockFile = File(ipcDir, randomHex(4) + ".sock")
+        if (hostSockFile.absolutePath.toByteArray(Charsets.UTF_8).size > MAX_UNIX_SOCKET_PATH_BYTES) {
+            FileLogger.w(
+                TAG,
+                "[$pluginId] IPC socket 路径超过 $MAX_UNIX_SOCKET_PATH_BYTES 字节，回退 NDJSON: ${hostSockFile.absolutePath}"
+            )
+            return null
+        }
+        return IpcConfig(
+            hostSockFile = hostSockFile,
+            containerSockPath = installer.containerPathFor(hostSockFile),
+            token = randomHex(IPC_TOKEN_BYTES)
+        )
+    }
+
+    internal data class IpcConfig(
+        val hostSockFile: File,
+        val containerSockPath: String,
+        val token: String
+    )
+
+    private fun randomHex(bytes: Int): String =
+        ByteArray(bytes).also { ipcRandom.nextBytes(it) }.joinToString("") { "%02x".format(it) }
+
     private fun isActive(pluginId: String): Boolean {
         pluginManager.ensureLoaded()
         return pluginManager.plugins.value.any { it.id == pluginId && it.isActive }
@@ -264,6 +437,19 @@ class PluginRuntimeManager @Inject constructor(
     private fun requireActive(pluginId: String) {
         if (!isActive(pluginId)) {
             throw PluginProcessException("PLUGIN_INACTIVE", "[$pluginId] 插件已停用或卸载")
+        }
+    }
+
+    /**
+     * 当前插件运行时容器的环境状态。插件进程始终跑在本地容器，SSH 模式下也取默认本地容器，
+     * 因此这里按 [runtimeProfile] 判断，而不是跟随当前执行后端。
+     */
+    suspend fun runtimeStatus(): PluginRuntimeStatus {
+        val profile = runtimeProfile()
+        return when {
+            !installer.isInstalledFor(profile) -> PluginRuntimeStatus.NOT_INSTALLED
+            !engine.isProvisionedFor(profile) -> PluginRuntimeStatus.NOT_INITIALIZED
+            else -> PluginRuntimeStatus.READY
         }
     }
 
@@ -306,18 +492,50 @@ class PluginRuntimeManager @Inject constructor(
 
     private fun pruneIdle() {
         val now = System.currentTimeMillis()
+        var removed = false
         synchronized(processes) {
             processes.entries
                 .filter {
                     !it.value.resident &&
+                        !it.value.transport.isBusy &&
                         (leases[it.key] ?: 0) <= 0 &&
                         now - it.value.lastUsed > IDLE_TIMEOUT_MS
                 }
                 .forEach { (key, entry) ->
                     processes.remove(key, entry)
                     entry.transport.close()
+                    removed = true
                 }
         }
+        if (removed) publishStatuses()
+    }
+
+    /** 由进程表与最近失败拼出只读快照；进程已不在的插件靠 [failures] 保留最后一次错误。 */
+    private fun publishStatuses() {
+        val snapshot = LinkedHashMap<String, PluginRuntimeProcessStatus>()
+        processes.values.forEach { entry ->
+            snapshot[entry.pluginId] = PluginRuntimeProcessStatus(
+                pluginId = entry.pluginId,
+                version = entry.version,
+                running = !entry.startFailed,
+                resident = entry.resident,
+                lastUsedAt = entry.lastUsed,
+                lastError = failures[entry.pluginId]?.message
+            )
+        }
+        failures.forEach { (pluginId, failure) ->
+            if (!snapshot.containsKey(pluginId)) {
+                snapshot[pluginId] = PluginRuntimeProcessStatus(
+                    pluginId = pluginId,
+                    version = failure.version,
+                    running = false,
+                    resident = false,
+                    lastUsedAt = null,
+                    lastError = failure.message
+                )
+            }
+        }
+        _processStatuses.value = snapshot
     }
 
     private fun leaseKey(pluginId: String, version: String): String = "$pluginId@$version"
@@ -357,5 +575,16 @@ class PluginRuntimeManager @Inject constructor(
         const val IDLE_CHECK_MS = 60_000L
         const val OVERLAY_MESSAGE_TIMEOUT_MS = 30_000L
         const val PROCESS_ORIGIN = "process"
+        const val MAX_ERROR_CHARS = 300
+        const val BACKEND_INVOKE_METHOD = "backend.invoke"
+        const val IPC_DIR = "ipc"
+
+        /** Unix socket 路径长度上限（sockaddr_un 为 108 字节，留余量）。 */
+        const val MAX_UNIX_SOCKET_PATH_BYTES = 100
+        const val IPC_TOKEN_BYTES = 16
+        val ipcRandom = SecureRandom()
+
+        /** 这些错误码表示进程没能起来或已经结束，下一次调用成功前不算「运行中」。 */
+        val START_FAILURE_CODES = setOf("PLUGIN_START_FAILED", "PLUGIN_EXITED", "PLUGIN_CLOSED")
     }
 }

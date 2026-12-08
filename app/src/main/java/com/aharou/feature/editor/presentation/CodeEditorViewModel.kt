@@ -35,7 +35,7 @@ import javax.inject.Inject
 
 sealed interface EditorUiState {
     data object Loading : EditorUiState
-    data class Success(val content: String, val scopeName: String?) : EditorUiState
+    data class Success(val content: String, val scopeName: String?, val path: String) : EditorUiState
     data class TooLarge(val sizeBytes: Long) : EditorUiState
     data object Binary : EditorUiState
     data class Error(val detail: String?) : EditorUiState
@@ -222,7 +222,7 @@ class CodeEditorViewModel @Inject constructor(
         TextMateSetup.ensureInitialized(context)
         val scope = TextMateSetup.scopeNameFor(path)
         if (scope != null) runCatching { TextMateLanguage.create(scope, false).destroy() }
-        return EditorUiState.Success(bytes.toString(Charsets.UTF_8), scope)
+        return EditorUiState.Success(bytes.toString(Charsets.UTF_8), scope, path)
     }
 
     fun save(request: EditorSaveRequest) = submitSave(request, force = false)
@@ -261,7 +261,7 @@ class CodeEditorViewModel @Inject constructor(
                         lastSelfWriteAt = System.currentTimeMillis()
                         EditorSessionManager.forWorkspace(bound.identity).markSaved(request.path, request.content)
                         loadedStates[key] = EditorUiState.Success(request.content,
-                            (loadedStates[key] as? EditorUiState.Success)?.scopeName)
+                            (loadedStates[key] as? EditorUiState.Success)?.scopeName, request.path)
                         loadedFingerprints[key] = result.second
                         if (binding === bound) {
                             result.second?.let { versions.recordExternal(bound.access.toDisplayPath(request.path), it) }
@@ -290,7 +290,7 @@ class CodeEditorViewModel @Inject constructor(
 
     private fun markSaved(key: DocumentKey, content: String) {
         val scope = (loadedStates[key] as? EditorUiState.Success)?.scopeName
-        val saved = EditorUiState.Success(content, scope)
+        val saved = EditorUiState.Success(content, scope, key.path)
         loadedStates[key] = saved
         if (currentPath == key.path) _uiState.value = saved
     }

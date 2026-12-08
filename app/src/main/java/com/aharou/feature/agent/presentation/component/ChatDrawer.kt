@@ -86,6 +86,11 @@ import com.aharou.feature.settings.presentation.component.SettingsDivider
 import com.aharou.feature.settings.presentation.component.SettingsGroup
 import com.aharou.feature.settings.presentation.component.SettingsRow
 import com.aharou.feature.settings.presentation.component.settingsPageBackground
+import com.aharou.feature.plugin.domain.session.ExternalSessionSummary
+import com.aharou.feature.plugin.presentation.ExternalSessionUiState
+import com.aharou.feature.plugin.presentation.ExternalSessionViewModel
+import com.aharou.feature.plugin.presentation.externalSessionItems
+import com.aharou.feature.plugin.presentation.rememberExternalSessionUiState
 import com.aharou.feature.workspace.presentation.WorkspaceViewModel
 import com.aharou.feature.workspace.presentation.component.WorkspaceDrawerSection
 import com.aharou.feature.agent.domain.model.ChatSession
@@ -177,11 +182,20 @@ fun ChatDrawerContent(
     /** 侧栏顶部的工作区切换；null 表示不展示（远程等场景不传）。 */
     workspaceViewModel: WorkspaceViewModel? = null,
     onStopCurrentSessions: () -> Unit = {},
+    /** 插件外部会话的点击；宿主能真正渲染外部会话时传进来，未接入时留空，列表照常展示但点击不切换。 */
+    onSelectExternalSession: ((ExternalSessionSummary) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val fileSearchViewModel: FileSearchViewModel = hiltViewModel()
     val fileSearchQuery by fileSearchViewModel.query.collectAsState()
     val fileSearchState by fileSearchViewModel.state.collectAsState()
+
+    // 插件声明的外部会话源：分组与错误态直接来自 ExternalSessionStore，这里只做接线。
+    val externalSessionViewModel: ExternalSessionViewModel = hiltViewModel()
+    val externalSessions = rememberExternalSessionUiState(
+        viewModel = externalSessionViewModel,
+        onSelectSession = onSelectExternalSession
+    )
 
     // tab 与展开状态进 saveable：大屏下侧栏收起后整棵子树会离开组合（见 MainActivity 的
     // SaveableStateProvider），用 remember 存会让每次回到聊天页都重置回「会话」页。
@@ -331,6 +345,7 @@ fun ChatDrawerContent(
                     currentWorkspacePath = currentWorkspacePath,
                     currentSessionId = currentSessionId,
                     agentStates = agentStates,
+                    external = externalSessions,
                     awaitingPermissionSessionIds = awaitingPermissionSessionIds,
                     subSessionsByParent = subSessionsByParent,
                     listState = listState,
@@ -485,6 +500,7 @@ private fun SessionListTab(
     awaitingPermissionSessionIds: Set<String>,
     subSessionsByParent: Map<String, List<ChatSession>>,
     listState: LazyListState,
+    external: ExternalSessionUiState,
     searchQuery: String,
     searchState: ChatSearchState,
     selectionMode: Boolean = false,
@@ -504,6 +520,7 @@ private fun SessionListTab(
             awaitingPermissionSessionIds = awaitingPermissionSessionIds,
             subSessionsByParent = subSessionsByParent,
             listState = listState,
+            external = external,
             selectionMode = selectionMode,
             selectedSessionIds = selectedSessionIds,
             onToggleSelectSession = onToggleSelectSession,
@@ -526,13 +543,14 @@ private fun SessionListContent(
     awaitingPermissionSessionIds: Set<String>,
     subSessionsByParent: Map<String, List<ChatSession>>,
     listState: LazyListState,
+    external: ExternalSessionUiState,
     selectionMode: Boolean = false,
     selectedSessionIds: List<String> = emptyList(),
     onToggleSelectSession: (ChatSession) -> Unit = {},
     onSelect: (ChatSession) -> Unit,
     onLongClick: (ChatSession) -> Unit
 ) {
-    if (sessions.isEmpty()) {
+    if (sessions.isEmpty() && !external.hasContent) {
         Box(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center
@@ -585,6 +603,7 @@ private fun SessionListContent(
         state = listState,
         modifier = Modifier.fillMaxSize()
     ) {
+        externalSessionItems(state = external, agentStates = agentStates)
         // 同上：文件夹头与会话行各自成 item，组内 forEach 会让 LazyColumn 失去惰性。
         folders.forEach { folder ->
             val folderExpanded = folder.path in expandedFolders

@@ -7,6 +7,9 @@ import com.aharou.feature.plugin.domain.PluginHookEvents
 import com.aharou.feature.plugin.domain.PluginHookModes
 import com.aharou.feature.plugin.domain.PluginManager
 import com.aharou.feature.plugin.overlay.AppForegroundMonitor
+import com.aharou.feature.agent.domain.session.SessionUseCase
+import com.aharou.feature.agent.presentation.SessionRunRegistry
+import com.aharou.feature.workspace.data.repository.WorkspaceRepository
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
@@ -19,6 +22,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
@@ -57,7 +63,10 @@ data class HookHealth(
 class PluginHookDispatcher @Inject constructor(
     private val pluginManager: PluginManager,
     private val runtime: PluginRuntimeManager,
-    private val appForegroundMonitor: AppForegroundMonitor
+    private val appForegroundMonitor: AppForegroundMonitor,
+    private val workspaceRepository: WorkspaceRepository,
+    private val sessionRunRegistry: SessionRunRegistry,
+    private val sessionUseCase: SessionUseCase
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -124,6 +133,25 @@ class PluginHookDispatcher @Inject constructor(
         false
     }
 
+    /**
+     * `chat.message.display` 的多插件占位符还原。只挑原文里出现其 token 的插件，复用现有 transform
+     * hook 通道；目标筛选、并行调用与冲突合并都在 [PluginChatPlaceholderResolver]，返回 null 保持原文。
+     */
+    suspend fun transformChatMessageDisplay(sessionId: String, messageId: String, text: String): String? =
+        PluginChatPlaceholderResolver.transform(
+            sessionId = sessionId,
+            messageId = messageId,
+            text = text,
+            targets = { owners ->
+                hooksFor(PluginChatPlaceholderResolver.EVENT, PluginHookModes.TRANSFORM)
+                    .filter { (_, hook) -> hook.pluginId in owners }
+                    .distinctBy { (_, hook) -> hook.pluginId }
+                    .sortedBy { (_, hook) -> hook.pluginId }
+            },
+            invoke = { hook, version, payload, timeoutMs -> performHookCall(hook, version, payload, timeoutMs) },
+            isActive = { hook -> isActiveHook(hook, PluginHookModes.TRANSFORM) }
+        )
+
     /** App 进程启动完成；声明 `app.started` 的插件会在此拉起进程，resident 运行时不受空闲回收。 */
     fun dispatchAppStarted(appVersion: String) {
         dispatch(
@@ -135,6 +163,57 @@ class PluginHookDispatcher @Inject constructor(
                 put("process", "main")
             }
         )
+    }
+
+    /** 观察事件：宿主状态变化时通知订阅的插件；异步派发，失败不影响宿主。 */
+    fun notifyObservation(event: String, payload: JsonObject) {
+        dispatch(event, payload)
+    }
+
+    init {
+        // 前后台切换：只派发转换（丢弃初始值），插件据此决定停手或继续。
+        scope.launch {
+            appForegroundMonitor.isForeground.drop(1).collect { foreground ->
+                dispatch(
+                    event = PluginHookEvents.APP_FOREGROUND_CHANGED,
+                    payload = buildJsonObject { put("foreground", foreground) }
+                )
+            }
+        }
+        // 工作区切换：只报变化，插件自己决定要不要重建页面/缓存。
+        scope.launch {
+            workspaceRepository.current
+                .map { it?.path }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect { path ->
+                    dispatch(
+                        event = PluginHookEvents.WORKSPACE_CHANGED,
+                        payload = buildJsonObject { path?.let { put("path", it) } }
+                    )
+                }
+        }
+        // 会话切换：新建后也会落到新会话，插件统一按 selected 跟随当前会话。
+        scope.launch {
+            sessionRunRegistry.currentSessionId
+                .drop(1)
+                .collect { sessionId ->
+                    sessionId ?: return@collect
+                    dispatch(
+                        event = PluginHookEvents.CHAT_SESSION_SELECTED,
+                        payload = buildJsonObject { put("sessionId", sessionId) }
+                    )
+                }
+        }
+        // 新建会话：SessionUseCase 首次落库后只发一次，与可重复的 selected 区分开。
+        scope.launch {
+            sessionUseCase.createdSessions.collect { sessionId ->
+                dispatch(
+                    event = PluginHookEvents.CHAT_SESSION_CREATED,
+                    payload = buildJsonObject { put("sessionId", sessionId) }
+                )
+            }
+        }
     }
 
     /** 插件安装或版本替换完成；只通知该插件自身，[previousVersion] 非空表示更新。 */
@@ -892,6 +971,7 @@ class PluginHookDispatcher @Inject constructor(
         /** HTTP hook 挂在 OkHttp 线程上，预算必须比工具 hook 更紧。 */
         const val HTTP_TRANSFORM_HOOK_TIMEOUT_MS = 3_000L
         const val HTTP_TRANSFORM_TOTAL_TIMEOUT_MS = 5_000L
+
 
         val HTTP_BEFORE_TRANSFORM = EventMode(
             PluginHookEvents.AGENT_HTTP_BEFORE,

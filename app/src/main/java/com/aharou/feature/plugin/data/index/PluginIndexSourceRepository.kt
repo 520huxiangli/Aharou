@@ -27,6 +27,8 @@ data class PluginIndexSource(
     val name: String,
     val indexUrl: String,
     val official: Boolean,
+    /** 宿主内置来源：与官方源一样不可被用户删除或编辑。 */
+    val builtin: Boolean = false,
     val lastFetchedAt: Long = 0
 ) {
     val rootUrl: String get() = indexUrl.substringBeforeLast('/') + "/"
@@ -37,11 +39,25 @@ object PluginIndexDefaults {
     const val OFFICIAL_NAME = "Aharou 官方插件"
     const val OFFICIAL_ID = "aharou.official"
 
+    /** 上游 AiCode 官方商店：插件清单与 Aharou 同源，作为内置来源直接接入。 */
+    const val AICODE_URL = "https://raw.githubusercontent.com/jieapi/AiCode-Plugins-Store/main/index.json"
+    const val AICODE_NAME = "AiCode 插件商店"
+    const val AICODE_ID = "aicode.official"
+
     val official = PluginIndexSource(
         id = OFFICIAL_ID,
         name = OFFICIAL_NAME,
         indexUrl = OFFICIAL_URL,
-        official = true
+        official = true,
+        builtin = true
+    )
+
+    val aicode = PluginIndexSource(
+        id = AICODE_ID,
+        name = AICODE_NAME,
+        indexUrl = AICODE_URL,
+        official = false,
+        builtin = true
     )
 }
 
@@ -74,8 +90,13 @@ class PluginIndexSourceRepository @Inject constructor(
                     lastFetchedAt = stored.sources.firstOrNull { it.id == PluginIndexDefaults.OFFICIAL_ID }?.lastFetchedAt ?: 0
                 )
             )
+            add(
+                PluginIndexDefaults.aicode.copy(
+                    lastFetchedAt = stored.sources.firstOrNull { it.id == PluginIndexDefaults.AICODE_ID }?.lastFetchedAt ?: 0
+                )
+            )
             stored.sources
-                .filter { it.id != PluginIndexDefaults.OFFICIAL_ID }
+                .filter { it.id != PluginIndexDefaults.OFFICIAL_ID && it.id != PluginIndexDefaults.AICODE_ID }
                 .map { it.toModel() }
                 .forEach(::add)
         }
@@ -83,12 +104,12 @@ class PluginIndexSourceRepository @Inject constructor(
 
     /** 自定义来源地址，顺序即展示顺序；官方来源不在其中。 */
     val customIndexUrls: Flow<List<String>> = sources.map { list ->
-        list.filterNot { it.official }.map { it.indexUrl }
+        list.filterNot { it.official || it.builtin }.map { it.indexUrl }
     }
 
     /** 用输入行整体替换自定义来源；空行、无效地址与重复地址会被忽略，其余保持输入顺序。 */
     suspend fun setCustomSources(lines: List<String>): Result<Unit> = runCatching {
-        val existing = sources.first().filterNot { it.official }.associateBy { it.indexUrl }
+        val existing = sources.first().filterNot { it.official || it.builtin }.associateBy { it.indexUrl }
         val next = linkedMapOf<String, PluginIndexSource>()
         lines.forEach { raw ->
             val url = runCatching { normalizeIndexUrl(raw) }.getOrNull() ?: return@forEach
@@ -101,8 +122,10 @@ class PluginIndexSourceRepository @Inject constructor(
             )
         }
         updateStored { stored ->
-            val officialEntries = stored.sources.filter { it.id == PluginIndexDefaults.OFFICIAL_ID }
-            stored.copy(sources = officialEntries + next.values.map { it.toStored() })
+            val builtinEntries = stored.sources.filter {
+                it.id == PluginIndexDefaults.OFFICIAL_ID || it.id == PluginIndexDefaults.AICODE_ID
+            }
+            stored.copy(sources = builtinEntries + next.values.map { it.toStored() })
         }
     }
 
@@ -120,6 +143,14 @@ class PluginIndexSourceRepository @Inject constructor(
                         id = PluginIndexDefaults.OFFICIAL_ID,
                         name = PluginIndexDefaults.OFFICIAL_NAME,
                         indexUrl = PluginIndexDefaults.OFFICIAL_URL,
+                        lastFetchedAt = fetchedAt
+                    )
+                )
+                id == PluginIndexDefaults.AICODE_ID -> stored.copy(
+                    sources = stored.sources + StoredSource(
+                        id = PluginIndexDefaults.AICODE_ID,
+                        name = PluginIndexDefaults.AICODE_NAME,
+                        indexUrl = PluginIndexDefaults.AICODE_URL,
                         lastFetchedAt = fetchedAt
                     )
                 )

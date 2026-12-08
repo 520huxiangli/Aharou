@@ -45,6 +45,8 @@ import com.aharou.feature.plugin.runtime.PluginHostApiDispatcher
 import com.aharou.feature.plugin.runtime.PluginModelService
 import com.aharou.feature.plugin.runtime.PluginProviderRegistrar
 import com.aharou.feature.plugin.runtime.PluginRuntimeManager
+import com.aharou.feature.plugin.runtime.PluginRuntimeProcessStatus
+import com.aharou.feature.plugin.runtime.PluginRuntimeStatus
 import com.aharou.feature.plugin.runtime.PluginTerminalRunner
 import com.aharou.feature.plugin.runtime.PluginTipManager
 import com.aharou.feature.workspace.domain.FileAccessProvider
@@ -101,6 +103,8 @@ sealed interface PluginImportState {
         val sourceLabel: String? = null,
         /** 来源是否在宿主官方白名单内；只有它为 true 时跳过手输仓库。 */
         val officialSource: Boolean = false,
+        /** 宿主内置来源（如 AiCode 商店）：仓库地址取自索引，可信但不算官方。 */
+        val trustedSource: Boolean = false,
 
         /** Operit 包的能力对照；普通插件包导入为 null。 */
         val operitReport: OperitImportReport? = null
@@ -260,6 +264,15 @@ class PluginsViewModel @Inject constructor(
     private val _refreshing = MutableStateFlow(false)
     val refreshing: StateFlow<Boolean> = _refreshing.asStateFlow()
 
+    /** 各插件运行时进程的只读状态；直接转运行时管理的流，进程起停与失败都会推上来。 */
+    val runtimeProcessStatuses: StateFlow<Map<String, PluginRuntimeProcessStatus>> =
+        pluginRuntimeManager.processStatuses
+
+    /** 插件运行时容器的环境状态；null 表示尚未检测完成。 */
+    private val _runtimeContainerStatus = MutableStateFlow<PluginRuntimeStatus?>(null)
+    val runtimeContainerStatus: StateFlow<PluginRuntimeStatus?> = _runtimeContainerStatus.asStateFlow()
+    private var runtimeStatusJob: Job? = null
+
     private var devWatcherJob: Job? = null
     private val devLastLoaded = mutableMapOf<String, Long>()
 
@@ -287,6 +300,7 @@ class PluginsViewModel @Inject constructor(
                 _downloadMirror.value = storeSettingsRepository.downloadMirror.first()
             }
         }
+        refreshRuntimeStatus()
     }
 
     fun import(uri: Uri) {
@@ -370,8 +384,7 @@ class PluginsViewModel @Inject constructor(
                     if (installSourceChanged(state.preview, state.origin)) {
                         // 来源变了就不沿用旧包拿到的高危授权，启用状态保持原样
                         shizukuPermissionRepository.revoke(result.pluginId)
-                        overlayPermissionRepository.revoke(result.pluginId)
-                        overlayManager.closePlugin(result.pluginId)
+                        overlayManager.revokePermissionAndClosePlugin(result.pluginId)
                     }
                     syncProviders(result.pluginId)
                     pluginHookDispatcher.dispatchPluginInstalled(
@@ -399,6 +412,7 @@ class PluginsViewModel @Inject constructor(
             expectedRepository = storePreview.expectedRepository,
             sourceLabel = storePreview.sourceLabel,
             officialSource = storePreview.officialSource,
+            trustedSource = storePreview.trustedSource,
             operitReport = storePreview.operitReport
         )
     }
@@ -409,6 +423,7 @@ class PluginsViewModel @Inject constructor(
         expectedRepository: String?,
         sourceLabel: String?,
         officialSource: Boolean,
+        trustedSource: Boolean = false,
         operitReport: OperitImportReport? = null
     ) {
         if (_importState.value !is PluginImportState.Idle && _importState.value !is PluginImportState.Failed) return
@@ -418,6 +433,7 @@ class PluginsViewModel @Inject constructor(
             expectedRepository = expectedRepository,
             sourceLabel = sourceLabel,
             officialSource = officialSource,
+            trustedSource = trustedSource,
             operitReport = operitReport
         )
     }
@@ -462,6 +478,26 @@ class PluginsViewModel @Inject constructor(
         viewModelScope.launch(Dispatchers.IO) {
             indexSourceRepository.setCustomSources(_indexSourceText.value.lines())
             storeSettingsRepository.setDownloadMirror(_downloadMirror.value)
+        }
+    }
+
+    /** 重新检测插件运行时容器的环境状态；进入详情页、回到前台或点状态时调用。 */
+    fun refreshRuntimeStatus() {
+        runtimeStatusJob?.cancel()
+        runtimeStatusJob = viewModelScope.launch(Dispatchers.IO) {
+            runCatching { pluginRuntimeManager.runtimeStatus() }
+                .onSuccess { _runtimeContainerStatus.value = it }
+                .onFailure { FileLogger.w(TAG, "读取插件运行时状态失败", it) }
+        }
+    }
+
+    /**
+     * 重启插件运行时：复用已有的 closePlugin 关掉进程，下一次工具/hook 调用会按需重新拉起，
+     * 不另造一套启动流程。
+     */
+    fun restartRuntime(pluginId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            pluginRuntimeManager.closePlugin(pluginId)
         }
     }
 
@@ -538,12 +574,13 @@ class PluginsViewModel @Inject constructor(
             if (manager.plugins.value.none { it.id == id }) {
                 removeProviders(id)
                 shizukuPermissionRepository.revoke(id)
-                overlayPermissionRepository.revoke(id)
+                overlayManager.revokePermissionAndClosePlugin(id)
                 backupPermissionRepository.revoke(id)
+            } else {
+                overlayManager.closePlugin(id)
             }
             pluginTerminalRunner.closePlugin(id)
             tipManager.dismissPlugin(id)
-            overlayManager.closePlugin(id)
         }
     }
 
@@ -566,8 +603,7 @@ class PluginsViewModel @Inject constructor(
             if (granted) {
                 overlayPermissionRepository.grant(plugin.id)
             } else {
-                overlayPermissionRepository.revoke(plugin.id)
-                overlayManager.closePlugin(plugin.id)
+                overlayManager.revokePermissionAndClosePlugin(plugin.id)
             }
         }
     }
@@ -823,8 +859,9 @@ class PluginsViewModel @Inject constructor(
     private companion object {
         const val TAG = "PluginsViewModel"
 
-        /** 插件包与 Operit 包共用的内存读取上限；超出就报「压缩包过大」，不再继续读。 */
-        const val MAX_IMPORT_BYTES = 16 * 1024 * 1024
+        /** 插件包与 Operit 包共用的内存读取上限；超出就报「压缩包过大」，不再继续读。
+         *  必须不小于安装器限额（PluginPackageReader.Limits.maxArchiveBytes）。 */
+        const val MAX_IMPORT_BYTES = 64 * 1024 * 1024
         const val DEV_RELOAD_DEBOUNCE_MS = 500L
         const val SETTINGS_SAVE_DEBOUNCE_MS = 500L
         const val ACTION_TIMEOUT_MS = 10_000L

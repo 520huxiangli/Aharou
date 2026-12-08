@@ -114,7 +114,9 @@ private fun PluginPreviewSheet(
     val manifest = preview.manifest
     val languageTag = currentLanguageTag()
     val expectedRepository = state.expectedRepository
-    val requiresManualRepository = expectedRepository != null && !state.officialSource
+    // 内置可信来源（如 AiCode 商店）由索引直接给出仓库地址，不需要用户手工重敲；
+    // 仍会展示来源与仓库地址供核对，只是省掉这一道输入。
+    val requiresManualRepository = expectedRepository != null && !state.officialSource && !state.trustedSource
     var repositoryInput by rememberSaveable(state.preview.token) { mutableStateOf("") }
     val repositoryMatches = !requiresManualRepository ||
         normalizeRepositoryInput(repositoryInput) == normalizeRepositoryInput(expectedRepository.orEmpty())

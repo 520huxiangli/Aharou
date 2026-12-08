@@ -449,7 +449,8 @@ class PluginManager internal constructor(
         val record = PluginRecord(
             id = manifest.id,
             version = manifest.version.toString(),
-            enabled = existing?.record?.enabled ?: true,
+            // 新装默认停用：插件贡献不自动生效，由使用者确认后再启用；同 ID 更新保留原启停状态。
+            enabled = existing?.record?.enabled ?: false,
             installedAt = clock(),
             origin = origin.kind,
             archiveSha256 = pending.pkg.archiveSha256,

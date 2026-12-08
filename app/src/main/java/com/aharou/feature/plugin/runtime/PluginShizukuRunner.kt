@@ -1,6 +1,5 @@
 package com.aharou.feature.plugin.runtime
 
-import com.aharou.feature.agent.domain.container.BoundedOutput
 import com.aharou.feature.agent.domain.shizuku.ShizukuManager
 import com.aharou.feature.agent.domain.shizuku.ShizukuState
 import com.aharou.feature.plugin.data.PluginShizukuPermissionRepository
@@ -48,8 +47,7 @@ class PluginShizukuRunner @Inject constructor(
         val timeoutMs = timeoutSeconds.coerceIn(1L, MAX_TIMEOUT_SECONDS) * 1000L
         return try {
             val result = shizukuManager.runCommand(trimmed, timeoutMs)
-            val bounded = BoundedOutput().apply { append(result.output) }
-            PluginShizukuResult(bounded.build(), result.exitCode, bounded.truncated)
+            PluginShizukuResult(result.output, result.exitCode, false)
         } catch (e: PluginShizukuException) {
             throw e
         } catch (e: CancellationException) {

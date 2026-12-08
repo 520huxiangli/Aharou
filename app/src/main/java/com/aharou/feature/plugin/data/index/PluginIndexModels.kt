@@ -45,7 +45,9 @@ data class PluginIndexPlugin(
     val license: String? = null,
     val tags: List<String> = emptyList(),
     val version: String? = null,
-    @SerialName("min_app_version") val minAppVersion: String? = null
+    @SerialName("min_app_version") val minAppVersion: String? = null,
+    /** AiCode 商店用插件接口版本作门槛；与 App 版本不同源，优先于 [minAppVersion]。 */
+    @SerialName("min_plugin_api_version") val minPluginApiVersion: String? = null
 )
 
 /**
@@ -100,7 +102,15 @@ object PluginTags {
     const val MCP = "mcp"
     const val UI = "ui"
     const val INTEGRATION = "integration"
+    const val EDITOR = "editor"
     const val OTHER = "other"
 
-    val ALL = setOf(PROVIDER, TOOL, SKILL, AGENT, MCP, UI, INTEGRATION, OTHER)
+    val ALL = setOf(PROVIDER, TOOL, SKILL, AGENT, MCP, UI, INTEGRATION, EDITOR, OTHER)
+
+    /**
+     * 把索引里的标签收敛到本版本认识的集合：未知标签归入 [OTHER]。
+     * 索引仓库新增标签时，旧版本 App 仍能正常展示与筛选，而不是解析失败。
+     */
+    fun normalize(tags: List<String>): List<String> =
+        tags.map { tag -> tag.takeIf { it in ALL } ?: OTHER }.distinct()
 }

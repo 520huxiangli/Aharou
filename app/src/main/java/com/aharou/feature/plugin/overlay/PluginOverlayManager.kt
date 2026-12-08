@@ -288,6 +288,17 @@ class PluginOverlayManager @Inject constructor(
         }
     }
 
+    /**
+     * 撤销悬浮窗授权并关闭该插件的窗口，两步必须在同一把锁内完成：
+     * 重建协程若在中间读到「已撤销但窗口未关」，会再弹一次窗。
+     */
+    suspend fun revokePermissionAndClosePlugin(pluginId: String) {
+        createMutex.withLock {
+            permissionRepository.revoke(pluginId)
+            closePlugin(pluginId)
+        }
+    }
+
     fun reloadPlugin(pluginId: String) {
         scope.launch {
             val granted = permissionRepository.isGranted(pluginId) && Settings.canDrawOverlays(context)

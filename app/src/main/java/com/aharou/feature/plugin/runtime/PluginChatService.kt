@@ -69,7 +69,10 @@ class PluginChatService @Inject constructor(
     private val runStateStore: AgentRunStateStore,
     private val toolPermissionManager: ToolPermissionManager,
     private val askUserQuestionManager: AskUserQuestionManager,
-    private val planApprovalManager: PlanApprovalManager
+    private val planApprovalManager: PlanApprovalManager,
+    // 延迟注入打破 Hilt 循环：Dispatcher 依赖 RuntimeManager 依赖 HostApiDispatcher 依赖本类，
+    // 而本类又要调 Dispatcher 的展示改写钩子；Lazy 让实例化延到首次真正使用。
+    private val hookDispatcher: dagger.Lazy<PluginHookDispatcher>
 ) {
 
     suspend fun listSessions(pluginId: String, params: JsonObject): JsonElement {
@@ -161,7 +164,8 @@ class PluginChatService @Inject constructor(
         val text = PluginHostPaths.requireString(params, "text")
         if (text.isBlank()) throw paramInvalid("text is blank")
         if (text.length > MAX_MESSAGE_CHARS) throw paramInvalid("text too long")
-        submit(AgentChatRequest.Send(session.id, text, session.workspacePath))
+        val restored = restorePlaceholders(session.id, OUTGOING_MESSAGE_ID, text)
+        submit(AgentChatRequest.Send(session.id, restored, session.workspacePath))
         return buildJsonObject {
             put("sessionId", session.id)
             put("accepted", true)
@@ -192,7 +196,8 @@ class PluginChatService @Inject constructor(
         val startedAt = System.currentTimeMillis()
         val baseline = agentMessageDao.getMessagesPageDescending(session.id, null, null, 1)
             .firstOrNull()?.timestamp ?: 0L
-        submit(AgentChatRequest.Send(session.id, text, session.workspacePath))
+        val restored = restorePlaceholders(session.id, OUTGOING_MESSAGE_ID, text)
+        submit(AgentChatRequest.Send(session.id, restored, session.workspacePath))
 
         // 本轮开始前不能直接 awaitIdle：状态还是上一轮留下的 idle，会立刻返回旧结果。
         val startDeadline = startedAt + minOf(timeoutMs, RUN_START_TIMEOUT_MS)
@@ -219,9 +224,11 @@ class PluginChatService @Inject constructor(
         val remaining = (startedAt + timeoutMs - System.currentTimeMillis()).coerceAtLeast(0L)
         val snapshot = runStateStore.awaitIdle(session.id, remaining)
         val reply = latestAssistantAfter(session.id, baseline)
+        val replyText = reply?.content.orEmpty()
+        val displayText = if (reply == null) replyText else restorePlaceholders(session.id, reply.id, replyText)
         return buildJsonObject {
             put("sessionId", session.id)
-            put("text", capText(reply?.content.orEmpty(), MAX_REPLY_CHARS))
+            put("text", capText(displayText, MAX_REPLY_CHARS))
             put("hasReply", reply != null)
             reply?.let {
                 put("messageId", it.id)
@@ -488,6 +495,15 @@ class PluginChatService @Inject constructor(
         snapshot.finishedAt?.let { put("finishedAt", it) }
     }
 
+    /**
+     * 消息进出插件前还原各插件自己的占位符。插件超时、返回格式错误或整体还原失败都按原文
+     * 继续：占位符只是展示优化，不能拦住消息发送或回复返回。
+     */
+    private suspend fun restorePlaceholders(sessionId: String, messageId: String, text: String): String {
+        if (!text.contains(PLACEHOLDER_PREFIX)) return text
+        return hookDispatcher.get().transformChatMessageDisplay(sessionId, messageId, text) ?: text
+    }
+
     private fun submit(request: AgentChatRequest) {
         if (!requestBus.isAttached) {
             throw PluginHostException("CHAT_UI_UNAVAILABLE", "chat UI is not available")
@@ -641,6 +657,11 @@ class PluginChatService @Inject constructor(
     private companion object {
         const val DEFAULT_LIST_LIMIT = 50
         const val MAX_LIST_LIMIT = 200
+        /** 插件发出的消息还没有消息 ID；还原 hook 的 payload 只需要一个稳定标识。 */
+        const val OUTGOING_MESSAGE_ID = "outgoing"
+
+        const val PLACEHOLDER_PREFIX = "{{AICODE_REDACT:"
+
         const val DEFAULT_MESSAGE_LIMIT = 50
         const val MAX_MESSAGE_LIMIT = 200
         const val MAX_TITLE_CHARS = 100

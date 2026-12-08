@@ -1,5 +1,6 @@
 package com.aharou.feature.plugin.domain
 
+import com.aharou.core.util.FileLogger
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -66,7 +67,14 @@ internal object PluginHookParser {
                 ok = false
             }
             val id = item["id"]?.stringOrNull()?.takeIf { PluginManifestParser.LOCAL_ID.matches(it) }
-            val event = item["event"]?.stringOrNull()?.takeIf { it in PluginHookEvents.ALL }
+            val rawEvent = item["event"]?.stringOrNull()
+            val event = rawEvent?.takeIf { it in PluginHookEvents.ALL }
+            if (rawEvent != null && event == null) {
+                // 红线：校验只诊断不阻断。宿主尚未实现的观察事件跳过该条并留诊断，
+                // 不因一个事件名让整个插件装不上。
+                FileLogger.w("PluginHookParser", "跳过不支持的插件事件: $rawEvent")
+                return@forEachIndexed
+            }
             val handler = item["handler"]?.stringOrNull()?.trim()
                 ?.takeIf { PluginManifestParser.HANDLER_NAME.matches(it) }
             val mode = when (val rawMode = item["mode"]) {

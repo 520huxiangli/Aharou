@@ -450,7 +450,8 @@ class OperitMarketClient @Inject constructor(
         private const val MAX_PAGE_BYTES = 2L * 1024 * 1024
 
         /** 与 Operit 导入器共用的包体积上限。 */
-        private const val MAX_PACKAGE_BYTES = 16L * 1024 * 1024
+        /** 与安装器限额一致，避免下载成功却装不上。 */
+        private const val MAX_PACKAGE_BYTES = 64L * 1024 * 1024
 
         private const val DEFAULT_PAGE_SIZE = 100
 

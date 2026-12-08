@@ -3,6 +3,9 @@ package com.aharou.feature.editor.lsp
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.container.LinuxContainerEngine
 import com.aharou.feature.agent.domain.container.RuntimeProcessStore
+import com.aharou.feature.editor.domain.PluginCompletionStore
+import com.aharou.feature.editor.domain.TextMateSetup
+import com.aharou.feature.plugin.domain.PluginManager
 import com.aharou.feature.settings.data.repository.ContainerSettingsRepository
 import com.aharou.feature.workspace.data.repository.WorkspaceRepository
 import com.aharou.feature.workspace.domain.PathHomeResolver
@@ -53,7 +56,8 @@ class EditorLspManager @Inject constructor(
     private val pathHomeResolver: PathHomeResolver,
     private val runtimeProcessStore: RuntimeProcessStore,
     private val workspaceRepository: WorkspaceRepository,
-    private val containerSettingsRepository: ContainerSettingsRepository
+    private val containerSettingsRepository: ContainerSettingsRepository,
+    private val pluginManager: PluginManager
 ) {
 
     private companion object {
@@ -74,6 +78,56 @@ class EditorLspManager @Inject constructor(
         scope.launch {
             containerSettingsRepository.activeProfileIdFlow.drop(1).collect {
                 FileLogger.i(TAG, "容器 profile 变化，关闭语言服务器并清理残留")
+                closeAll()
+            }
+        }
+        // 插件声明/撤销语言服务器：同步到目录；定义有变化时关掉已有项目，下次 attach 按新定义重建。
+        scope.launch {
+            var signature: String? = null
+            pluginManager.plugins.collectLatest { list ->
+                val sources = list.filter { it.isActive }.associate { plugin ->
+                    plugin.id to (plugin.manifest?.languageServers ?: emptyList()).map { server ->
+                        LspServerCatalog.Entry(
+                            extension = null,
+                            languageId = server.languageId,
+                            fileExtensions = server.extensions + server.filenames,
+                            program = server.program,
+                            args = server.args
+                        )
+                    }
+                }
+                val next = sources.toString() + list.filter { it.isActive }
+                    .joinToString { "${it.id}:${it.manifest?.languages?.size ?: 0}:${it.manifest?.completions?.size ?: 0}" }
+                if (next == signature) return@collectLatest
+                signature = next
+                LspServerCatalog.setPluginSources(sources)
+                // 插件语法同步：先清映射，再按当前启用插件重新注册；已解析的 grammar 不会重复解析。
+                TextMateSetup.resetPluginLanguages()
+                list.filter { it.isActive }.forEach { plugin ->
+                    val languages = plugin.manifest?.languages.orEmpty()
+                    if (languages.isNotEmpty()) {
+                        TextMateSetup.registerPluginLanguages(
+                            plugin.id,
+                            pluginManager.installDirFor(plugin.id),
+                            languages
+                        )
+                    }
+                }
+                // 补全词表：禁用/卸载后不再参与匹配，启用列表变化时整体重算。
+                PluginCompletionStore.setSources(
+                    list.filter { it.isActive }.mapNotNull { plugin ->
+                        val completions = plugin.manifest?.completions.orEmpty()
+                        if (completions.isEmpty()) {
+                            null
+                        } else {
+                            plugin.id to PluginCompletionStore.source(
+                                plugin.id,
+                                pluginManager.installDirFor(plugin.id),
+                                completions
+                            )
+                        }
+                    }.toMap()
+                )
                 closeAll()
             }
         }
@@ -122,9 +176,10 @@ class EditorLspManager @Inject constructor(
         // 挂载前先异步扫一遍上次残留的语言服务器（失败不阻断本次挂载）。
         scope.launch { runCatching { reapOrphanServers() } }
         val entry = LspServerCatalog.byPath(containerFilePath) ?: return false
-        val cached = installer.cachedStatus(entry.extension)
-        val status = cached ?: installer.probe(entry.extension)
-        if (status !is ExtensionStatus.Installed) {
+        // 插件声明的服务器没有内置安装/探活条目：用户需自己在容器里装，这里直接放行；
+        // 连不上由 connect 失败留日志，不阻断 TextMate 着色。
+        val status = entry.extension?.let { ext -> installer.cachedStatus(ext) ?: installer.probe(ext) }
+        if (status != null && status !is ExtensionStatus.Installed) {
             FileLogger.d(TAG, "${entry.languageId} 语言服务器不可用（$status），保持 TextMate")
             return false
         }
@@ -210,7 +265,7 @@ class EditorLspManager @Inject constructor(
     /** 语言服务器进程的持有者（每个容器内项目根一个）。首次使用时注册收录的服务器定义。 */
     private fun project(): LspProject = projects.getOrPut(projectRoot) {
         LspProject(projectRoot).apply {
-            LspServerCatalog.ALL.forEach { entry ->
+            LspServerCatalog.all().forEach { entry ->
                 runCatching { addServerDefinition(ContainerLanguageServerDefinition(entry, engine, projectRoot)) }
                     .onFailure { FileLogger.w(TAG, "注册语言服务器定义失败: ${entry.languageId}", it) }
             }

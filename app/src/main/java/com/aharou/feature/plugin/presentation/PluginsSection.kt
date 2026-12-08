@@ -231,12 +231,19 @@ private fun InstalledPluginsPage(
     onOpenDetail: (InstalledPlugin) -> Unit,
     onToggleEnabled: (InstalledPlugin, Boolean) -> Unit
 ) {
-    val filteredPlugins = remember(plugins, searchQuery, languageTag) {
+    // 0 全部 / 1 已启用 / 2 已停用；纯前端筛选。
+    var enabledFilter by rememberSaveable { mutableIntStateOf(0) }
+    val filteredPlugins = remember(plugins, searchQuery, languageTag, enabledFilter) {
+        val scoped = when (enabledFilter) {
+            1 -> plugins.filter { it.record.enabled }
+            2 -> plugins.filter { !it.record.enabled }
+            else -> plugins
+        }
         val query = searchQuery.trim().lowercase()
         if (query.isEmpty()) {
-            plugins
+            scoped
         } else {
-            plugins.filter { plugin ->
+            scoped.filter { plugin ->
                 plugin.displayName(languageTag).lowercase().contains(query) ||
                     plugin.id.lowercase().contains(query) ||
                     plugin.manifest?.publisher?.lowercase()?.contains(query) == true ||
@@ -268,12 +275,24 @@ private fun InstalledPluginsPage(
                     )
                 }
             }
-            if (plugins.size >= 3) {
+            if (plugins.isNotEmpty()) {
                 item(key = "search", contentType = "search") {
                     ModelSearchField(
                         query = searchQuery,
                         onQueryChange = onSearchQueryChange,
                         placeholder = stringResource(R.string.plugins_search_placeholder),
+                        modifier = Modifier.padding(bottom = Spacing.xs)
+                    )
+                }
+                item(key = "filters", contentType = "filters") {
+                    SegmentedTabs(
+                        selected = enabledFilter,
+                        labels = listOf(
+                            stringResource(R.string.common_all),
+                            stringResource(R.string.common_enabled),
+                            stringResource(R.string.common_disabled)
+                        ),
+                        onSelect = { enabledFilter = it },
                         modifier = Modifier.padding(bottom = Spacing.xs)
                     )
                 }
@@ -594,6 +613,10 @@ private fun PluginNativeConfigContent(
     val manifest = plugin.manifest
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val pluginsViewModel: PluginsViewModel = hiltViewModel()
+    val runtimeProcessStatuses by pluginsViewModel.runtimeProcessStatuses.collectAsStateWithLifecycle()
+    val runtimeContainerStatus by pluginsViewModel.runtimeContainerStatus.collectAsStateWithLifecycle()
+    LaunchedEffect(plugin.id) { pluginsViewModel.refreshRuntimeStatus() }
     var canDrawOverlays by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -647,6 +670,16 @@ private fun PluginNativeConfigContent(
 
         // 插件声明的交互入口：与详情页同屏直接打开，不再要求用户去侧栏找。
         PluginUiEntriesSection(plugin = plugin, languageTag = languageTag)
+
+        if (plugin.content.runtime != null) {
+            PluginRuntimeCard(
+                plugin = plugin,
+                processStatus = runtimeProcessStatuses[plugin.id],
+                containerStatus = runtimeContainerStatus,
+                onRefreshContainer = { pluginsViewModel.refreshRuntimeStatus() },
+                onRestart = { pluginsViewModel.restartRuntime(plugin.id) }
+            )
+        }
 
         if (plugin.content.shizuku != null || plugin.content.overlay != null || plugin.content.backup != null) {
             SettingsGroupHeader(text = stringResource(R.string.plugins_permissions_section))
@@ -793,14 +826,11 @@ private fun PluginNativeConfigContent(
                 )
             }
 
-            SettingsGroupHeader(text = stringResource(R.string.plugins_section_contents))
-            SettingsGroup {
-                PluginContentRows(
-                    content = plugin.content,
-                    languageTag = languageTag,
-                    active = plugin.isActive
-                )
-            }
+            PluginCapabilityGroupsSection(
+                content = plugin.content,
+                languageTag = languageTag,
+                active = plugin.isActive
+            )
         }
 
         val dependency = plugin.content.runtime?.dependencies

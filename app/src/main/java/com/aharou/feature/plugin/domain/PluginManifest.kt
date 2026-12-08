@@ -186,6 +186,18 @@ object PluginHookEvents {
     /** 插件停用生效前；此时插件仍可运行。 */
     const val PLUGIN_DISABLED = "plugin.disabled"
 
+    /** 宿主前后台切换（payload: `foreground`）；用于插件跟随交互时机做切换。 */
+    const val APP_FOREGROUND_CHANGED = "app.foreground.changed"
+
+    /** 当前工作区切换（payload: `path` 与 `previousPath`）。 */
+    const val WORKSPACE_CHANGED = "workspace.changed"
+
+    /** 新建会话（payload: `sessionId`）。 */
+    const val CHAT_SESSION_CREATED = "chat.session.created"
+
+    /** 切换会话（payload: `sessionId`、`previousSessionId`）。 */
+    const val CHAT_SESSION_SELECTED = "chat.session.selected"
+
     /** 一次完整备份开始写入归档前；payload 带插件暂存目录，插件把额外数据写入其中。 */
     const val BACKUP_EXPORT_BEFORE = "backup.export.before"
 
@@ -198,11 +210,14 @@ object PluginHookEvents {
      */
     const val CHAT_TAG = "chat.tag"
 
+    /** 聊天消息展示前的文本改写：插件按各自规则还原占位符，多插件串行处理。 */
+    const val CHAT_MESSAGE_DISPLAY = "chat.message.display"
+
     /** 涉及备份文件与使用者数据的事件；声明这些事件必须同时声明 contributes.backup。 */
     val BACKUP = setOf(BACKUP_EXPORT_BEFORE, BACKUP_IMPORT_FINISHED)
 
     /** 只允许 `mode: "transform"` 的事件。 */
-    val TRANSFORM = setOf(AGENT_TOOL_BEFORE, AGENT_TOOL_AFTER, AGENT_HTTP_BEFORE)
+    val TRANSFORM = setOf(AGENT_TOOL_BEFORE, AGENT_TOOL_AFTER, AGENT_HTTP_BEFORE, CHAT_MESSAGE_DISPLAY)
 
     /** 只允许 `mode: "review"` 的事件。 */
     val REVIEW = setOf(AGENT_PERMISSION_REVIEW)
@@ -224,9 +239,14 @@ object PluginHookEvents {
         PLUGIN_UNINSTALLED,
         PLUGIN_ENABLED,
         PLUGIN_DISABLED,
+        APP_FOREGROUND_CHANGED,
+        WORKSPACE_CHANGED,
+        CHAT_SESSION_CREATED,
+        CHAT_SESSION_SELECTED,
         BACKUP_EXPORT_BEFORE,
         BACKUP_IMPORT_FINISHED,
-        CHAT_TAG
+        CHAT_TAG,
+        CHAT_MESSAGE_DISPLAY
     )
 }
 
@@ -350,10 +370,18 @@ data class PluginManifest(
     val chatTags: List<PluginChatTagRef> = emptyList(),
     val mcp: List<PluginMcpRef> = emptyList(),
     val providers: List<PluginProviderRef> = emptyList(),
+    /** 外部会话源声明；消息分页与会话操作由插件 runtime 的 handlers 提供。 */
+    val sessions: List<PluginExternalSessionRef> = emptyList(),
     val shizuku: PluginShizukuRef? = null,
     val overlay: PluginOverlayRef? = null,
     val backup: PluginBackupRef? = null,
     val modelAccess: PluginModelAccessRef? = null,
+    /** TextMate 语法贡献；登录器按 scope 名注册，插件禁用时注销。 */
+    val languages: List<PluginLanguageRef> = emptyList(),
+    /** 补全词表贡献：按扩展名 / 文件名挂到编辑器。 */
+    val completions: List<PluginCompletionRef> = emptyList(),
+    /** 声明式语言服务器：由宿主在容器内启动，不经过插件 runtime。 */
+    val languageServers: List<PluginLanguageServerRef> = emptyList(),
     val configPage: String? = null,
     /** 内置图标名，或包内 `.png` / `.webp` 相对路径；缺省用宿主默认图标。 */
     val icon: String? = null
@@ -361,9 +389,11 @@ data class PluginManifest(
     /** 清单声明的贡献总数。 */
     val contributionCount: Int
         get() = skills.size + agents.size + workspaceTools.size + uiEntries.size +
-            tools.size + hooks.size + chatTags.size + mcp.size + providers.size + (if (shizuku != null) 1 else 0) +
+            tools.size + hooks.size + chatTags.size + mcp.size + providers.size + sessions.size +
+            (if (shizuku != null) 1 else 0) +
             (if (overlay != null) 1 + overlay.surfaces.size else 0) + (if (backup != null) 1 else 0) +
-            (if (modelAccess != null) 1 else 0) + (if (configPage != null) 1 else 0)
+            (if (modelAccess != null) 1 else 0) + languages.size + completions.size + languageServers.size +
+            (if (configPage != null) 1 else 0)
 }
 
 /** 安装与加载过程中的失败原因。UI 按 [PluginErrorCode] 取本地化文案，[detail] 是语言无关的定位信息。 */

@@ -293,6 +293,16 @@ object PluginHostApiCatalog {
         m("ports.close", PROCESS_ONLY),
         m("ports.list", PROCESS_ONLY),
 
+        // 外部会话（仅进程侧）：插件写自己声明过的会话源，以及向使用者发起原生结构化问答
+        m("sessions.upsert", PROCESS_ONLY),
+        m("sessions.remove", PROCESS_ONLY),
+        m("sessions.replaceAll", PROCESS_ONLY),
+        m("sessions.setLoading", PROCESS_ONLY),
+        m("sessions.setError", PROCESS_ONLY),
+        m("sessions.setThinking", PROCESS_ONLY),
+        m("sessions.requestQuestion", PROCESS_ONLY),
+        m("sessions.cancelQuestion", PROCESS_ONLY),
+
         m("plugin.invoke", PAGE_ONLY),
 
         m("context", PAGE_AND_OVERLAY)

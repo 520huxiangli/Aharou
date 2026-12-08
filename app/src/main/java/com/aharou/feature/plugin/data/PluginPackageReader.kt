@@ -34,11 +34,18 @@ sealed interface PackageReadResult {
  */
 class PluginPackageReader(private val limits: Limits = Limits()) {
 
+    /**
+     * 安装包限额。默认值面向「随包携带编译好的二进制」场景：静态链接的 Go / Rust 产物
+     * 单个就常达 10~30 MiB，且本身已是打包格式、压缩比很低，因此压缩包与解压总量都要留出余量。
+     *
+     * [maxEntries] 同时约束带前端构建产物的插件；侧载（[PluginDevPackageBuilder]）必须复用
+     * 这里的默认值，否则会出现「打包成功、安装被拒」。
+     */
     data class Limits(
-        val maxArchiveBytes: Long = 16L * 1024 * 1024,
-        val maxEntries: Int = 512,
-        val maxEntryBytes: Long = 4L * 1024 * 1024,
-        val maxTotalBytes: Long = 32L * 1024 * 1024
+        val maxArchiveBytes: Long = 64L * 1024 * 1024,
+        val maxEntries: Int = 2000,
+        val maxEntryBytes: Long = 32L * 1024 * 1024,
+        val maxTotalBytes: Long = 128L * 1024 * 1024
     )
 
     private class Rejected(val error: PluginError) : Exception(null, null, false, false)

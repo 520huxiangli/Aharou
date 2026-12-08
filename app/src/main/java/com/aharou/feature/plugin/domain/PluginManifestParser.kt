@@ -1,5 +1,6 @@
 package com.aharou.feature.plugin.domain
 
+import com.aharou.core.util.FileLogger
 import java.net.URI
 import java.net.URISyntaxException
 import kotlinx.serialization.json.Json
@@ -26,6 +27,7 @@ sealed interface ManifestParseResult {
  * 只做静态结构校验，不读取包内其他文件，也不执行任何代码。
  */
 object PluginManifestParser {
+    private const val TAG = "PluginManifestParser"
     const val MAX_MANIFEST_BYTES = 256 * 1024
 
     fun parse(text: String, hostApi: SemVer = PluginApi.VERSION): ManifestParseResult {
@@ -107,6 +109,12 @@ object PluginManifestParser {
     }
 
     private class Reader(private val hostApi: SemVer) {
+
+        private val languageContributions = PluginLanguageContributionReader(
+            localId = LOCAL_ID,
+            onError = { code, detail -> err(code, detail) },
+            parseLocalized = { raw, path, max -> parseLocalized(raw, path, max) }
+        )
         private val errors = mutableListOf<PluginError>()
 
         private fun err(code: PluginErrorCode, detail: String = "") {
@@ -132,7 +140,7 @@ object PluginManifestParser {
             val needsRuntime = contributes != null && (
                 contributes.tools.isNotEmpty() || contributes.hooks.isNotEmpty() ||
                     contributes.chatTags.isNotEmpty() ||
-                    contributes.uiEntries.any { it.handler != null }
+                    contributes.uiEntries.any { it.handler != null } || contributes.sessions.isNotEmpty()
                 )
             if (needsRuntime && runtime == null) missing("runtime")
             if (errors.isNotEmpty()) return ManifestParseResult.Failure(errors.toList())
@@ -162,6 +170,10 @@ object PluginManifestParser {
                     overlay = contributes.overlay,
                     backup = contributes.backup,
                     modelAccess = contributes.modelAccess,
+                    languages = contributes.languages,
+                    completions = contributes.completions,
+                    languageServers = contributes.languageServers,
+                    sessions = contributes.sessions,
                     configPage = contributes.configPage ?: readConfigPage(obj["configPage"], "configPage"),
                     icon = icon
                 )
@@ -402,6 +414,10 @@ object PluginManifestParser {
             val overlay: PluginOverlayRef?,
             val backup: PluginBackupRef?,
             val modelAccess: PluginModelAccessRef?,
+            val languages: List<PluginLanguageRef>,
+            val completions: List<PluginCompletionRef>,
+            val languageServers: List<PluginLanguageServerRef>,
+            val sessions: List<PluginExternalSessionRef>,
             val configPage: String?
         )
 
@@ -409,15 +425,26 @@ object PluginManifestParser {
             val raw = obj["contributes"] ?: return null.also { missing("contributes") }
             val contributes = raw as? JsonObject ?: return null.also { invalid("contributes") }
             var ok = true
+            // 红线：校验只诊断不阻断。旧版本客户端遇到新贡献类型时忽略它并留诊断，
+            // 而不是让整个插件装不上；插件其余能力照常可用。
+            var sawUnknownContribution = false
             contributes.keys.filter {
                 it != "skills" && it != "agents" && it != "workspaceTools" && it != "uiEntries" &&
                     it != "tools" && it != "hooks" && it != "mcp" && it != "providers" &&
                     it != "shizuku" && it != "overlay" && it != "backup" && it != "modelAccess" &&
-                    it != "configPage"
+                    it != "configPage" && it != "sessions"
             }.forEach {
-                err(PluginErrorCode.UNSUPPORTED_CONTRIBUTION, it)
-                ok = false
+                sawUnknownContribution = true
+                FileLogger.w(TAG, "忽略不支持的贡献类型: $it")
             }
+            val sessions = PluginExternalSessionContributionReader(LOCAL_ID, HANDLER_NAME, { code, detail -> err(code, detail) }, { raw, path, max -> parseLocalized(raw, path, max) }).readSessions(contributes["sessions"], "contributes.sessions") ?: run { ok = false; emptyList() }
+            val languages = languageContributions.readLanguages(contributes["languages"], "contributes.languages")
+                ?: run { ok = false; emptyList() }
+            val completions = languageContributions.readCompletions(contributes["completions"], "contributes.completions")
+                ?: run { ok = false; emptyList() }
+            val languageServers = languageContributions.readLanguageServers(
+                contributes["languageServers"], "contributes.languageServers"
+            ) ?: run { ok = false; emptyList() }
             val skills = readContributionList(contributes["skills"], "contributes.skills") ?: run { ok = false; emptyList() }
             val agents = readContributionList(contributes["agents"], "contributes.agents") ?: run { ok = false; emptyList() }
             val workspaceTools = readWorkspaceTools(contributes["workspaceTools"], "contributes.workspaceTools") ?: run { ok = false; emptyList() }
@@ -469,16 +496,17 @@ object PluginManifestParser {
                 }
             }
             val configPage = readConfigPage(contributes["configPage"], "contributes.configPage")
-            if (ok && skills.isEmpty() && agents.isEmpty() && workspaceTools.isEmpty() && uiEntries.isEmpty() &&
+            if (ok && !sawUnknownContribution && skills.isEmpty() && agents.isEmpty() && workspaceTools.isEmpty() && uiEntries.isEmpty() &&
                 tools.isEmpty() && hooks.isEmpty() && chatTags.isEmpty() && mcp.isEmpty() && providers.isEmpty() &&
-                shizuku == null && overlay == null && backup == null && modelAccess == null && configPage == null
+                shizuku == null && overlay == null && backup == null && modelAccess == null &&
+                languages.isEmpty() && completions.isEmpty() && languageServers.isEmpty() && sessions.isEmpty() && configPage == null
             ) {
                 invalid("contributes")
                 ok = false
             }
             return if (ok) Contributes(
                 skills, agents, workspaceTools, uiEntries, tools, hooks, chatTags, mcp, providers,
-                shizuku, overlay, backup, modelAccess, configPage
+                shizuku, overlay, backup, modelAccess, languages, completions, languageServers, sessions, configPage
             ) else null
         }
 

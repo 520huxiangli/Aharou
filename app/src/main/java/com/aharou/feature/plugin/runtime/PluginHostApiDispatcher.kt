@@ -65,7 +65,9 @@ class PluginHostApiDispatcher @Inject constructor(
     private val softwareSettingsService: PluginSoftwareSettingsService,
     private val bluetoothService: PluginBluetoothService,
     private val browserService: PluginBrowserService,
-    private val workflowHostApi: WorkflowHostApi
+    private val workflowHostApi: WorkflowHostApi,
+    private val externalSessionHostService: ExternalSessionHostService,
+    private val externalSessionQuestionService: ExternalSessionQuestionService
 ) {
 
     /**
@@ -414,6 +416,21 @@ class PluginHostApiDispatcher @Inject constructor(
             "ports.close" -> portService.close(pluginId, params)
             "ports.list" -> portService.list(pluginId)
 
+            // 外部会话（仅进程侧）：插件写自己声明过的会话源，并向使用者发起原生结构化问答。
+            // 会话的增删改查仍由宿主驱动插件（sessions.invoke），不走这里。
+            "sessions.upsert" -> externalSessionHostService.upsert(pluginId, params)
+            "sessions.remove" -> externalSessionHostService.remove(pluginId, params).also {
+                externalSessionQuestionService.revokeMissingSessions()
+            }
+            "sessions.replaceAll" -> externalSessionHostService.replaceAll(pluginId, params).also {
+                externalSessionQuestionService.revokeMissingSessions()
+            }
+            "sessions.setLoading" -> externalSessionHostService.setLoading(pluginId, params)
+            "sessions.setError" -> externalSessionHostService.setError(pluginId, params)
+            "sessions.setThinking" -> externalSessionHostService.setThinking(pluginId, params)
+            "sessions.requestQuestion" -> externalSessionQuestionService.requestQuestion(pluginId, params)
+            "sessions.cancelQuestion" -> externalSessionQuestionService.cancelQuestion(pluginId, params)
+
             else -> throw unknownMethod(origin, method)
         }
     }
@@ -500,7 +517,8 @@ class PluginHostApiDispatcher @Inject constructor(
         val timeoutSeconds = (params["timeout"] as? JsonPrimitive)?.longOrNull
             ?: PluginHostPaths.DEFAULT_BASH_TIMEOUT_SECONDS
         val timeoutMs = timeoutSeconds.coerceIn(1L, PluginHostPaths.MAX_BASH_TIMEOUT_SECONDS) * 1000L
-        val result = commandEngine.runCommandSyncWithExit(command, workspaceRoot(), timeoutMs)
+        // 插件路径不走 AI 工具链的限幅：输出原样返回，只在硬上限处截断。
+        val result = commandEngine.runCommandSyncUnbounded(command, workspaceRoot(), timeoutMs)
         return buildJsonObject {
             put("output", result.output)
             put("exitCode", result.exitCode)

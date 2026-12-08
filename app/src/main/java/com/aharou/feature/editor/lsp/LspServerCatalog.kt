@@ -8,13 +8,18 @@ package com.aharou.feature.editor.lsp
  */
 object LspServerCatalog {
 
-    /** 一条语言扩展：一个语言标识 + 一组扩展名 + 容器内可执行文件与参数。 */
+    /**
+     * 一条语言扩展：一个语言标识 + 一组扩展名 + 容器内可执行文件与参数。
+     *
+     * [extension] 为 null 表示由插件声明（没有内置安装/探活条目）；[sourcePluginId] 用于插件禁用时注销。
+     */
     data class Entry(
-        val extension: LanguageExtension,
+        val extension: LanguageExtension?,
         val languageId: String,
         val fileExtensions: List<String>,
         val program: String,
-        val args: List<String> = emptyList()
+        val args: List<String> = emptyList(),
+        val sourcePluginId: String? = null
     )
 
     /** Lua：Alpine 自带包（`apk add lua-language-server`），无额外运行时，最省。 */
@@ -77,10 +82,36 @@ object LspServerCatalog {
         // 条目的 program 与枚举的 command 必须一致：前者拼进容器启动命令，后者用于探活与安装，
         // 一旦分叉就会出现「装好了却起不来」且难查。这里在类初始化时直接拦下。
         ALL.forEach { entry ->
-            require(entry.program == entry.extension.command) {
+            val ext = requireNotNull(entry.extension) { "内置条目必须带 LanguageExtension" }
+            require(entry.program == ext.command) {
                 "LspServerCatalog 条目与 LanguageExtension 不一致：${entry.languageId} " +
-                    "program=${entry.program} command=${entry.extension.command}"
+                    "program=${entry.program} command=${ext.command}"
             }
+        }
+    }
+
+    /** 插件声明的服务器；内置条目不可被覆盖，注册/注销只动这一份。 */
+    private val pluginEntries = java.util.concurrent.CopyOnWriteArrayList<Entry>()
+
+    /** 内置 + 插件条目。 */
+    fun all(): List<Entry> = ALL + pluginEntries
+
+    /** 插件启用/安装时注册；同一插件重复注册会先清掉旧条目。 */
+    fun registerPlugin(pluginId: String, entries: List<Entry>) {
+        pluginEntries.removeIf { it.sourcePluginId == pluginId }
+        pluginEntries += entries.map { it.copy(sourcePluginId = pluginId) }
+    }
+
+    /** 插件禁用/卸载时注销它声明的服务器。 */
+    fun unregisterPlugin(pluginId: String) {
+        pluginEntries.removeIf { it.sourcePluginId == pluginId }
+    }
+
+    /** 用当前启用插件声明的服务器整体替换插件条目；禁用/卸载的条目自动消失。 */
+    fun setPluginSources(sources: Map<String, List<Entry>>) {
+        pluginEntries.clear()
+        sources.forEach { (pluginId, entries) ->
+            pluginEntries += entries.map { it.copy(sourcePluginId = pluginId) }
         }
     }
 
@@ -88,6 +119,6 @@ object LspServerCatalog {
     fun byPath(path: String): Entry? {
         val ext = path.substringAfterLast('.', "").lowercase()
         if (ext.isEmpty()) return null
-        return ALL.firstOrNull { ext in it.fileExtensions }
+        return all().firstOrNull { ext in it.fileExtensions }
     }
 }

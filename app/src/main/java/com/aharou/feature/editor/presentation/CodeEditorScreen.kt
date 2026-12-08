@@ -64,6 +64,8 @@ import com.aharou.R
 import com.aharou.core.theme.Spacing
 import com.aharou.feature.editor.data.EditorSettings
 import com.aharou.feature.editor.domain.EditorSessionManager
+import com.aharou.feature.editor.domain.PluginCompletionLanguage
+import com.aharou.feature.editor.domain.PluginCompletionStore
 import com.aharou.feature.editor.domain.TextMateSetup
 import com.aharou.feature.editor.domain.diagnostics.EditorDiagnostics
 import com.aharou.feature.editor.presentation.component.EditorCloseTabDialog
@@ -765,7 +767,15 @@ private fun EditorSurface(
                 applyThemedBackground(this, themeSurface)
                 applyLineNumberBackground(this, dark)
                 state.scopeName?.let { scope ->
-                    setEditorLanguage(TextMateLanguage.create(scope, false))
+                    val language = TextMateLanguage.create(scope, false)
+                    // 有插件词表匹配当前文件时包一层补全，其余行为仍由 TextMate 语言提供。
+                    setEditorLanguage(
+                        if (PluginCompletionStore.matches(state.path)) {
+                            PluginCompletionLanguage(language, state.path)
+                        } else {
+                            language
+                        }
+                    )
                 }
                 // 先 setText 再订阅：初始设置不计入脏标记，只有用户后续编辑才触发。
                 setText(state.content)

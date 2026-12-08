@@ -1,12 +1,17 @@
 package com.aharou.feature.editor.domain
 
 import android.content.Context
+import com.aharou.core.util.FileLogger
+import com.aharou.feature.plugin.domain.PluginLanguageRef
 import io.github.rosemoe.sora.lang.analysis.AsyncIncrementalAnalyzeManager
 import io.github.rosemoe.sora.langs.textmate.registry.FileProviderRegistry
 import io.github.rosemoe.sora.langs.textmate.registry.GrammarRegistry
 import io.github.rosemoe.sora.langs.textmate.registry.ThemeRegistry
+import io.github.rosemoe.sora.langs.textmate.registry.model.DefaultGrammarDefinition
 import io.github.rosemoe.sora.langs.textmate.registry.model.ThemeModel
 import io.github.rosemoe.sora.langs.textmate.registry.provider.AssetsFileResolver
+import java.io.File
+import org.eclipse.tm4e.core.registry.IGrammarSource
 import org.eclipse.tm4e.core.registry.IThemeSource
 
 /**
@@ -17,8 +22,60 @@ import org.eclipse.tm4e.core.registry.IThemeSource
  */
 object TextMateSetup {
 
+    private const val TAG = "TextMateSetup"
+
     const val THEME_DARK = "dark_plus"
     const val THEME_LIGHT = "light_plus"
+
+    /** 插件声明的扩展名（或 `file:文件名`）→ scopeName。 */
+    private val pluginScopes = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** 插件 id → 它占用的键，禁用时按插件回收。 */
+    private val pluginScopeOwners = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
+
+    /** 已解析过的 grammar scope：sora 的注册表没有单条卸载，重复加载只会白白解析。 */
+    private val loadedGrammarScopes = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /**
+     * 注册插件包内的 TextMate 语法：解析 `scopeName` 对应的 grammar JSON，
+     * 并把扩展名 / 文件名映射到它。文件必须落在插件安装目录内。
+     */
+    fun registerPluginLanguages(pluginId: String, installDir: File, languages: List<PluginLanguageRef>) {
+        val root = runCatching { installDir.canonicalFile.toPath() }.getOrNull() ?: return
+        val owned = pluginScopeOwners.getOrPut(pluginId) { java.util.concurrent.ConcurrentHashMap.newKeySet() }
+        languages.forEach { language ->
+            val file = File(installDir, language.grammar)
+            val inside = runCatching { file.canonicalFile.toPath().startsWith(root) }.getOrDefault(false)
+            if (inside && file.isFile && loadedGrammarScopes.add(language.scopeName)) {
+                runCatching {
+                    val source = IGrammarSource.fromInputStream(file.inputStream().buffered(), language.grammar, null)
+                    GrammarRegistry.getInstance().loadGrammar(
+                        DefaultGrammarDefinition.withGrammarSource(source, language.scopeName, language.scopeName)
+                    )
+                }.onFailure { FileLogger.w(TAG, "加载插件语法失败: ${language.scopeName}", it) }
+            }
+            language.extensions.forEach { ext ->
+                pluginScopes[ext] = language.scopeName
+                owned += ext
+            }
+            language.filenames.forEach { name ->
+                val key = "file:$name"
+                pluginScopes[key] = language.scopeName
+                owned += key
+            }
+        }
+    }
+
+    /** 插件禁用 / 卸载：清扩展名映射（已解析的 grammar 留在注册表里，无副作用）。 */
+    fun unregisterPluginLanguages(pluginId: String) {
+        pluginScopeOwners.remove(pluginId)?.forEach { pluginScopes.remove(it) }
+    }
+
+    /** 整体重算插件语法映射（插件启停、更新时调用）；已解析的 grammar 不重复解析。 */
+    fun resetPluginLanguages() {
+        pluginScopeOwners.clear()
+        pluginScopes.clear()
+    }
 
     @Volatile
     private var initialized = false
@@ -67,7 +124,11 @@ object TextMateSetup {
      */
     fun scopeNameFor(path: String): String? {
         val fileName = path.substringAfterLast('/')
-        val scope = scopeByExtension(fileName.substringAfterLast('.', "").lowercase()) ?: return null
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        (pluginScopes[ext] ?: pluginScopes["file:$fileName"])?.let { pluginScope ->
+            return pluginScope.takeIf { GrammarRegistry.getInstance().findGrammar(it) != null }
+        }
+        val scope = scopeByExtension(ext) ?: return null
         return scope.takeIf { GrammarRegistry.getInstance().findGrammar(it) != null }
     }
 

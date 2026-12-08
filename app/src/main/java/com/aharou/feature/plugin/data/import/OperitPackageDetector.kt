@@ -73,10 +73,11 @@ sealed interface OperitDetection {
  */
 object OperitPackageDetector {
 
-    const val MAX_ARCHIVE_BYTES = 16 * 1024 * 1024
-    private const val MAX_ENTRIES = 512
-    private const val MAX_ENTRY_BYTES = 4L * 1024 * 1024
-    private const val MAX_TOTAL_BYTES = 32L * 1024 * 1024
+    // 与 PluginPackageReader.Limits 默认值保持一致：导入器与安装器口径不同会出现「检测通过、安装被拒」。
+    const val MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
+    private const val MAX_ENTRIES = 2000
+    private const val MAX_ENTRY_BYTES = 32L * 1024 * 1024
+    private const val MAX_TOTAL_BYTES = 128L * 1024 * 1024
     private const val MAX_SCAN_BYTES = 512L * 1024
 
     fun detect(fileName: String?, bytes: ByteArray): OperitDetection {

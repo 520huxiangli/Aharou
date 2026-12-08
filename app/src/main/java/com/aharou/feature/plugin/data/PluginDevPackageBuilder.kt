@@ -11,8 +11,9 @@ import java.util.zip.ZipOutputStream
  */
 object PluginDevPackageBuilder {
 
-    private const val MAX_FILES = 2_000
-    private const val MAX_TOTAL_BYTES = 64L * 1024 * 1024
+    /** 逐文件累计的是未压缩体积，压缩包本身另有一道上限；必须与安装器一致，
+     * 否则侧载会出现「打包成功、安装被拒」且报错点远离真实原因。 */
+    private val LIMITS = PluginPackageReader.Limits()
     private val SKIPPED_DIRS = setOf(".git", "node_modules", ".venv", "__pycache__", ".idea")
 
     fun zip(sourceDir: File, target: File) {
@@ -31,13 +32,19 @@ object PluginDevPackageBuilder {
                     if (file.canonicalFile.toPath().startsWith(sourceDir.canonicalFile.toPath()).not()) return@forEach
                     files++
                     bytes += file.length()
-                    if (files > MAX_FILES) throw IllegalArgumentException("too many files")
-                    if (bytes > MAX_TOTAL_BYTES) throw IllegalArgumentException("package too large")
+                    if (file.length() > LIMITS.maxEntryBytes) throw IllegalArgumentException("file too large: ${file.name}")
+                    if (files > LIMITS.maxEntries) throw IllegalArgumentException("too many files")
+                    if (bytes > LIMITS.maxTotalBytes) throw IllegalArgumentException("package too large")
                     val name = file.relativeTo(sourceDir).invariantSeparatorsPath
                     zip.putNextEntry(ZipEntry(name))
                     file.inputStream().buffered().use { it.copyTo(zip) }
                     zip.closeEntry()
                 }
+        }
+        // 解压总量与压缩包体积是两道独立上限：漏了这一道仍能打出安装器会拒收的包。
+        if (target.length() > LIMITS.maxArchiveBytes) {
+            target.delete()
+            throw IllegalArgumentException("archive too large: ${target.length()} bytes")
         }
     }
 }

@@ -1,7 +1,9 @@
 package com.aharou.feature.plugin.data.index
 
 import android.content.Context
+import com.aharou.core.util.FileLogger
 import com.aharou.feature.plugin.data.PluginStoreSettingsRepository
+import com.aharou.feature.plugin.domain.PluginApi
 import com.aharou.feature.plugin.domain.SemVer
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
@@ -11,14 +13,20 @@ import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.Serializable
 import okhttp3.CacheControl
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 
 data class PluginIndexSnapshot(
     val index: PluginIndexDocument,
@@ -38,6 +46,13 @@ data class DownloadedPluginPackage(
     val asset: PluginReleaseAsset
 )
 
+/** 插件仓库的公开指标：星标数、资产累计下载量、最新正式版的更新说明。 */
+data class PluginRepoStats(
+    val stars: Int,
+    val downloads: Long,
+    val latestReleaseNotes: String?
+)
+
 class PluginIndexException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 class NoMatchingReleaseException(message: String) : IOException(message)
@@ -55,7 +70,19 @@ class PluginIndexClient @Inject constructor(
         .cache(null)
         .build()
 
+    /**
+     * 下载专用客户端：64 MiB 的包在慢速镜像上远超 60 秒，整包 callTimeout 必须放开；
+     * readTimeout 仍保留，卡住不吐数据时照样会超时。
+     */
+    private val downloadHttp = http.newBuilder()
+        .callTimeout(0, java.util.concurrent.TimeUnit.SECONDS)
+        .build()
+
     private val cacheRoot = File(context.filesDir, "plugin-index-cache")
+
+    /** 仓库指标一小时内的内存缓存：进详情时会反复取，不缓存会被 GitHub 限流。 */
+    private data class RepoStatsCacheEntry(val stats: PluginRepoStats, val fetchedAt: Long)
+    private val repoStatsCache = java.util.concurrent.ConcurrentHashMap<String, RepoStatsCacheEntry>()
 
     private val hostAppVersion: SemVer? = runCatching {
         context.packageManager.getPackageInfo(context.packageName, 0).versionName?.let(SemVer::parse)
@@ -77,7 +104,19 @@ class PluginIndexClient @Inject constructor(
             PluginIndexSnapshot(index, stale = false, fetchedAt = System.currentTimeMillis())
         }
 
+    /** 只读缓存：命中时返回 stale 快照，供商店先展示再等网络刷新。 */
+    suspend fun readCachedIndex(source: PluginIndexSource): PluginIndexSnapshot? = withContext(Dispatchers.IO) {
+        val file = cacheFile(source)
+        val index = readCache(file) ?: return@withContext null
+        PluginIndexSnapshot(index, stale = true, fetchedAt = file.lastModified())
+    }
+
     fun isCompatible(plugin: PluginIndexPlugin): Boolean {
+        // AiCode 商店用插件接口版本作门槛，与 App 版本不同源；有它就优先按宿主 API 判断。
+        plugin.minPluginApiVersion?.let { raw ->
+            val minimum = SemVer.parse(raw) ?: return false
+            return PluginApi.VERSION >= minimum
+        }
         val minimum = plugin.minAppVersion?.let { SemVer.parse(it) ?: return false } ?: return true
         val current = hostAppVersion ?: return true
         // 开发 / RC 构建按同一 major.minor.patch 的正式版看待；
@@ -88,6 +127,28 @@ class PluginIndexClient @Inject constructor(
             current
         }
         return comparable >= minimum
+    }
+
+    /** 插件仓库公开指标；非 GitHub 仓库或网络/限流失败时返回 null（不影响其余内容）。 */
+    suspend fun fetchRepoStats(plugin: PluginIndexPlugin): PluginRepoStats? = withContext(Dispatchers.IO) {
+        val (owner, repo) = parseGitHubRepo(plugin.repository) ?: return@withContext null
+        val key = "$owner/$repo"
+        val now = System.currentTimeMillis()
+        repoStatsCache[key]?.takeIf { now - it.fetchedAt < REPO_STATS_TTL_MS }?.let { return@withContext it.stats }
+        val stats = runCatching {
+            val info: GitHubRepoInfo = apiGet("$GITHUB_API/repos/$owner/$repo")
+            val releases = runCatching {
+                apiGet<List<GitHubRelease>>("$GITHUB_API/repos/$owner/$repo/releases?per_page=30")
+            }.getOrElse { emptyList() }
+            val latest = releases.firstOrNull { !it.draft && !it.prerelease }
+            PluginRepoStats(
+                stars = info.stars,
+                downloads = releases.sumOf { release -> release.assets.sumOf { it.downloadCount } },
+                latestReleaseNotes = latest?.body?.trim()?.takeIf { it.isNotEmpty() }
+            )
+        }.onFailure { FileLogger.w(TAG, "读取插件仓库指标失败: $owner/$repo", it) }.getOrNull()
+        if (stats != null) repoStatsCache[key] = RepoStatsCacheEntry(stats, now)
+        stats
     }
 
     /**
@@ -135,13 +196,48 @@ class PluginIndexClient @Inject constructor(
         )
     }
 
-    suspend fun download(asset: PluginReleaseAsset): DownloadedPluginPackage = withContext(Dispatchers.IO) {
+    suspend fun download(
+        asset: PluginReleaseAsset,
+        onProgress: (Float) -> Unit = {},
+        registerCall: (okhttp3.Call) -> Unit = {}
+    ): DownloadedPluginPackage = withContext(Dispatchers.IO) {
         if (asset.size <= 0 || asset.size > MAX_ARCHIVE_BYTES) {
             throw PluginIndexException("资产大小非法: ${asset.size}")
         }
-        val bytes = getBytes(accelerated(asset.url), asset.size, noCache = true, expectedSize = asset.size)
-        val file = File(context.cacheDir, "plugin-${sha256(bytes).take(16)}.zip")
-        file.writeBytes(bytes)
+        val request = Request.Builder().url(accelerated(asset.url)).build()
+        val call = downloadHttp.newCall(request)
+        registerCall(call)
+        // 流式写盘：64 MiB 的包不再整个读进内存，也才能边下边报进度。
+        val file = File(context.cacheDir, "plugin-${sha256(asset.name.toByteArray()).take(8)}-${System.currentTimeMillis()}.zip")
+        try {
+            call.await().use { response ->
+                if (!response.isSuccessful) throw PluginIndexException("插件包下载失败: HTTP ${response.code}")
+                val body = response.body ?: throw PluginIndexException("插件包响应为空")
+                val total = body.contentLength().takeIf { it > 0 } ?: asset.size
+                var received = 0L
+                body.byteStream().use { input ->
+                    file.outputStream().buffered().use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            output.write(buffer, 0, read)
+                            received += read
+                            onProgress((received.toFloat() / total).coerceIn(0f, 1f))
+                        }
+                    }
+                }
+                if (received != asset.size) {
+                    throw PluginIndexException("插件包大小不符: $received/${asset.size}")
+                }
+                onProgress(1f)
+            }
+        } catch (e: Exception) {
+            file.delete()
+            // 用户主动取消时 OkHttp 抛 IOException；翻译成取消语义，让上层按取消收尾而不是报错。
+            if (call.isCanceled()) throw kotlinx.coroutines.CancellationException("已取消下载")
+            throw e
+        }
         DownloadedPluginPackage(file, asset)
     }
 
@@ -181,14 +277,14 @@ class PluginIndexClient @Inject constructor(
         return segments[0] to segments[1].removeSuffix(".git")
     }
 
-    private inline fun <reified T> apiGet(url: String): T {
+    private suspend inline fun <reified T> apiGet(url: String): T {
         val request = Request.Builder()
             .url(url)
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "aharou-plugin-index")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .build()
-        http.newCall(request).execute().use { response ->
+        http.newCall(request).await().use { response ->
             if (!response.isSuccessful) {
                 throw NoMatchingReleaseException("GitHub Release 请求失败: HTTP ${response.code}")
             }
@@ -201,7 +297,22 @@ class PluginIndexClient @Inject constructor(
         }
     }
 
-    private fun getBytes(
+    /** 异步执行并支持协程取消：okhttp 的阻塞 execute 打断不了，取消下载也就成了空话。 */
+    private suspend fun Call.await(): Response = suspendCancellableCoroutine { continuation ->
+        continuation.invokeOnCancellation { cancel() }
+        enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (continuation.isCancelled) return
+                continuation.resumeWithException(e)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                continuation.resume(response)
+            }
+        })
+    }
+
+    private suspend fun getBytes(
         url: String,
         maxBytes: Long,
         noCache: Boolean,
@@ -209,7 +320,7 @@ class PluginIndexClient @Inject constructor(
     ): ByteArray {
         val builder = Request.Builder().url(url).header("User-Agent", "aharou-plugin-index")
         if (noCache) builder.cacheControl(CacheControl.Builder().noCache().build())
-        http.newCall(builder.build()).execute().use { response ->
+        http.newCall(builder.build()).await().use { response ->
             if (!response.isSuccessful) throw IOException("HTTP ${response.code}: $url")
             val body = response.body ?: throw IOException("空响应: $url")
             val declared = body.contentLength()
@@ -257,6 +368,7 @@ class PluginIndexClient @Inject constructor(
         @SerialName("tag_name") val tagName: String = "",
         val draft: Boolean = false,
         val prerelease: Boolean = false,
+        val body: String = "",
         val assets: List<GitHubAsset> = emptyList()
     )
 
@@ -264,10 +376,17 @@ class PluginIndexClient @Inject constructor(
     private data class GitHubAsset(
         val name: String,
         @SerialName("browser_download_url") val browserDownloadUrl: String,
-        val size: Long = 0
+        val size: Long = 0,
+        @SerialName("download_count") val downloadCount: Long = 0
+    )
+
+    @Serializable
+    private data class GitHubRepoInfo(
+        @SerialName("stargazers_count") val stars: Int = 0
     )
 
     private companion object {
+        const val TAG = "PluginIndexClient"
         const val GITHUB_API = "https://api.github.com"
         val MIRRORED_HOSTS = setOf(
             "raw.githubusercontent.com",
@@ -276,6 +395,11 @@ class PluginIndexClient @Inject constructor(
             "codeload.github.com"
         )
         const val MAX_INDEX_BYTES = 2L * 1024 * 1024
-        const val MAX_ARCHIVE_BYTES = 16L * 1024 * 1024
+
+        /** 仓库指标缓存时长：一小时足够，详情页反复进入不会把 GitHub 匿名额度打光。 */
+        const val REPO_STATS_TTL_MS = 60 * 60 * 1000L
+
+        /** 与 [com.aharou.feature.plugin.data.PluginPackageReader.Limits.maxArchiveBytes] 保持一致。 */
+        const val MAX_ARCHIVE_BYTES = 64L * 1024 * 1024
     }
 }
