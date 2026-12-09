@@ -494,12 +494,15 @@ private fun ScheduledTaskEditorSheet(
         !locationInvalid && !mcpIncomplete &&
         (!useExisting || selectedSessionId != null)
 
+    val runsTaskId = initial?.id?.takeIf { !isNewTask }
+    val sheetScroll = rememberScrollState()
+
     AdaptiveModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = 640.dp)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(sheetScroll)
                 .imePadding()
                 .padding(horizontal = Spacing.lg)
                 .padding(bottom = Spacing.xl),
@@ -838,6 +841,14 @@ private fun ScheduledTaskEditorSheet(
                         )
                     }
                 ) { Text(stringResource(R.string.common_save)) }
+            }
+
+            runsTaskId?.let { id ->
+                ScheduledTaskRunsSection(
+                    taskId = id,
+                    scrollState = sheetScroll,
+                    onOpenSession = onDismiss
+                )
             }
         }
     }

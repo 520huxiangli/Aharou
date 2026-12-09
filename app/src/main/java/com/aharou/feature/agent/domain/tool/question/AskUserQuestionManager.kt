@@ -64,6 +64,7 @@ class AskUserQuestionManager @Inject constructor(
 
     private var currentId: String? = null
     private var currentDecision: CompletableDeferred<UserQuestionAnswer>? = null
+    private var currentDeadline: Long? = null
 
     private val restoreScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var restoreJob: Job? = null
@@ -92,6 +93,14 @@ class AskUserQuestionManager @Inject constructor(
     }
 
     /**
+     * 当前待答问题的作答截止时间（epoch ms）；没有待答问题时为 null。
+     *
+     * 通知侧据此算剩余可等待时长（决定还值不值得发通知）并给通知挂系统超时；
+     * 重启恢复的问题同样有截止时间，与实时提问共用同一套 30 分钟上限。
+     */
+    fun deadlineMs(): Long? = synchronized(lock) { currentDeadline }
+
+    /**
      * UI / 通知侧调用：用户完成选择后，将答案回传，唤醒挂起的 [awaitAnswer]。
      *
      * @return 是否命中当前问题；通知动作据此识别陈旧点击（问题已被别的入口答掉了）。
@@ -100,6 +109,7 @@ class AskUserQuestionManager @Inject constructor(
         val decision = synchronized(lock) {
             if (currentId != id) return false
             _pendingQuestion.value = null
+            currentDeadline = null
             currentDecision.also { currentDecision = null }
         } ?: return false
         decision.complete(answer)
@@ -114,6 +124,7 @@ class AskUserQuestionManager @Inject constructor(
             _pendingQuestion.value?.takeIf { it.id != question.id }?.drafts?.clear()
             currentId = question.id
             currentDecision = decision
+            currentDeadline = System.currentTimeMillis() + timeoutMs
             _pendingQuestion.value = question
         }
         return try {
@@ -124,6 +135,7 @@ class AskUserQuestionManager @Inject constructor(
                 if (currentId == question.id) {
                     currentId = null
                     currentDecision = null
+                    currentDeadline = null
                     _pendingQuestion.value = null
                 }
             }

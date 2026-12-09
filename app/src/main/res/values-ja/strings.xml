@@ -916,8 +916,6 @@
     <string name="chat_no_models_hint">利用できるモデルがありません。「AI プロバイダー」で追加してください</string>
     <string name="chat_stop_long_press_hint">停止（長押しで強制中断）</string>
     <string name="chat_send">送信</string>
-    <string name="chat_side_question_label">サイド質問</string>
-    <string name="chat_side_question_hint">この一度だけ回答し、以降の会話コンテキストには含まれません</string>
     <string name="chat_perm_single_use_desc">コマンド置換／パイプ／リダイレクトを含むため記憶できません。1 回のみ許可できます</string>
     <string name="chat_perm_always_tool_desc">「常に許可」はこのプロジェクトで記憶されます：このツールのすべての呼び出し</string>
     <string name="chat_perm_always_prefix">「常に許可」はこのプロジェクトで記憶されます：</string>
@@ -1000,7 +998,6 @@
     <string name="slash_command_compress_desc">現在のセッションのコンテキスト圧縮を手動で実行</string>
     <string name="slash_command_init_desc">現在のワークスペースのコードベースを分析し、AGENTS.md のプロジェクトルールを生成・改善します</string>
     <string name="slash_command_usage_desc">今日と累計の呼び出し回数、トークン使用量、推定コストを表示</string>
-    <string name="slash_command_btw_desc">サイド質問：今の対話について一言聞くだけで、メインのコンテキストには残りません</string>
     <string name="retry_error_rate_limit">レート制限</string>
     <string name="retry_error_server_overloaded">サーバーの負荷が高すぎます</string>
     <string name="retry_error_server">サーバーエラー</string>

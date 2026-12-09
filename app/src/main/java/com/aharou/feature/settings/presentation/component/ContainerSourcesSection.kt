@@ -19,6 +19,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -28,6 +31,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aharou.R
 import com.aharou.core.theme.Spacing
 import com.aharou.core.theme.semanticColors
+import com.aharou.core.ui.AppTextField
 import com.aharou.feature.settings.presentation.ContainerDnsMode
 import com.aharou.feature.settings.presentation.ContainerMirrorMode
 import com.aharou.feature.settings.presentation.ContainerSourcesBusy
@@ -113,6 +117,24 @@ internal fun ContainerSourcesSection(
                 enabled = rowsEnabled,
                 onClick = { viewModel.selectDns(ContainerDnsMode.ALI_DNSPOD) }
             )
+            SettingsDivider()
+            SourcesOptionRow(
+                title = stringResource(R.string.container_custom_badge),
+                subtitle = state.dnsCustom.lineSequence()
+                    .filter { it.isNotBlank() }
+                    .joinToString(" / "),
+                selected = state.dns == ContainerDnsMode.CUSTOM,
+                busy = dnsBusy == ContainerDnsMode.CUSTOM,
+                enabled = rowsEnabled,
+                onClick = { viewModel.selectDns(ContainerDnsMode.CUSTOM) }
+            )
+            if (state.dns == ContainerDnsMode.CUSTOM) {
+                CustomDnsEditor(
+                    value = state.dnsCustom,
+                    enabled = rowsEnabled,
+                    onApply = viewModel::applyCustomDns
+                )
+            }
         }
 
         SourcesStatusLine(state.busy, state.message, state.messageIsError)
@@ -123,6 +145,45 @@ internal fun ContainerSourcesSection(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = Spacing.md, vertical = Spacing.xs)
         )
+    }
+}
+
+@Composable
+private fun CustomDnsEditor(
+    value: String,
+    enabled: Boolean,
+    onApply: (String) -> Unit
+) {
+    // 输入期间只改本地草稿：每敲一个字符就写一次容器会不停重写 resolv.conf，只在点勾时下发。
+    var draft by remember(value) { mutableStateOf(value) }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = Spacing.md, vertical = Spacing.sm),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        AppTextField(
+            value = draft,
+            onValueChange = { draft = it },
+            modifier = Modifier.weight(1f),
+            label = stringResource(R.string.container_custom_badge),
+            placeholder = "1.1.1.1",
+            singleLine = false,
+            minLines = 2,
+            maxLines = 4,
+            enabled = enabled
+        )
+        if (enabled) {
+            Icon(
+                imageVector = FeatherIcons.Check,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .padding(start = Spacing.sm)
+                    .size(22.dp)
+                    .clickable { onApply(draft) }
+            )
+        }
     }
 }
 

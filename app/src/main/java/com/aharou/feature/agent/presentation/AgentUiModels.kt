@@ -155,6 +155,20 @@ data class RequestQueueState(val requestsAhead: Int)
 @Immutable
 data class KeySwitchState(val newIndex: Int, val total: Int)
 
+/**
+ * 跨供应商回退的提示（仅用于 UI 展示，不落库）。
+ *
+ * [reverted] 为真表示备用供应商没接上、已撤销覆盖回到 [toName]，[failure] 是备用的失败原因；
+ * 为假表示已从 [fromName] 切到备用 [toName]。
+ */
+@Immutable
+data class ProviderFallbackNotice(
+    val fromName: String,
+    val toName: String,
+    val reverted: Boolean,
+    val failure: String? = null,
+)
+
 @Immutable
 data class AgentUIMessage(
     val id: String,
@@ -219,12 +233,6 @@ enum class MessageRole {
  * 也是 UI 层识别此类消息（不渲染为普通用户气泡）的依据。改这里需同步两边。
  */
 const val BACKGROUND_NOTIFICATION_PREFIX = "[系统通知 - 非用户输入]"
-
-/**
- * 旁问（/btw）答案的固定前缀。旁问的回答落库时同时被标成不参与上下文回放，
- * 这个前缀只用于 UI 把它认出来渲染成旁问卡片，不参与模型提示。
- */
-const val SIDE_QUESTION_PREFIX = "[旁问] "
 
 /**
  * 上下文压缩失败记录的 TOOL 消息 toolName。既是落库时的标记，也是 UI 识别失败卡片的依据；

@@ -14,6 +14,7 @@ import com.aharou.core.config.fields.DataStoreEnumField
 import com.aharou.core.config.fields.DataStoreIntField
 import com.aharou.core.config.fields.DataStoreStrField
 import com.aharou.core.config.fields.ReadOnlyField
+import com.aharou.feature.agent.domain.container.ContainerDnsCustom
 import com.aharou.feature.agent.domain.container.ContainerProfile
 import com.aharou.feature.agent.domain.container.ContainerWorkspaceKeys
 import com.aharou.feature.agent.domain.container.RootfsSource
@@ -453,7 +454,8 @@ class ConfigContainerFields @Inject constructor(
             DataStoreEnumField(
                 path = "container.sources.dns",
                 displayName = "容器 DNS",
-                description = "SYSTEM 跟随手机当前网络，另两档用固定公共 DNS。同样只是记录值，生效要回设置页点切换。",
+                description = "SYSTEM 跟随手机当前网络，CLOUDFLARE_GOOGLE / ALI_DNSPOD 用固定公共 DNS，" +
+                    "CUSTOM 用 container.sources.dns_custom 里填的地址。同样只是记录值，生效要回设置页点切换。",
                 flow = containerSources.settingsFlow.map { it.dns.name },
                 setter = { value ->
                     ContainerDnsMode.entries.firstOrNull { it.name == value }?.let { mode ->
@@ -461,6 +463,22 @@ class ConfigContainerFields @Inject constructor(
                     }
                 },
                 cases = ContainerDnsMode.entries.map { it.name },
+            ),
+        )
+        register(
+            DataStoreStrField(
+                path = "container.sources.dns_custom",
+                displayName = "自定义 DNS 地址",
+                description = "给容器用的 DNS 服务器地址，一行一个（也接受空格或逗号分隔，从别处贴的 nameserver 行也可以）。" +
+                    "只收 IPv4 / IPv6 字面量，域名等非法项会被丢弃；最多生效前 3 条（Alpine 的解析器只读前 3 条）。" +
+                    "一条合法地址都没有时会回退到阿里 + DNSPod 那组固定地址，容器内不会因此完全解析不了域名。" +
+                    "要让它生效，还需把 container.sources.dns 设为 CUSTOM，或在设置页「镜像与 DNS」里点该档。",
+                flow = containerSources.settingsFlow.map { it.dnsCustom },
+                setter = { value ->
+                    // 规范化后再落盘：坏值不写进配置，设置页与容器里看到的是同一份合法列表。
+                    val normalized = ContainerDnsCustom.normalize(value)
+                    containerSources.save(containerSources.read().copy(dnsCustom = normalized))
+                },
             ),
         )
         register(

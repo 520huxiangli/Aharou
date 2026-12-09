@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.aharou.feature.vault.VaultRedactor
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.PrintWriter
 import java.io.StringWriter
@@ -38,7 +39,13 @@ object FileLogger {
 
     private const val TAG = "FileLogger"
     private const val MAX_AGE_DAYS = 7
-    private const val MAX_FILE_BYTES = 5 * 1024 * 1024 // 单个日志文件上限 5MB（VERBOSE 下增长较快）
+    /**
+     * 单个日志文件上限。抬到 32MB 是因为 VERBOSE 下一天能写几十 MB，而旧值 5MB 意味着
+     * 一出事日志就早早轮转，现场被切碎；上限本身只决定「什么时候开始丢最早的日志」。
+     */
+    private const val MAX_FILE_BYTES = 32 * 1024 * 1024
+    /** 超限后保留的尾部字节数：正好一半，够覆盖一次崩溃前后的完整现场。 */
+    private const val ROTATE_KEEP_BYTES = MAX_FILE_BYTES / 2L
     /** 合并 flush 的延迟：一批日志写完静默这么久即落盘。ERROR 级不等延迟，立即落。 */
     private const val FLUSH_DELAY_MS = 500L
 
@@ -58,6 +65,8 @@ object FileLogger {
     private var writer: java.io.BufferedWriter? = null
     private var writerDate: String? = null
     private var flushScheduled = false
+    /** 轮转失败后的跳过阈值：文件不超过它就不再尝试，防止每行日志都做一次大复制。 */
+    private var rotationSkipBelowBytes = 0L
 
     /** 当前最低记录等级；低于它的日志一律跳过。默认按构建类型：debug=VERBOSE（开发期全量），release=INFO。 */
     @Volatile
@@ -185,8 +194,8 @@ object FileLogger {
      * 读一份日志的尾部，供 config 通道的 `logs` 动作取用。
      *
      * 读之前先 [flushSync]：写入端是合并 500ms 才落盘的，不冲一下会漏掉刚发生的那些行——
-     * 排查现场时缺的往往正是最后几行。单个文件超过 [MAX_FILE_BYTES] 会被重置，所以这里读到的
-     * 就是当前这一份。
+     * 排查现场时缺的往往正是最后几行。单个文件超过 [MAX_FILE_BYTES] 会被裁剪成「最近一半」，
+     * 所以这里读到的始终是当前这一份的最新内容。
      *
      * @param date `yyyy-MM-dd`，缺省今天。只认这一种格式（它要拼进文件名）。
      * @param query 关键词过滤，大小写不敏感；空或空白则不过滤。
@@ -257,7 +266,7 @@ object FileLogger {
                 }
                 val date = fileNameFormat.format(now)
                 val file = File(dir, "log-$date.txt")
-                // 跨天换文件；单文件超上限则重置重开。writer 仅本线程访问。
+                // 跨天换文件；单文件超上限则裁掉最早的一半、保留尾部后重开。writer 仅本线程访问。
                 // 一律追加打开：进程重启、同一天二次启动都不能清掉已写下的日志。
                 if (writerDate != date) {
                     writer?.close()
@@ -265,7 +274,7 @@ object FileLogger {
                     writerDate = date
                 } else if (file.length() > MAX_FILE_BYTES) {
                     writer?.close()
-                    file.writeText("--- 日志文件超过 ${MAX_FILE_BYTES / 1024 / 1024}MB 已重置 ---\n")
+                    rotateKeepingTail(file)
                     writer = FileOutputStream(file, true).bufferedWriter()
                 }
                 writer?.append(line)
@@ -280,6 +289,59 @@ object FileLogger {
             }.onFailure {
                 Log.e(TAG, "写入日志失败", it)
             }
+        }
+    }
+
+    /**
+     * 单文件超限时保留「最新的一半」，而不是整份清空。
+     *
+     * 以前这里 writeText 一行提示就覆盖全文件：可出事时最需要的恰恰是刚写下的最后几行，
+     * 而文件涨到上限往往正是崩溃前一刻刷屏所致。现在把尾部 [ROTATE_KEEP_BYTES] 逐块复制到
+     * 同目录临时文件、再原子 rename 覆盖：
+     * - 64KB 缓冲流式复制，不把几十 MB 读进内存；
+     * - 同目录 rename 在同一文件系统内是原子的，中途被杀也不会留下半份日志；
+     * - 只在本线程调用（writer 句柄刚关闭），日期与按天轮转逻辑不变。
+     */
+    private fun rotateKeepingTail(file: File) {
+        if (rotationSkipBelowBytes > 0L && file.length() <= rotationSkipBelowBytes) return
+        val size = file.length()
+        if (size <= ROTATE_KEEP_BYTES) return
+        // 临时文件名加前导点：不进「log-」前缀，日志列表、按天清理与 readLogTail 都不会误认它。
+        val tmp = File(file.parentFile, ".${file.name}.rotating")
+        runCatching {
+            FileInputStream(file).use { input ->
+                var skipLeft = size - ROTATE_KEEP_BYTES
+                while (skipLeft > 0) {
+                    val skipped = input.skip(skipLeft)
+                    // skip 可能提前返回 0；继续循环会空转，直接放弃并保留原文件更安全。
+                    if (skipped <= 0) error("日志尾部定位失败")
+                    skipLeft -= skipped
+                }
+                FileOutputStream(tmp, false).use { output ->
+                    val header = "--- 日志文件超过 ${MAX_FILE_BYTES / 1024 / 1024}MB，已保留最近 " +
+                        "${ROTATE_KEEP_BYTES / 1024 / 1024}MB ---\n"
+                    output.write(header.toByteArray())
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        output.write(buf, 0, n)
+                    }
+                }
+            }
+            if (!tmp.renameTo(file)) {
+                // 个别 ROM 对同目录 rename 有限制：退回整段复制覆盖，日志一样不丢。
+                FileInputStream(tmp).use { input ->
+                    FileOutputStream(file, false).use { output -> input.copyTo(output) }
+                }
+                tmp.delete()
+            }
+            rotationSkipBelowBytes = 0L
+        }.onFailure {
+            tmp.delete()
+            // 失败时保留原文件；把「跳过阈值」抬到当前大小之上，避免每写一行都重试一次几十 MB 的复制。
+            rotationSkipBelowBytes = size + MAX_FILE_BYTES / 4L
+            Log.e(TAG, "日志轮转失败，暂时保留原文件", it)
         }
     }
 

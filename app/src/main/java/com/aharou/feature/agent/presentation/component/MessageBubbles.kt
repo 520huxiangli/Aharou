@@ -69,7 +69,6 @@ import com.aharou.core.theme.Spacing
 import com.aharou.core.theme.semanticColors
 import com.aharou.core.ui.ContentWidth
 import com.aharou.feature.agent.presentation.AgentUIMessage
-import com.aharou.feature.agent.presentation.SIDE_QUESTION_PREFIX
 import com.aharou.feature.agent.presentation.hasVisibleContent
 import com.aharou.feature.agent.presentation.MessageRole
 import compose.icons.FeatherIcons
@@ -240,6 +239,8 @@ internal fun AgentMessageItem(
     reasoningVisible: Boolean = true,
     /** 思考过程耗时（ms）：由上层记录的思考实际耗时。 */
     reasoningDurationMs: Long? = null,
+    /** 单次工具耗时（ms）：仅 TOOL 消息非空，本次进程内记录，见 SessionRunRegistry.toolDurations。 */
+    toolDurationMs: Long? = null,
     /** 思考块展开态的外部覆盖（宿主持久化，见 [com.aharou.feature.agent.presentation.AIAgentViewModel.reasoningExpansionOverrides]）；null = 用内部状态。 */
     reasoningExpandedOverride: Boolean? = null,
     /** 手动展开/收起思考块时回传新状态，由上层持久化。 */
@@ -290,11 +291,6 @@ internal fun AgentMessageItem(
 
     if (message.isBackgroundNotification) {
         BackgroundNotificationBar(message)
-        return
-    }
-
-    if (message.role == MessageRole.ASSISTANT && message.content.startsWith(SIDE_QUESTION_PREFIX)) {
-        SideQuestionCard(message)
         return
     }
 
@@ -411,6 +407,7 @@ internal fun AgentMessageItem(
                                 ToolMessageBody(
                                     message = message,
                                     liveOutput = liveOutput,
+                                    durationMs = toolDurationMs,
                                     expandedOverride = toolExpandedOverride,
                                     onExpandedChange = onToolExpandedChange,
                                     onToggle = onToolToggle

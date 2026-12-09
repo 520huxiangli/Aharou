@@ -13,6 +13,8 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.hilt.work.HiltWorkerFactory
 import androidx.work.Configuration
 import com.aharou.core.net.AppProxy
+import com.aharou.core.db.DatabaseVersionGuard
+import com.aharou.core.diagnostics.StartupDiagnostics
 import com.aharou.core.util.AILogger
 import com.aharou.core.util.CrashRecorder
 import com.aharou.core.util.FileLogger
@@ -235,6 +237,10 @@ class AIEditorApp : Application(), Configuration.Provider {
     /** 定时任务调度：启动时按「有无启用任务」决定排周期检查还是取消，避免空转唤醒进程。 */
     @Inject
     lateinit var scheduledTaskScheduler: com.aharou.feature.agent.domain.schedule.ScheduledTaskScheduler
+
+    /** 进程内准点触发：前台时补上系统推迟的精确闹钟，后台不抢。 */
+    @Inject
+    lateinit var scheduledInAppTimer: com.aharou.feature.agent.domain.schedule.ScheduledInAppTimer
     @Inject lateinit var geofenceTriggerManager: com.aharou.feature.agent.domain.schedule.trigger.GeofenceTriggerManager; @Inject lateinit var mcpResourceSubscriptionManager: com.aharou.feature.agent.domain.schedule.trigger.McpResourceSubscriptionManager
 
     /** 「应用启动」触发：进程启动后投递一次，语义同「开机」（只认启用中的任务）。 */
@@ -281,6 +287,9 @@ class AIEditorApp : Application(), Configuration.Provider {
     /** 全局网络可用性监听：网络恢复/切换链路时驱动即时重连。 */
     @Inject
     lateinit var networkConnectivityObserver: com.aharou.core.net.NetworkConnectivityObserver
+
+    /** 共享 OkHttpClient（用 Lazy：不在启动路径上构造 OkHttp，只到真要清连接池时才取）。 */
+    @Inject lateinit var okHttpClient: dagger.Lazy<okhttp3.OkHttpClient>
 
     /** 当前激活 profile 的连接配置解析器：连接/profile/模式变化时驱动重连。 */
     @Inject
@@ -333,6 +342,8 @@ class AIEditorApp : Application(), Configuration.Provider {
         // 官方 1.10.6 已因稳定性问题默认关闭，这里在 1.10.1 上手动对齐。
         ComposeFoundationFlags.isPausableCompositionInPrefetchEnabled = false
         logDeviceInfo()
+        // 环境横幅（机型/Android/RAM/堆上限）与主线程卡死看门狗（3s 心跳、6s 判定，栈写 logs/stall-*.txt）。
+        StartupDiagnostics.start(this)
         // 补记 Java 未捕获异常处理器覆盖不到的异常退出（native 崩溃 / ANR / 低内存被杀 / 被信号杀死）。
         appScope.launch { reportAbnormalExits() }
 
@@ -388,6 +399,8 @@ class AIEditorApp : Application(), Configuration.Provider {
             runCatching { com.aharou.core.config.audit.ConfigAuditLog.init(this@AIEditorApp) }
             runCatching { com.aharou.core.soul.SoulStore.ensureExists(this@AIEditorApp) }
             runCatching { com.aharou.core.soul.SoulStore.refreshCache(this@AIEditorApp) }
+            // 数据库版本守卫：只读看 user_version，比本版新就记标记 + WARN，不碰库文件、不拦启动（接线点见类注释）。
+            runCatching { DatabaseVersionGuard.notifyIfNewer(this@AIEditorApp) }
         }
         // 记忆的 AI 蒸馏：后台跑，失败静默。默认 7 天才跑一次，所以这里只是一次轻量判活。
         appScope.launch {
@@ -511,6 +524,9 @@ class AIEditorApp : Application(), Configuration.Provider {
         // 网络恢复或切换链路时立即重连 SSH，不等 supervisor 轮询（并带动远端工作区刷新）。
         appScope.launch {
             networkConnectivityObserver.recovered.collect {
+                // 先清共享 OkHttp 连接池：换网/关代理后旧链路里的死隧道还在池里，复用它们会让首次请求撞到
+                // 已失效的 TCP 上挂死到超时。evictAll 只关空闲连接，幂等、线程安全，不影响在跑请求。
+                runCatching { okHttpClient.get().connectionPool.evictAll() }
                 runCatching { remoteSshConnection.tryReconnectIfDisconnected() }
                     .onFailure { FileLogger.w(TAG, "网络恢复后重连 SSH 失败", it) }
             }
@@ -554,6 +570,8 @@ class AIEditorApp : Application(), Configuration.Provider {
         appScope.launch {
             runCatching { scheduledTaskScheduler.ensureScheduled(this@AIEditorApp) }
                 .onFailure { FileLogger.e("AIEditorApp", "定时任务调度初始化失败", it) }
+            runCatching { scheduledInAppTimer.start() }
+                .onFailure { FileLogger.e("AIEditorApp", "进程内定时器启动失败", it) }
             runCatching { geofenceTriggerManager.syncAll() }.onFailure { FileLogger.e("AIEditorApp", "位置围栏初始化失败", it) }
             runCatching { mcpResourceSubscriptionManager.syncAll() }.onFailure { FileLogger.e("AIEditorApp", "MCP 资源订阅初始化失败", it) }
             eventTriggerBus.postAppStart()

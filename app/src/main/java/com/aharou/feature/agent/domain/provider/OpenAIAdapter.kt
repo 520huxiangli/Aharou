@@ -44,6 +44,9 @@ class OpenAIAdapter @Inject constructor(
     constructor(api: OpenAIApi) : this(api, fallbackHttpClient)
 
     override var apiKey = ""
+    override var credentialMode: CredentialMode = CredentialMode.API_KEY
+    override var oauthTokenProvider: (suspend (Boolean) -> String)? = null
+    override var oauthHeaderProvider: (suspend () -> Map<String, String>)? = null
     override var keyEntry: ProviderKey? = null
     override var keySwitcher: (suspend (Throwable, String, Set<String>) -> KeySwitchOutcome?)? = null
     override var baseUrl = "https://api.openai.com/"
@@ -95,7 +98,7 @@ class OpenAIAdapter @Inject constructor(
     internal fun extraHeaders(): Map<String, String> {
         val base = resolveCustomHeaders(customHeaders, logSessionId, apiKey)
         if (!isCodexClient()) return base
-        return base + codexHeaders()
+        return base + CodexClientHeaders.headers(codexSessionId, codexTurnId, model)
     }
 
     /**
@@ -167,7 +170,14 @@ class OpenAIAdapter @Inject constructor(
                 maxRetries = maxNetworkRetries,
                 onKeyFailure = { e, _ -> switchKeyOnFailure(e, triedKeys) != null }
             ) {
-                api.createChatCompletion(url = resolveApiUrl(), authorization = bearerTokenOrNull(apiKey), extraHeaders = extraHeaders(), request = request)
+                withOAuthRefreshRetry {
+                    api.createChatCompletion(
+                        url = resolveApiUrl(),
+                        authorization = openAIAuthorizationHeader(),
+                        extraHeaders = openAIRequestHeaders(extraHeaders()),
+                        request = request
+                    )
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -321,40 +331,7 @@ class OpenAIAdapter @Inject constructor(
      */
     private fun codexClientMetadata(): Map<String, String>? {
         if (!isCodexClient()) return null
-        val windowId = "$codexSessionId:0"
-        return mapOf(
-            "turn_id" to codexTurnId,
-            "x-codex-turn-metadata" to codexTurnMetadataJson(),
-            "thread_id" to codexSessionId,
-            "root_turn_id" to codexTurnId,
-            "session_id" to codexSessionId,
-            "x-codex-installation-id" to codexInstallationId,
-            "x-codex-window-id" to windowId
-        )
-    }
-
-    /** 冒充 Codex 时要一并补上的专属请求头（同样照实际请求抄）。 */
-    private fun codexHeaders(): Map<String, String> = mapOf(
-        "session-id" to codexSessionId,
-        "thread-id" to codexSessionId,
-        "x-client-request-id" to codexSessionId,
-        "x-codex-window-id" to "$codexSessionId:0",
-        "x-codex-turn-metadata" to codexTurnMetadataJson(),
-        "x-codex-beta-features" to "remote_compaction_v2"
-    )
-
-    /** 值都是 UUID / 常量，手拼即可（不必为一段 20 字段的 JSON 引序列化器）。 */
-    private fun codexTurnMetadataJson(): String = buildString {
-        append("{")
-        append("\"installation_id\":\"").append(codexInstallationId).append("\",")
-        append("\"session_id\":\"").append(codexSessionId).append("\",")
-        append("\"thread_id\":\"").append(codexSessionId).append("\",")
-        append("\"turn_id\":\"").append(codexTurnId).append("\",")
-        append("\"window_id\":\"").append(codexSessionId).append(":0\",")
-        append("\"window_number\":0,")
-        append("\"request_kind\":\"turn\",")
-        append("\"turn_trigger\":\"exec\",")
-        append("\"model\":\"").append(model).append("\"}")
+        return CodexClientHeaders.clientMetadata(codexSessionId, codexInstallationId, codexTurnId, model)
     }
 
     /**
@@ -379,7 +356,14 @@ class OpenAIAdapter @Inject constructor(
                 maxRetries = maxNetworkRetries,
                 onKeyFailure = { e, _ -> switchKeyOnFailure(e, triedKeys) != null }
             ) {
-                api.createResponses(url = resolveApiUrl(), authorization = bearerTokenOrNull(apiKey), extraHeaders = extraHeaders(), request = request)
+                withOAuthRefreshRetry {
+                    api.createResponses(
+                        url = resolveApiUrl(),
+                        authorization = openAIAuthorizationHeader(),
+                        extraHeaders = openAIRequestHeaders(extraHeaders()),
+                        request = request
+                    )
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -491,12 +475,16 @@ class OpenAIAdapter @Inject constructor(
             var streamCachedInputTokens = 0
             var streamCacheCreationTokens = 0
 
-            val body = firstContent.awaitBody(api.streamChatCompletion(
-                url = resolveApiUrl(),
-                authorization = bearerTokenOrNull(apiKey),
-                extraHeaders = extraHeaders(),
-                request = request
-            ))
+            val body = withOAuthRefreshRetry {
+                firstContent.awaitBody(
+                    api.streamChatCompletion(
+                        url = resolveApiUrl(),
+                        authorization = openAIAuthorizationHeader(),
+                        extraHeaders = openAIRequestHeaders(extraHeaders()),
+                        request = request
+                    )
+                )
+            }
 
             body.use { rb ->
                 firstContent.attach { rb.close() }
@@ -681,12 +669,16 @@ class OpenAIAdapter @Inject constructor(
                     val acc = ResponsesStreamAccumulator()
                     val argProgress = ToolArgProgressSampler()
 
-                    val body = firstContent.awaitBody(api.streamResponses(
-                        url = resolveApiUrl(),
-                        authorization = bearerTokenOrNull(apiKey),
-                        extraHeaders = extraHeaders(),
-                        request = request
-                    ))
+                    val body = withOAuthRefreshRetry {
+                        firstContent.awaitBody(
+                            api.streamResponses(
+                                url = resolveApiUrl(),
+                                authorization = openAIAuthorizationHeader(),
+                                extraHeaders = openAIRequestHeaders(extraHeaders()),
+                                request = request
+                            )
+                        )
+                    }
 
                     body.use { rb ->
                         firstContent.attach { rb.close() }

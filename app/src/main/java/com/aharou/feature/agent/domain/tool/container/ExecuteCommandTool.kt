@@ -3,6 +3,7 @@ package com.aharou.feature.agent.domain.tool.container
 import com.aharou.feature.agent.domain.container.BoundedOutput
 import com.aharou.feature.agent.domain.container.CommandEngine
 import com.aharou.feature.agent.domain.container.CommandEvent
+import com.aharou.feature.agent.domain.container.ContainerCommandTimeout
 import com.aharou.feature.agent.domain.container.ContainerEnvValueRedactor
 import com.aharou.feature.agent.domain.container.ContainerOutputSanitizer
 import com.aharou.core.util.FileLogger
@@ -54,7 +55,7 @@ class ExecuteCommandTool @Inject constructor(
     private companion object {
         const val TAG = "ExecuteCommandTool"
 
-        /** 默认超时（秒），与 [LinuxContainerEngine.DEFAULT_TIMEOUT_MS] 对齐。 */
+        /** 默认超时（秒）：命令族认不出来时用它，与 [LinuxContainerEngine.DEFAULT_TIMEOUT_MS] 对齐。 */
         const val DEFAULT_TIMEOUT_SECONDS = 120L
 
         /** 超时上限（秒），与 [LinuxContainerEngine.MAX_TIMEOUT_MS] 对齐。 */
@@ -122,7 +123,9 @@ class ExecuteCommandTool @Inject constructor(
         "timeout" to ToolParameter(
             name = "timeout",
             type = ParameterType.INTEGER,
-            description = "命令最长执行时间（秒），超时将被强制终止。默认 $DEFAULT_TIMEOUT_SECONDS 秒，上限 $MAX_TIMEOUT_SECONDS 秒。耗时命令（如安装依赖）可适当调大。",
+            description = "命令最长执行时间（秒），超时将被强制终止。不填时按命令类型自动选择：" +
+                "只读/查询 60 秒、网络/下载 180 秒、安装 600 秒、构建 1200 秒（认不出类型时 $DEFAULT_TIMEOUT_SECONDS 秒）；" +
+                "上限 $MAX_TIMEOUT_SECONDS 秒。显式传入时以传入值为准，耗时命令可适当调大。",
             required = false
         ),
         "background" to ToolParameter(
@@ -146,10 +149,18 @@ class ExecuteCommandTool @Inject constructor(
         )
     )
 
-    /** 解析 timeout（秒）参数并钳到合法范围，返回毫秒；缺省用默认值。 */
-    private fun resolveTimeoutMs(args: Map<String, JsonElement>): Long {
-        val seconds = args["timeout"]?.jsonPrimitive?.longOrNull ?: DEFAULT_TIMEOUT_SECONDS
-        return seconds.coerceIn(1L, MAX_TIMEOUT_SECONDS) * 1000L
+    /**
+     * 解析 timeout（秒）参数并钳到合法范围，返回毫秒。
+     *
+     * 显式传了就以传入值为准；没传则按命令族挑一档（见 [ContainerCommandTimeout]）——模型几乎
+     * 不填 timeout，而 `apk add` 与 `ls` 的合理上限差一个量级，统一套 120 秒会把正常的长命令误杀。
+     */
+    private fun resolveTimeoutMs(args: Map<String, JsonElement>, command: String?): Long {
+        val explicit = args["timeout"]?.jsonPrimitive?.longOrNull
+        if (explicit != null) return explicit.coerceIn(1L, MAX_TIMEOUT_SECONDS) * 1000L
+        val auto = command?.let { ContainerCommandTimeout.forCommand(it) }
+            ?: DEFAULT_TIMEOUT_SECONDS * 1000L
+        return auto.coerceIn(1L, MAX_TIMEOUT_SECONDS * 1000L)
     }
 
     private fun isBackground(args: Map<String, JsonElement>): Boolean =
@@ -206,7 +217,7 @@ class ExecuteCommandTool @Inject constructor(
         argsPreview: String
     ): PendingToolPermission {
         val command = args["command"]?.jsonPrimitive?.contentOrNull ?: "未知命令"
-        val timeoutSeconds = resolveTimeoutMs(args) / 1000L
+        val timeoutSeconds = resolveTimeoutMs(args, command) / 1000L
         return PendingToolPermission(
             id = callId,
             toolName = name,
@@ -244,7 +255,7 @@ class ExecuteCommandTool @Inject constructor(
         val granted = grantBuildToken(command, workdir)
         return try {
             // 在会话绑定的工作区目录内执行，与文件工具保持同一根目录
-            val timeoutMs = resolveTimeoutMs(args)
+            val timeoutMs = resolveTimeoutMs(args, command)
             FileLogger.d(TAG, "execute_command (timeout=${timeoutMs}ms): $command")
             val result = commandEngine.runCommandSyncWithExit(command, workdir, timeoutMs)
             FileLogger.v(TAG, "execute_command 完成，输出 ${result.output.length} 字符，退出码 ${result.exitCode}")
@@ -288,7 +299,7 @@ class ExecuteCommandTool @Inject constructor(
         val workdir = sessionWorkdir(context)
         val granted = grantBuildToken(command, workdir)
         try {
-            val timeoutMs = resolveTimeoutMs(args)
+            val timeoutMs = resolveTimeoutMs(args, command)
             FileLogger.d(TAG, "execute_command(流式, timeout=${timeoutMs}ms): $command")
             commandEngine.runCommandStream(command, workdir, timeoutMs).collect { event ->
                 when (event) {

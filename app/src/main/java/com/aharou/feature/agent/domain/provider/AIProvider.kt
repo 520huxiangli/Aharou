@@ -264,6 +264,18 @@ internal class ToolArgProgressSampler {
 interface AIProvider {
     var apiKey: String
 
+    /** 鉴权方式：API Key（默认）或 OAuth 登录。OAuth 时不走多 Key 轮换。 */
+    var credentialMode: CredentialMode
+
+    /**
+     * OAuth 模式下取有效 access token 的入口，由装配方注入。
+     * [forceRefresh] 为 true 时强制刷新（用于 401 后的重试）；换取失败必须抛异常，不得返回空串。
+     */
+    var oauthTokenProvider: (suspend (forceRefresh: Boolean) -> String)?
+
+    /** OAuth 模式下每次请求需要额外带上的头（如 OpenAI 的 Chatgpt-Account-Id、Copilot 的编辑器标识）。 */
+    var oauthHeaderProvider: (suspend () -> Map<String, String>)?
+
     /**
      * 当前使用的 Key 条目。同一个 Key 值可配多条（不同地址），轮换、排除集与地址都必须按条目走；
      * 为 null 时退回「只有 [apiKey]」的单 Key 行为。
@@ -422,6 +434,66 @@ interface AIProvider {
 }
 
 private val VERSION_SEGMENT_REGEX = Regex("""^v\d+.*$""", RegexOption.IGNORE_CASE)
+
+/** 供应商鉴权方式。 */
+enum class CredentialMode { API_KEY, OAUTH }
+
+/**
+ * OAuth 凭据不可用（未登录、凭据被清、刷新被拒）。消息是给排查用的诊断文案，
+ * UI 应自行根据该类型提示「需要重新登录」。
+ */
+class OAuthLoginRequiredException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+/** 沿 cause 链判断是否 401（兼容 [EnrichedHttpException] 的包装）。 */
+fun Throwable.isUnauthorized(): Boolean {
+    var current: Throwable? = this
+    var depth = 0
+    while (current != null && depth < 6) {
+        when (current) {
+            is retrofit2.HttpException -> if (current.code() == 401) return true
+            is EnrichedHttpException -> if (current.statusCode == 401) return true
+        }
+        current = current.cause
+        depth++
+    }
+    return false
+}
+
+/**
+ * OAuth 模式下取本次请求的 access token；非 OAuth 返回 null。
+ * 取不到时抛 [OAuthLoginRequiredException]，而不是拿空 Key 静默发出请求。
+ */
+suspend fun AIProvider.oauthAccessToken(forceRefresh: Boolean = false): String? {
+    if (credentialMode != CredentialMode.OAUTH) return null
+    val provider = oauthTokenProvider
+        ?: throw OAuthLoginRequiredException("OAuth 凭据提供者未装配，请重新登录")
+    return try {
+        provider(forceRefresh)
+    } catch (e: OAuthLoginRequiredException) {
+        throw e
+    } catch (e: Exception) {
+        throw OAuthLoginRequiredException("OAuth 凭据已失效，请重新登录：${e.message ?: e.javaClass.simpleName}", e)
+    }
+}
+
+/** OAuth 模式下请求附带的额外头；非 OAuth 为空。 */
+suspend fun AIProvider.oauthExtraHeaders(): Map<String, String> =
+    if (credentialMode != CredentialMode.OAUTH) emptyMap() else oauthHeaderProvider?.invoke().orEmpty()
+
+/**
+ * 401 时强制刷新一次 token 并重发一次，不无限循环。
+ * [block] 内部必须每次重新取 token（第二次调用才能拿到刷新后的值）。
+ */
+suspend fun <T> AIProvider.withOAuthRefreshRetry(block: suspend () -> T): T {
+    if (credentialMode != CredentialMode.OAUTH) return block()
+    return try {
+        block()
+    } catch (e: Throwable) {
+        if (!e.isUnauthorized()) throw e
+        oauthAccessToken(forceRefresh = true)
+        block()
+    }
+}
 
 /**
  * 把提供商自定义请求头中的占位符替换为运行时值后返回最终待写出的 Header 表。

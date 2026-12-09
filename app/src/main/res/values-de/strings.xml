@@ -916,8 +916,6 @@
     <string name="chat_no_models_hint">Keine Modelle verfügbar, fügen Sie unter \"KI-Anbieter\" eines hinzu</string>
     <string name="chat_stop_long_press_hint">Stoppen (lange drücken zum erzwungenen Unterbrechen)</string>
     <string name="chat_send">Senden</string>
-    <string name="chat_side_question_label">Nebenfrage</string>
-    <string name="chat_side_question_hint">Wird nur einmal beantwortet und nicht in den weiteren Gesprächskontext übernommen</string>
     <string name="chat_perm_single_use_desc">Enthält Befehlsersetzung/Pipes/Umleitungen, kann nicht gemerkt werden, nur einmalig erlaubt</string>
     <string name="chat_perm_always_tool_desc">\"Immer erlauben\" merkt sich für dieses Projekt alle Aufrufe dieses Werkzeugs</string>
     <string name="chat_perm_always_prefix">\"Immer erlauben\" merkt sich für dieses Projekt:</string>
@@ -1000,7 +998,6 @@
     <string name="slash_command_compress_desc">Kontext dieser Sitzung manuell komprimieren</string>
     <string name="slash_command_init_desc">Analysiert den Codebestand des aktuellen Arbeitsbereichs und erstellt oder verbessert die Projektregeln AGENTS.md</string>
     <string name="slash_command_usage_desc">Zeigt Aufrufe heute und insgesamt, Token-Verbrauch und geschätzte Kosten</string>
-    <string name="slash_command_btw_desc">Nebenbei gefragt: eine Frage zu diesem Chat, ohne sie in den Hauptkontext zu ziehen</string>
     <string name="retry_error_rate_limit">Ratenlimit</string>
     <string name="retry_error_server_overloaded">Server überlastet</string>
     <string name="retry_error_server">Serverfehler</string>

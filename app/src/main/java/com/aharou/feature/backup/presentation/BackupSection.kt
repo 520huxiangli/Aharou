@@ -60,6 +60,7 @@ import com.aharou.feature.settings.presentation.component.SettingsGroupHeader
 import com.aharou.feature.settings.presentation.component.SettingsRow
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.AlertCircle
+import compose.icons.feathericons.Clock
 import compose.icons.feathericons.Cloud
 import compose.icons.feathericons.Download
 import compose.icons.feathericons.Edit2
@@ -71,7 +72,24 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.ui.res.stringResource
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import com.aharou.R
+import com.aharou.core.theme.semanticColors
+import com.aharou.feature.backup.data.BackupRunHistoryStore
+import com.aharou.feature.backup.data.BackupRunKind
+import com.aharou.feature.backup.data.BackupRunRecord
+import com.aharou.feature.backup.data.BackupRunStatus
+import dagger.hilt.android.lifecycle.HiltViewModel
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import javax.inject.Inject
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.stateIn
 
 @Composable
 internal fun BackupSection(viewModel: BackupViewModel) {
@@ -91,6 +109,8 @@ internal fun BackupSection(viewModel: BackupViewModel) {
     val exportOptions by viewModel.exportOptions.collectAsStateWithLifecycle()
     val targets by viewModel.targets.collectAsStateWithLifecycle()
     val networkState by viewModel.networkState.collectAsStateWithLifecycle()
+    val historyViewModel: BackupHistoryViewModel = hiltViewModel()
+    val history by historyViewModel.records.collectAsStateWithLifecycle()
 
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
@@ -271,6 +291,21 @@ internal fun BackupSection(viewModel: BackupViewModel) {
                 onTest = { viewModel.testTarget(it.id) },
                 onDelete = { viewModel.deleteTarget(it.id) }
             )
+        }
+
+        SettingsGroupHeader(text = stringResource(R.string.backup_history_title))
+        SettingsGroup {
+            if (history.isEmpty()) {
+                SettingsEmptyState(
+                    icon = FeatherIcons.Clock,
+                    title = stringResource(R.string.backup_history_empty)
+                )
+            } else {
+                history.forEachIndexed { index, record ->
+                    if (index > 0) SettingsDivider()
+                    BackupHistoryRow(record)
+                }
+            }
         }
     }
 
@@ -716,4 +751,76 @@ private fun targetSubtitle(target: BackupTarget): String = when (target.type) {
 private sealed interface NetworkAction {
     data class Upload(val targetId: String) : NetworkAction
     data class Restore(val targetId: String, val name: String) : NetworkAction
+}
+
+/** 备份页展示的条数：只做流水账回看，不必把 200 条历史一次性铺满页面。 */
+private const val HISTORY_LIMIT = 20
+
+private val HISTORY_TIME_FORMAT: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MM-dd HH:mm").withZone(ZoneId.systemDefault())
+
+/**
+ * 备份记录只读订阅。读文件失败时 store 自己返回空列表，页面据此退化成空态，不影响备份功能。
+ */
+@HiltViewModel
+internal class BackupHistoryViewModel @Inject constructor(
+    runHistory: BackupRunHistoryStore,
+) : ViewModel() {
+    val records: StateFlow<List<BackupRunRecord>> = runHistory.observe(HISTORY_LIMIT)
+        // 历史只是旁证：读取链路出任何意外都退回空态，不把异常抛到界面层
+        .catch { emit(emptyList()) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+}
+
+@Composable
+private fun BackupHistoryRow(record: BackupRunRecord) {
+    val isBackup = record.kind == BackupRunKind.BACKUP
+    val kindLabel = stringResource(
+        if (isBackup) R.string.backup_export_title else R.string.backup_import_title
+    )
+    val statusLabel = when (record.status) {
+        BackupRunStatus.SUCCESS -> stringResource(R.string.scheduled_run_success)
+        BackupRunStatus.PARTIAL -> stringResource(R.string.backup_history_partial)
+        BackupRunStatus.FAILED -> stringResource(R.string.scheduled_run_failed)
+    }
+    val statusColor = when (record.status) {
+        BackupRunStatus.SUCCESS -> MaterialTheme.semanticColors.success
+        BackupRunStatus.PARTIAL -> MaterialTheme.semanticColors.warning
+        BackupRunStatus.FAILED -> MaterialTheme.colorScheme.error
+    }
+    val time = remember(record.startedAt) { HISTORY_TIME_FORMAT.format(Instant.ofEpochMilli(record.startedAt)) }
+    SettingsRow(
+        icon = if (isBackup) FeatherIcons.Upload else FeatherIcons.Download,
+        title = "$time · $kindLabel",
+        subtitle = historySubtitle(record),
+        trailing = {
+            Text(
+                text = statusLabel,
+                style = MaterialTheme.typography.labelMedium,
+                color = statusColor
+            )
+        }
+    )
+}
+
+/**
+ * 逐目标结果摘要：部分失败时必须看得出是哪个目标没成（S3 成功、WebDAV 失败），
+ * 而不是只给一个总体红点。没有目标（本地导出/导入）时只显示错误摘要，成功则不留副标题。
+ */
+@Composable
+private fun historySubtitle(record: BackupRunRecord): String? {
+    val success = stringResource(R.string.scheduled_run_success)
+    val failed = stringResource(R.string.scheduled_run_failed)
+    val lines = record.targets.map { outcome ->
+        val label = outcome.targetName.ifBlank { outcome.targetType }.ifBlank { "?" }
+        val result = when {
+            outcome.succeeded -> success
+            outcome.error != null -> "$failed：${outcome.error}"
+            else -> failed
+        }
+        "$label · $result"
+    }.toMutableList()
+    val summary = record.errorSummary
+    if (summary != null && lines.none { it.contains(summary) }) lines += summary
+    return lines.takeIf { it.isNotEmpty() }?.joinToString("\n")
 }

@@ -6,6 +6,7 @@ import com.aharou.core.util.FileLogger
 import com.aharou.core.util.LINE_TRUNCATED_NOTE
 import com.aharou.core.util.ProcessIdentity
 import com.aharou.core.util.ProotShutdown
+import com.aharou.core.util.SigpipeGuard
 import com.aharou.R
 import com.aharou.feature.settings.data.repository.ExecutionMode
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -247,86 +248,97 @@ class LinuxContainerEngine @Inject constructor(
         FileLogger.d(TAG, "执行命令(流式) cwd=$projectPath profile=${profile.id} timeout=${effectiveTimeout}ms idle=${effectiveIdle}ms: ${sanitizeCommandForLog(command)}")
         // 先记下当前已有的子进程，启动后取差集：这是不依赖 Process.pid() 的兜底定位手段
         val childrenBefore = ProcessIdentity.childPids()
-        val process = startContainerProcess(command, projectPath, profile)
-        val identity = ProcessIdentity.capture(process)
-            ?: ProcessIdentity.childPids().minus(childrenBefore).minOrNull()?.let { ProcessIdentity.Handle(it, null) }
-        identity?.let { runtimeProcessStore.record(it.pid, it.startTimeTicks, command) }
-        val timedOut = AtomicBoolean(false)
-        val lastProgressAt = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
-        // 看门狗跑在独立 scope（独立 Job）上：若放进包裹 emit 的 coroutineScope 里，emit 的
-        // Job 与 flow 收集者不一致会触发「Flow invariant is violated」。这里仅用它在超时时杀进程。
-        val watchScope = CoroutineScope(Dispatchers.IO + Job())
-        val watchdog = ContainerCommandWatchdog.launch(
-            watchScope,
-            process,
-            identity,
-            effectiveTimeout,
-            timedOut,
-            command,
-            credentialPromptInFlight,
-            runtimeProcessStore,
-            effectiveIdle,
-            lastProgressAt,
-        )
-        // 取消监听挂在当前 job 下、用 awaitCancellation 挂起：父 job 一取消它就立刻走到 finally。
-        // 不能用 invokeOnCompletion——默认重载只在 job 完成时回调，而命令卡在阻塞的 readLine 上时
-        // 协程不响应取消、job 停在 cancelling 永不完成，钩子便永远不触发、进程也就杀不掉。
-        val processKiller = CoroutineScope(currentCoroutineContext()).launch {
-            try {
-                awaitCancellation()
-            } finally {
-                if (process.isAlive) {
-                    FileLogger.i(TAG, "命令被取消，终止进程: ${sanitizeCommandForLog(command)}")
-                    terminateTree(process, identity, command)
+        // 名额在 startContainerProcess 内申请：排队发生在进程启动之前，所以不计入 timeout/idle 计时。
+        val started = startContainerProcess(command, projectPath, profile)
+        try {
+            val process = started.process
+            val identity = ProcessIdentity.capture(process)
+                ?: ProcessIdentity.childPids().minus(childrenBefore).minOrNull()?.let { ProcessIdentity.Handle(it, null) }
+            identity?.let { runtimeProcessStore.record(it.pid, it.startTimeTicks, command) }
+            // 排过队就明说一句：这句会随输出进最终结果，免得模型以为命令本身慢。
+            started.queueNotice?.let { emit(CommandEvent.Line(it)) }
+            val timedOut = AtomicBoolean(false)
+            val lastProgressAt = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+            // 看门狗跑在独立 scope（独立 Job）上：若放进包裹 emit 的 coroutineScope 里，emit 的
+            // Job 与 flow 收集者不一致会触发「Flow invariant is violated」。这里仅用它在超时时杀进程。
+            val watchScope = CoroutineScope(Dispatchers.IO + Job())
+            val watchdog = ContainerCommandWatchdog.launch(
+                watchScope,
+                process,
+                identity,
+                effectiveTimeout,
+                timedOut,
+                command,
+                credentialPromptInFlight,
+                runtimeProcessStore,
+                effectiveIdle,
+                lastProgressAt,
+            )
+            // 取消监听挂在当前 job 下、用 awaitCancellation 挂起：父 job 一取消它就立刻走到 finally。
+            // 不能用 invokeOnCompletion——默认重载只在 job 完成时回调，而命令卡在阻塞的 readLine 上时
+            // 协程不响应取消、job 停在 cancelling 永不完成，钩子便永远不触发、进程也就杀不掉。
+            val processKiller = CoroutineScope(currentCoroutineContext()).launch {
+                try {
+                    awaitCancellation()
+                } finally {
+                    if (process.isAlive) {
+                        FileLogger.i(TAG, "命令被取消，终止进程: ${sanitizeCommandForLog(command)}")
+                        terminateTree(process, identity, command)
+                    }
                 }
             }
-        }
-        val reader = BoundedLineReader(InputStreamReader(process.inputStream))
-        try {
-            while (true) {
-                val line = reader.readLine() ?: break
-                lastProgressAt.set(System.currentTimeMillis())
-                emit(CommandEvent.Line(if (line.truncated) "${line.text}\n$LINE_TRUNCATED_NOTE" else line.text))
-            }
-            val exitCode = process.waitFor()
-            watchdog.cancel()
-            processKiller.cancel()
-            if (timedOut.get()) {
-                FileLogger.w(TAG, "命令超时(${effectiveTimeout}ms)已终止: ${sanitizeCommandForLog(command)}")
-                emit(CommandEvent.Line(timeoutNotice(effectiveTimeout)))
-                emit(CommandEvent.Exit(null))
-            } else {
-                if (exitCode != 0) FileLogger.w(TAG, "命令退出码=$exitCode: ${sanitizeCommandForLog(command)}")
-                else FileLogger.v(TAG, "命令完成(退出码 0): ${sanitizeCommandForLog(command)}")
-                emit(CommandEvent.Exit(exitCode))
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            // 取消后管道关闭也会抛 IOException，先确认协程是否已取消，别把取消当普通错误吞掉。
-            currentCoroutineContext().ensureActive()
-            // 看门狗超时 destroy 进程会关闭 stdout 管道，使阻塞中的 readLine 抛 IOException
-            //（而非返回 null）。若不在此吸收，异常会让 flow 异常终止、CommandEvent.Exit 不再 emit，
-            // 上层 executeStream 的 collect 随即中断，已逐行展示给用户的输出在最终 ToolResult 里丢失。
-            // 故此处按是否超时分流：超时则 emit 超时提示 + Exit(null)，保留已 emit 的各行；
-            // 非 IO 异常也转成一行提示 + Exit，避免 flow 异常终止丢掉已输出内容。
-            watchdog.cancel()
-            if (timedOut.get()) {
-                FileLogger.w(TAG, "命令超时(${effectiveTimeout}ms)已终止(readLine 异常): ${sanitizeCommandForLog(command)}", e)
-                emit(CommandEvent.Line(timeoutNotice(effectiveTimeout)))
-                emit(CommandEvent.Exit(null))
-            } else {
-                FileLogger.e(TAG, "命令读输出异常(已保留此前输出): ${sanitizeCommandForLog(command)}", e)
-                emit(CommandEvent.Line("[命令执行异常：${e.message}]"))
-                emit(CommandEvent.Exit(null))
+            val reader = BoundedLineReader(InputStreamReader(process.inputStream))
+            var emittedLines = 0
+            try {
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    lastProgressAt.set(System.currentTimeMillis())
+                    emittedLines++
+                    emit(CommandEvent.Line(if (line.truncated) "${line.text}\n$LINE_TRUNCATED_NOTE" else line.text))
+                }
+                val exitCode = process.waitFor()
+                watchdog.cancel()
+                processKiller.cancel()
+                if (timedOut.get()) {
+                    FileLogger.w(TAG, "命令超时(${effectiveTimeout}ms)已终止: ${sanitizeCommandForLog(command)}")
+                    emit(CommandEvent.Line(timeoutNotice(effectiveTimeout, emptyOutput = emittedLines == 0)))
+                    emit(CommandEvent.Exit(null))
+                } else {
+                    if (exitCode != 0) FileLogger.w(TAG, "命令退出码=$exitCode: ${sanitizeCommandForLog(command)}")
+                    else FileLogger.v(TAG, "命令完成(退出码 0): ${sanitizeCommandForLog(command)}")
+                    emit(CommandEvent.Exit(exitCode))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 取消后管道关闭也会抛 IOException，先确认协程是否已取消，别把取消当普通错误吞掉。
+                currentCoroutineContext().ensureActive()
+                // 看门狗超时 destroy 进程会关闭 stdout 管道，使阻塞中的 readLine 抛 IOException
+                //（而非返回 null）。若不在此吸收，异常会让 flow 异常终止、CommandEvent.Exit 不再 emit，
+                // 上层 executeStream 的 collect 随即中断，已逐行展示给用户的输出在最终 ToolResult 里丢失。
+                // 故此处按是否超时分流：超时则 emit 超时提示 + Exit(null)，保留已 emit 的各行；
+                // 非 IO 异常也转成一行提示 + Exit，避免 flow 异常终止丢掉已输出内容。
+                watchdog.cancel()
+                if (timedOut.get()) {
+                    FileLogger.w(TAG, "命令超时(${effectiveTimeout}ms)已终止(readLine 异常): ${sanitizeCommandForLog(command)}", e)
+                    emit(CommandEvent.Line(timeoutNotice(effectiveTimeout, emptyOutput = emittedLines == 0)))
+                    emit(CommandEvent.Exit(null))
+                } else {
+                    FileLogger.e(TAG, "命令读输出异常(已保留此前输出): ${sanitizeCommandForLog(command)}", e)
+                    emit(CommandEvent.Line("[命令执行异常：${e.message}]"))
+                    emit(CommandEvent.Exit(null))
+                }
+            } finally {
+                // 协程取消（用户离开页面等）时确保子进程被回收，避免泄漏
+                processKiller.cancel()
+                watchdog.cancel()
+                watchScope.cancel()
+                runCatching { reader.close() }
+                terminateTree(process, identity, command)
             }
         } finally {
-            // 协程取消（用户离开页面等）时确保子进程被回收，避免泄漏
-            processKiller.cancel()
-            watchdog.cancel()
-            watchScope.cancel()
-            runCatching { reader.close() }
-            terminateTree(process, identity, command)
+            // 取消、超时、读输出异常都要走到：名额漏放会让后续命令白白多排一次队。
+            started.release()
         }
     }.flowOn(Dispatchers.IO)
 
@@ -413,62 +425,75 @@ class LinuxContainerEngine @Inject constructor(
             val effectiveTimeout = timeoutMs.coerceIn(1L, MAX_TIMEOUT_MS)
             FileLogger.d(TAG, "执行命令(同步) cwd=$projectPath profile=${profile.id} timeout=${effectiveTimeout}ms: ${sanitizeCommandForLog(command)}")
             val childrenBefore = ProcessIdentity.childPids()
-            val process = startContainerProcess(command, projectPath, profile, seccompOverride)
-            val identity = ProcessIdentity.capture(process)
-                ?: ProcessIdentity.childPids().minus(childrenBefore).minOrNull()?.let { ProcessIdentity.Handle(it, null) }
-            identity?.let { runtimeProcessStore.record(it.pid, it.startTimeTicks, command) }
-            val timedOut = AtomicBoolean(false)
-            // 取消监听挂在当前 job 下、用 awaitCancellation 挂起：父 job 一取消它就立刻走到 finally。
-            // 不能用 invokeOnCompletion——默认重载只在 job 完成时回调，而命令卡在阻塞的 readLine 上时
-            // 协程不响应取消、job 停在 cancelling 永不完成，钩子便永远不触发、进程也就杀不掉。
-            val processKiller = CoroutineScope(currentCoroutineContext()).launch {
-                try {
-                    awaitCancellation()
-                } finally {
-                    if (process.isAlive) {
-                        FileLogger.i(TAG, "命令被取消，终止进程: ${sanitizeCommandForLog(command)}")
-                        terminateTree(process, identity, command)
-                    }
-                }
-            }
-
-            // 限幅累积：超大输出只保留开头+结尾，避免撑爆内存与模型上下文。
-            // 不限幅模式（unbounded）保留连续开头、到 MAX_UNBOUNDED_CHARS 为止，
-            // 超限即停止并置 truncated（调用方如 git 据此提示「输出过大」）。
-            val output = if (unbounded) BoundedOutput.hardCapped(MAX_UNBOUNDED_CHARS) else BoundedOutput()
-            // 看门狗与读循环并发：超时则 destroy 进程，使阻塞的 readLine 立即返回 null 退出循环。
-            var exitCode: Int? = null
+            // 名额在 startContainerProcess 内申请：排队发生在进程启动之前，所以不计入 effectiveTimeout。
+            val started = startContainerProcess(command, projectPath, profile, seccompOverride)
             try {
-                coroutineScope {
-                    val watchdog = ContainerCommandWatchdog.launch(
-                        this, process, identity, effectiveTimeout, timedOut, command, credentialPromptInFlight, runtimeProcessStore
-                    )
-                    val reader = BoundedLineReader(InputStreamReader(process.inputStream))
+                val process = started.process
+                val identity = ProcessIdentity.capture(process)
+                    ?: ProcessIdentity.childPids().minus(childrenBefore).minOrNull()?.let { ProcessIdentity.Handle(it, null) }
+                identity?.let { runtimeProcessStore.record(it.pid, it.startTimeTicks, command) }
+                val timedOut = AtomicBoolean(false)
+                // 取消监听挂在当前 job 下、用 awaitCancellation 挂起：父 job 一取消它就立刻走到 finally。
+                // 不能用 invokeOnCompletion——默认重载只在 job 完成时回调，而命令卡在阻塞的 readLine 上时
+                // 协程不响应取消、job 停在 cancelling 永不完成，钩子便永远不触发、进程也就杀不掉。
+                val processKiller = CoroutineScope(currentCoroutineContext()).launch {
                     try {
-                        while (true) {
-                            val line = reader.readLine() ?: break
-                            output.append(if (line.truncated) "${line.text}\n$LINE_TRUNCATED_NOTE" else line.text)
-                            output.append("\n")
-                        }
-                        exitCode = process.waitFor()
+                        awaitCancellation()
                     } finally {
-                        watchdog.cancel()
-                        runCatching { reader.close() }
+                        if (process.isAlive) {
+                            FileLogger.i(TAG, "命令被取消，终止进程: ${sanitizeCommandForLog(command)}")
+                            terminateTree(process, identity, command)
+                        }
                     }
                 }
-            } finally {
-                processKiller.cancel()
-                terminateTree(process, identity, command)
-            }
 
-            if (timedOut.get()) {
-                FileLogger.w(TAG, "命令超时(${effectiveTimeout}ms)已终止: ${sanitizeCommandForLog(command)}")
-                output.append(timeoutNotice(effectiveTimeout))
-                output.append("\n")
-                ExecResult(output.build(), null, output.truncated)
-            } else {
-                FileLogger.v(TAG, "命令完成(退出码 $exitCode，输出 ${output.totalChars} 字符): ${sanitizeCommandForLog(command)}")
-                ExecResult(output.build(), exitCode, output.truncated)
+                // 限幅累积：超大输出只保留开头+结尾，避免撑爆内存与模型上下文。
+                // 不限幅模式（unbounded）保留连续开头、到 MAX_UNBOUNDED_CHARS 为止，
+                // 超限即停止并置 truncated（调用方如 git 据此提示「输出过大」）。
+                val output = if (unbounded) BoundedOutput.hardCapped(MAX_UNBOUNDED_CHARS) else BoundedOutput()
+                // 看门狗与读循环并发：超时则 destroy 进程，使阻塞的 readLine 立即返回 null 退出循环。
+                var exitCode: Int? = null
+                try {
+                    coroutineScope {
+                        val watchdog = ContainerCommandWatchdog.launch(
+                            this, process, identity, effectiveTimeout, timedOut, command, credentialPromptInFlight, runtimeProcessStore
+                        )
+                        val reader = BoundedLineReader(InputStreamReader(process.inputStream))
+                        try {
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                output.append(if (line.truncated) "${line.text}\n$LINE_TRUNCATED_NOTE" else line.text)
+                                output.append("\n")
+                            }
+                            exitCode = process.waitFor()
+                        } finally {
+                            watchdog.cancel()
+                            runCatching { reader.close() }
+                        }
+                    }
+                } finally {
+                    processKiller.cancel()
+                    terminateTree(process, identity, command)
+                }
+
+                // 是否一个字都没输出要在拼排队说明之前判定，否则说明本身会把「空输出」抹掉。
+                val emptyOutput = output.totalChars == 0L
+                if (timedOut.get()) {
+                    FileLogger.w(TAG, "命令超时(${effectiveTimeout}ms)已终止: ${sanitizeCommandForLog(command)}")
+                    output.append(timeoutNotice(effectiveTimeout, emptyOutput))
+                    output.append("\n")
+                } else {
+                    FileLogger.v(TAG, "命令完成(退出码 $exitCode，输出 ${output.totalChars} 字符): ${sanitizeCommandForLog(command)}")
+                }
+                // 排队说明放最后：它解释「为什么慢」，跟在输出后面读起来最自然，也不影响退出码位置。
+                started.queueNotice?.let {
+                    output.append(it)
+                    output.append("\n")
+                }
+                ExecResult(output.build(), if (timedOut.get()) null else exitCode, output.truncated)
+            } finally {
+                // 取消、超时、读输出异常都要走到：名额漏放会让后续命令白白多排一次队。
+                started.release()
             }
         } catch (e: CancellationException) {
             throw e
@@ -493,29 +518,52 @@ class LinuxContainerEngine @Inject constructor(
         ContainerCommandWatchdog.terminateTree(process, identity, command, runtimeProcessStore)
     }
 
-    /** 超时提示行（拼进输出，喂回模型/展示给用户）。 */
-    private fun timeoutNotice(timeoutMs: Long): String =
-        "[命令执行超时：超过 ${timeoutMs}ms 已被强制终止]"
+    /**
+     * 超时提示行（拼进输出，喂回模型/展示给用户）。
+     *
+     * 一个字都没输出就超时要额外点一句：命令多半不是「算得慢」，而是卡在等输入 / 等一个已经退出的
+     * 管道对端（`yes x | head` 这类），或者启动阶段就没起来。只说「超时」模型会以为是命令太重。
+     */
+    private fun timeoutNotice(timeoutMs: Long, emptyOutput: Boolean): String {
+        val base = "[命令执行超时：超过 ${timeoutMs}ms 已被强制终止]"
+        if (!emptyOutput) return base
+        return "$base\n[提示：整段时间没有任何输出，更可能卡在等输入 / 等管道对端（如 `yes | head` 这类管道），而不是真的在计算]"
+    }
 
     /**
      * 启动进程。rootfs/proot 安装就绪则用 PRoot 进入容器；
      * 否则回退到 Android 原生 shell（rootfs 缺失时的兜底）。
+     *
+     * 起进程前先向 [ContainerProcessBudget] 申请并发名额：名额不足时在这里排队（永不拒绝、
+     * 也不影响命令自身超时）。启动失败当场释放，成功则交给调用方在进程收尾时释放。
      */
-    private fun startContainerProcess(command: String, projectPath: String?, profile: ContainerProfile, seccompOverride: Boolean? = null): Process {
+    private suspend fun startContainerProcess(
+        command: String,
+        projectPath: String?,
+        profile: ContainerProfile,
+        seccompOverride: Boolean? = null
+    ): AdmittedProcess {
+        // 域名兜底要联网，不占进程名额，放在申请之前，免得白占一个名额等 DNS。
         ensureHostsForCommand(command, profile)
-        val useProot = containerInstaller.isInstalledFor(profile)
+        val slot = ContainerProcessBudget.acquire(TAG)
+        try {
+            val processBuilder = if (containerInstaller.isInstalledFor(profile)) {
+                buildProcessBuilder(buildProotInvocation(command, projectPath, profile, seccompOverride))
+            } else {
+                FileLogger.w(TAG, "PRoot 未安装，回退到原生 shell")
+                buildNativeProcess(command, projectPath)
+            }
 
-        val processBuilder = if (useProot) {
-            buildProcessBuilder(buildProotInvocation(command, projectPath, profile, seccompOverride))
-        } else {
-            FileLogger.w(TAG, "PRoot 未安装，回退到原生 shell")
-            buildNativeProcess(command, projectPath)
+            // Redirect stderr to stdout so we capture everything in one stream
+            processBuilder.redirectErrorStream(true)
+            processBuilder.redirectInput(STDIN_FROM_DEV_NULL)
+            // 在真正 fork 的线程上临时解除 SIGPIPE 阻塞，否则子进程继承掩码，管道命令会挂到超时。
+            return AdmittedProcess(SigpipeGuard.withSigpipeUnblocked { processBuilder.start() }, slot)
+        } catch (t: Throwable) {
+            // 进程没起来就没有占位，名额当场还回去（finally 只覆盖已启动的进程）。
+            slot.release()
+            throw t
         }
-
-        // Redirect stderr to stdout so we capture everything in one stream
-        processBuilder.redirectErrorStream(true)
-        processBuilder.redirectInput(STDIN_FROM_DEV_NULL)
-        return processBuilder.start()
     }
 
     /** 容器是否已安装就绪（按全局默认 profile；带工作区的判断走 [ContainerProfileResolver.forWorkspace]）。 */
@@ -721,7 +769,7 @@ class LinuxContainerEngine @Inject constructor(
         val pb = buildProcessBuilder(if (profile == null) buildProotInvocation(command, projectPath) else buildProotInvocation(command, projectPath, profile))
         pb.redirectErrorStream(true)
         pb.redirectInput(STDIN_FROM_DEV_NULL)
-        return pb.start()
+        return SigpipeGuard.withSigpipeUnblocked { pb.start() }
     }
 
     /**
@@ -748,7 +796,7 @@ class LinuxContainerEngine @Inject constructor(
         val pb = buildProcessBuilder(invocation)
         // 刻意不 redirectErrorStream：stdout 留给 JSON-RPC，stderr 由调用方单独消费。
         // 同样刻意不重定向 stdin：这里的 stdin 就是 JSON-RPC 的请求通道，接 /dev/null 会让 server 立刻收到 EOF 退出。
-        return pb.start()
+        return SigpipeGuard.withSigpipeUnblocked { pb.start() }
     }
 
     /** 同 [startStdioProcess]，额外把进程身份登记进 [RuntimeProcessStore]：App 被系统杀掉后，
@@ -918,7 +966,7 @@ class LinuxContainerEngine @Inject constructor(
             "LANG" to "C.UTF-8",
             // 时区跟随手机：容器镜像默认写死 UTC（/etc/localtime → Etc/UTC），注入 TZ 后
             // date/Python/Node/Go/JVM 等按手机当前时区显示；改手机时区后新起的命令即生效。
-            "TZ" to containerTimeZone(profile)
+            "TZ" to containerTimeZone(containerInstaller.rootfsDirFor(profile))
             // 全局 HTTP 代理：开启时注入 HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY，
             // 容器内 curl/git/npm/pip 等一律走代理；关闭或配置不完整时为空 map 不影响直连。
         ) + com.aharou.core.net.AppProxy.proxyEnv(context) + if (inheritUserConfig) envVarRepository.asMap() else emptyMap()
@@ -932,28 +980,6 @@ class LinuxContainerEngine @Inject constructor(
      * 等精简镜像默认不带 tzdata，或系统返回 "GMT+08:00" 这类非 IANA 名时会缺失；此时退化成
      * 按当前 UTC 偏移生成的 POSIX 写法（如 `<UTC+8>-8`），不处理 DST 但总能生效。
      */
-    private fun containerTimeZone(profile: ContainerProfile): String {
-        val timeZone = java.util.TimeZone.getDefault()
-        val zoneInfoFile = java.io.File(
-            containerInstaller.rootfsDirFor(profile),
-            "usr/share/zoneinfo/${timeZone.id}"
-        )
-        if (zoneInfoFile.isFile) return timeZone.id
-
-        // localMinutes 是本地相对 UTC 的偏移（东八区 = +480）。名字按直观方向写成 UTC+8，
-        // POSIX 的 offset 符号与之相反（东八区写作 -8），若两者同号会显示成 "UTC-8" 让人误判西八区。
-        // 名字只取整小时（musl 的 std 名不接受 ':'），offset 用完整 hh:mm 保证分钟级时区也精确。
-        val localMinutes = timeZone.getOffset(System.currentTimeMillis()) / 60_000
-        if (localMinutes == 0) return "UTC0"
-        val absMinutes = Math.abs(localMinutes)
-        val hours = absMinutes / 60
-        val minutes = absMinutes % 60
-        val localSign = if (localMinutes > 0) "+" else "-"
-        val posixSign = if (localMinutes > 0) "-" else "+"
-        val posixOffset = if (minutes == 0) "$hours" else "%d:%02d".format(hours, minutes)
-        return "<UTC$localSign$hours>$posixSign$posixOffset"
-    }
-
     private fun buildProcessBuilder(invocation: ProotInvocation): ProcessBuilder {
         // 包一层 mksh 中转再 exec：直接起进程会把 App 那边屏蔽的 SIGQUIT 继承给 proot，害它收不到退出请求
         val processBuilder = ProcessBuilder(ProotShutdown.wrapForSignalMaskClearing(invocation.argv))

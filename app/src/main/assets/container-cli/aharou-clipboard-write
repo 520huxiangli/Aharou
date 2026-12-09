@@ -1,0 +1,47 @@
+#!/bin/sh
+# aharou-clipboard-write：把参数或 stdin 的文本写进 Android 剪贴板。
+#
+# 用法：aharou-clipboard-write "要写入的文本"
+#       echo "要写入的文本" | aharou-clipboard-write
+set -u
+
+DIR="${HOME:-/root}/.aharou/cli"
+mkdir -p "$DIR" 2>/dev/null
+
+id="$$-$(date +%s)-$(od -An -N2 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+REQ="$DIR/cli-req-$id"
+PAYLOAD="$REQ.payload"
+RESP="$DIR/cli-resp-$id"
+
+# 先写 payload 再写请求：请求文件出现就代表「可以处理了」，宿主不会读到半截文本。
+if [ "$#" -gt 0 ]; then
+    printf '%s' "$*" > "$PAYLOAD"
+else
+    cat > "$PAYLOAD"
+fi
+
+printf 'cmd=clipboard_write\n' > "$REQ" || {
+    echo "无法写入请求文件：$REQ（宿主侧 Aharou 是否已启动过？）" >&2
+    exit 1
+}
+
+i=0
+while [ ! -f "$RESP" ]; do
+    i=$((i + 1))
+    if [ "$i" -gt 40 ]; then
+        rm -f "$REQ" "$PAYLOAD"
+        echo "宿主没有响应（已等待 20 秒）：请确认 Aharou 正在运行" >&2
+        exit 2
+    fi
+    sleep 0.5
+done
+
+status=$(sed -n 's/^status=//p' "$RESP" | head -n 1)
+message=$(sed -n 's/^message=//p' "$RESP" | head -n 1)
+rm -f "$REQ" "$PAYLOAD" "$RESP" "$RESP.payload"
+
+if [ "$status" = "ok" ]; then
+    exit 0
+fi
+echo "${message:-宿主返回错误}" >&2
+exit 3

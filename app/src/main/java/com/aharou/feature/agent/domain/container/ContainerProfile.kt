@@ -23,6 +23,17 @@ data class ContainerProfile(
     val shellPath: String?,
     /** 额外 -b 绑定，如 ["/sdcard:/mnt/sdcard"]，逐项作为 `-b <binding>` 拼进 proot argv。 */
     val extraBindings: List<String> = emptyList(),
+    /**
+     * [extraBindings] 里哪些条目按只读对待：存的是与 [extraBindings] 逐字相同的整条绑定字符串。
+     *
+     * 单独开一个列表而不是给 [extraBindings] 换类型：旧数据的 JSON 里没有这个字段，带默认值能直接读，
+     * 引擎、路径映射、设置页拿到的仍是原来的 `List<String>`，不用跟着改。默认空 = 全部可写，与加这个字段之前一致。
+     *
+     * proot 的 `-b` 本身没有只读挂载的概念，标记只约束**文件工具**（[ContainerMountWriteGuard] 判断），
+     * 容器内 shell 依旧按可写挂载。键选整条字符串而不是容器路径：用户改了绑定路径后旧标记自然失效、退回可写，
+     * 不会把另一条挂载误判成只读。
+     */
+    val readOnlyBindings: List<String> = emptyList(),
     /** 额外 proot 参数，原样追加到基础 argv（如 ["-k","..."]）。 */
     val extraArgs: List<String> = emptyList(),
     /** 自定义环境变量，注入容器内进程（覆盖同名默认值）。 */

@@ -14,6 +14,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 
+/** 单次工具耗时表最多保留的条目数（最近这么多条工具行显示耗时）。 */
+private const val MAX_TOOL_DURATIONS = 200
+
 /**
  * 会话级的「谁在跑」状态：运行中的 job、停止占位、界面状态、活跃会话集合、工具参数快照。
  *
@@ -78,6 +81,28 @@ class SessionRunRegistry @Inject constructor() {
 
     /** 思考过程耗时（毫秒）：key = 助手消息 id。 */
     val reasoningDurations = mutableStateMapOf<String, Long>()
+
+    /**
+     * 单次工具耗时（毫秒）：key = 工具消息 id。
+     *
+     * 只存在于本次进程：耗时由「开始 / 结束」两条事件相减得出，不落库（工具行重写时会换成新的
+     * 时间戳，起点存不下来），重启 App 后的历史工具行不显示耗时——宁可不显示，也不编一个数。
+     */
+    val toolDurations = mutableStateMapOf<String, Long>()
+    private val toolStartedAt = HashMap<String, Long>()
+
+    fun markToolStarted(msgId: String, at: Long = System.currentTimeMillis()) {
+        toolStartedAt[msgId] = at
+    }
+
+    fun markToolFinished(msgId: String, at: Long = System.currentTimeMillis()) {
+        val start = toolStartedAt.remove(msgId) ?: return
+        toolDurations[msgId] = (at - start).coerceAtLeast(0)
+        // 长会话里工具调用可能上千条，只留最近的以免这张表无限长。
+        if (toolDurations.size > MAX_TOOL_DURATIONS) {
+            toolDurations.keys.take(toolDurations.size - MAX_TOOL_DURATIONS).forEach { toolDurations.remove(it) }
+        }
+    }
 
     /** 每会话「消息 id → 轮 key」。 */
     val turnMessageKeys = mutableStateMapOf<String, Map<String, String>>()

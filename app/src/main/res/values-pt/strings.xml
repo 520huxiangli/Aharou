@@ -916,8 +916,6 @@
     <string name="chat_no_models_hint">Nenhum modelo disponível, adicione em \"Provedores de IA\"</string>
     <string name="chat_stop_long_press_hint">Parar (pressione e segure para interromper)</string>
     <string name="chat_send">Enviar</string>
-    <string name="chat_side_question_label">Pergunta paralela</string>
-    <string name="chat_side_question_hint">Respondida apenas uma vez, não entra no contexto da conversa seguinte</string>
     <string name="chat_perm_single_use_desc">Contém substituição de comando/pipe/redirecionamento, não pode ser lembrado, apenas uso único</string>
     <string name="chat_perm_always_tool_desc">\"Sempre permitir\" lembrará neste projeto: todas as chamadas desta ferramenta</string>
     <string name="chat_perm_always_prefix">\"Sempre permitir\" lembrará neste projeto:</string>
@@ -1000,7 +998,6 @@
     <string name="slash_command_compress_desc">Compactar manualmente o contexto desta sessão</string>
     <string name="slash_command_init_desc">Analise o código do espaço de trabalho e gere ou melhore as regras do projeto AGENTS.md</string>
     <string name="slash_command_usage_desc">Veja chamadas de hoje e total, uso de tokens e custo estimado</string>
-    <string name="slash_command_btw_desc">Pergunta paralela: pergunte sobre esta conversa sem trazer para o contexto principal</string>
     <string name="retry_error_rate_limit">Limite de requisições</string>
     <string name="retry_error_server_overloaded">Servidor sobrecarregado</string>
     <string name="retry_error_server">Erro do servidor</string>

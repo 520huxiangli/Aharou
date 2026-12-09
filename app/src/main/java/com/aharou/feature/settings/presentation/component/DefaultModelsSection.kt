@@ -430,6 +430,7 @@ internal fun DefaultModelsSection(
                 }
             )
         }
+        VoiceCorrectionGroup()
     }
 
     if (showVisionSheet) {

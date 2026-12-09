@@ -623,7 +623,7 @@ class ContainerInstaller @Inject constructor(
                 FileLogger.w(TAG, "国内镜像测速无可用结果，首次安装保留镜像自带源")
             }
         }
-        writeResolvConf(rootfs, dnsServersFor(settings.dns), settings.dns)
+        writeResolvConf(rootfs, dnsServersFor(settings.dns, settings.dnsCustom), settings.dns)
     }
 
     /** 按镜像自带的包管理器换成国内源（apk / apt）。 */
@@ -647,8 +647,8 @@ class ContainerInstaller @Inject constructor(
      */
     fun refreshSystemDns(rootfs: File) = ContainerDnsFiles.refreshSystem(rootfs, context)
 
-    private fun dnsServersFor(mode: ContainerDnsMode): List<String> =
-        ContainerDnsFiles.serversFor(mode, context)
+    private fun dnsServersFor(mode: ContainerDnsMode, customRaw: String): List<String> =
+        ContainerDnsFiles.serversFor(mode, context, customRaw)
 
     /**
      * 写就绪标记前的最后一道关：布局完整 + 真能起一条命令。

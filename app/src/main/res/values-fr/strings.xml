@@ -916,8 +916,6 @@
     <string name="chat_no_models_hint">Aucun modèle disponible ; ajoutez-en dans « Fournisseurs IA »</string>
     <string name="chat_stop_long_press_hint">Arrêter (appui long pour interrompre de force)</string>
     <string name="chat_send">Envoyer</string>
-    <string name="chat_side_question_label">Question annexe</string>
-    <string name="chat_side_question_hint">Réponse unique, non ajoutée au contexte de la conversation</string>
     <string name="chat_perm_single_use_desc">Contient des substitutions de commande, des pipes ou des redirections : mémorisation impossible, autorisation unique</string>
     <string name="chat_perm_always_tool_desc">« Toujours autoriser » mémorisera, pour ce projet : tous les appels de cet outil</string>
     <string name="chat_perm_always_prefix">« Toujours autoriser » mémorisera, pour ce projet :</string>
@@ -1000,7 +998,6 @@
     <string name="slash_command_compress_desc">Lancer manuellement la compression du contexte de cette conversation</string>
     <string name="slash_command_init_desc">Analysez le code de l\'espace de travail et générez ou améliorez les règles de projet AGENTS.md</string>
     <string name="slash_command_usage_desc">Voir le nombre d\'appels, la consommation de tokens et le coût estimé du jour et au total</string>
-    <string name="slash_command_btw_desc">Question annexe : interrogez cette conversation sans l\'ajouter au contexte principal</string>
     <string name="retry_error_rate_limit">Limite de débit</string>
     <string name="retry_error_server_overloaded">Serveur surchargé</string>
     <string name="retry_error_server">Erreur du serveur</string>

@@ -96,6 +96,7 @@ class TurnEventHandlers @Inject constructor(
         turnRuntime.setStreamingText(scope.sessionId, null)
         clearPreparing()
         runRegistry.toolArgsByMsgId[msgId] = event.argsPreview
+        runRegistry.markToolStarted(msgId)
         turnRuntime.setRunningTool(scope.sessionId, msgId, RunningToolOutput(msgId, "", event.toolName, event.argsPreview))
     }
 
@@ -115,6 +116,7 @@ class TurnEventHandlers @Inject constructor(
         }
         appendToolTrace(scope.sessionId, event.toolName, event.result)
         runRegistry.toolArgsByMsgId.remove(msgId)
+        runRegistry.markToolFinished(msgId)
         turnRuntime.removeRunningTool(scope.sessionId, msgId)
     }
 

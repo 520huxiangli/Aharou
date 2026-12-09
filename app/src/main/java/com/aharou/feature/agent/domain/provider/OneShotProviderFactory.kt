@@ -8,7 +8,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * 造一个用完即弃的 provider：不做工具循环、不带会话状态的一次性调用（旁问、规则整理这类）。
+ * 造一个用完即弃的 provider：不做工具循环、不带会话状态的一次性调用（规则整理、建议生成这类）。
  *
  * 与主链路（StatefulAgentWorkflow）的区别只有「不共享实例」：多 Key 轮换、并发闸门、缓存开关、
  * 超时与重试统一委托 [ProviderInstanceFactory]，避免同一次任务里两条路的装配口径漂移。

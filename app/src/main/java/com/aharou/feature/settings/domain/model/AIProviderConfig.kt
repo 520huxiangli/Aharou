@@ -72,7 +72,13 @@ data class AIProviderConfig(
     /** 回退时使用的模型；空=用回退供应商自己的有效模型。 */
     val fallbackModel: String = "",
     /** 声明式请求中间件配置（JSON）：模型映射、参数覆盖、系统提示注入。空串=不启用。 */
-    val requestMiddleware: String = ""
+    val requestMiddleware: String = "",
+    /** 凭据类型：API Key 或 OAuth 登录。 */
+    val credentialType: ProviderCredentialType = ProviderCredentialType.API_KEY,
+    /** Keystore 加密后的 OAuth 凭据 JSON；仅 [credentialType] 为 OAUTH 时有意义。 */
+    val oauthCredentialsCipher: String = "",
+    /** OAuth 账号标签（邮箱或用户名），仅用于展示。 */
+    val oauthAccountLabel: String = ""
 ) {
     /** 实际生效的模型：优先 selectedModel，其次 defaultModel。 */
     val effectiveModel: String
@@ -115,7 +121,9 @@ data class AIProviderConfig(
      * 是否可用于发起请求。除了配了 Key 的常规供应商，**空 Key 的免鉴权供应商**也算可用：
      * 这类供应商（本地网关、部分公益站等）本就不需要 Key，请求会不带鉴权头发出去。
      */
-    val hasUsableApiKey: Boolean get() = effectiveApiKeys.isNotEmpty() || baseUrl.isNotBlank()
+    val hasUsableApiKey: Boolean
+        get() = credentialType == ProviderCredentialType.OAUTH ||
+            effectiveApiKeys.isNotEmpty() || baseUrl.isNotBlank()
 
     /** 实际生效的切换状态码：留空回退默认集合。 */
     val effectiveKeySwitchStatusCodes: Set<Int>
@@ -293,6 +301,10 @@ fun AIProviderConfig.sanitized(): AIProviderConfig = copy(
 
 enum class ProviderType {
     OPENAI, ANTHROPIC, GEMINI
+}
+
+enum class ProviderCredentialType {
+    API_KEY, OAUTH
 }
 
 /** 默认触发多 Key 自动切换的 HTTP 状态码：鉴权（401）、计费/额度（402）、权限（403）、限流（429）。 */

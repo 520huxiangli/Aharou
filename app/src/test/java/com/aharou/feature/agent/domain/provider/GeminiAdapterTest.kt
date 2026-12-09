@@ -105,6 +105,36 @@ class GeminiAdapterTest {
     }
 
     @Test
+    fun gemini4_high_uses_thinking_level_not_budget() = runTest {
+        val api = FakeApi(textResponse())
+        // gemini-4 走 generateContent 时必须发 thinkingLevel；发 thinkingBudget 会被官方直连/Vertex 拒 400。
+        adapter(api).apply { model = "gemini-4-argon" }.complete("sys", listOf(user("hi")), reasoningEffort = "high")
+
+        val config = generationConfig(api.lastRequest)
+        assertEquals(mapOf("thinkingLevel" to "high", "includeThoughts" to true), config["thinkingConfig"])
+        assertFalse(config["thinkingConfig"].toString().contains("thinkingBudget"))
+    }
+
+    @Test
+    fun gemini4_xhigh_normalized_to_high() = runTest {
+        val api = FakeApi(textResponse())
+        adapter(api).apply { model = "gemini-4-neon" }.complete("sys", listOf(user("hi")), reasoningEffort = "xhigh")
+
+        val config = generationConfig(api.lastRequest)
+        assertEquals(mapOf("thinkingLevel" to "high", "includeThoughts" to true), config["thinkingConfig"])
+    }
+
+    @Test
+    fun gemini25_still_uses_thinking_budget() = runTest {
+        val api = FakeApi(textResponse())
+        // 2.5 系仍走 thinkingBudget，闸门不能误伤旧世代。
+        adapter(api).apply { model = "gemini-2.5-pro" }.complete("sys", listOf(user("hi")), reasoningEffort = "high")
+
+        val config = generationConfig(api.lastRequest)
+        assertEquals(mapOf("thinkingBudget" to 8192, "includeThoughts" to true), config["thinkingConfig"])
+    }
+
+    @Test
     fun max_output_tokens_absent_when_metadata_missing() = runTest {
         val api = FakeApi(textResponse())
         adapter(api, maxOutput = null).complete("sys", listOf(user("hi")))

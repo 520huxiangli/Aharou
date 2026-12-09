@@ -418,6 +418,7 @@ fun AIChatPanel(
         if (isBusy || status != WorkflowStatus.CANCELLED) null
         else messages.lastOrNull { it.isTurnHead() }?.let { turnKeyOf(it.id) }
     }
+    val toolFoldHoldBack = remember(currentSessionId) { ToolFoldHoldBack() }
     val chatItems = rememberChatRenderItems(
         messages = messages,
         groupOverrides = toolGroupOverrideSnapshot,
@@ -426,6 +427,7 @@ fun AIChatPanel(
         cancelledTurnKey = cancelledTurnKey,
         sessionId = currentSessionId,
         turnKeys = turnKeys,
+        holdBackGroupKeys = toolFoldHoldBack.heldKeys,
     )
     // 每轮任务的总耗时（用户发送 → 本轮 AI 收工）与 token 合计，都只挂在轮末助手气泡下方
     val taskDurations = remember(messages, isBusy) {
@@ -435,6 +437,7 @@ fun AIChatPanel(
         computeTurnUsage(messages, lastTurnFinished = !isBusy)
     }
     val reasoningDurations = viewModel.reasoningDurations
+    val toolDurations = viewModel.toolDurations
     // 方案 A：每轮正常收尾的最终回复（包括历史所有轮次的回复）均挂操作行（复制/更多），
     // 彻底解决依赖内存集合导致重启 App 后历史消息丢失操作按钮的 Bug。
     // 仅在最新一轮正在生成（isBusy == true）时暂不挂出，避免生成中途按钮乱跳。
@@ -850,7 +853,8 @@ fun AIChatPanel(
             (lastVisible.offset + lastVisible.size) - safeBottom > layout.viewportEndOffset / 2
         }
     }
-
+    val toolGroupKeys = remember(chatItems) { chatItems.filter { it.toolGroup != null }.map { it.key } }
+    LaunchedEffect(isFarFromBottom, toolGroupKeys) { toolFoldHoldBack.update(toolGroupKeys, isFarFromBottom) }
     // 上一条用户消息在 chatItems 里的下标：视口顶之前最近的 USER 消息。
     // 只取 firstVisibleItemIndex 之前的部分，所以视口顶端正停在那条用户消息上时
     // 找的是它**上面**那条（否则按一下几乎不动）。没有则 -1，按钮隐藏。
@@ -864,6 +868,7 @@ fun AIChatPanel(
         }
     }
 
+    HideKeyboardOnListDrag(listState, keyboardController, androidx.compose.ui.platform.LocalFocusManager.current)
     // 用户开始拖拽：停止跟随。松手时若已到底则恢复跟随。
     // 额外：流式输出时内容持续增长，用户可能松手后又被「顶」离底部——
     // 用 snapshotFlow { isAtBottom } 持续监测，只要滑到底部就恢复跟随，
@@ -983,9 +988,7 @@ fun AIChatPanel(
     val sendMessage: (String) -> Unit = { rawText ->
         // 粘贴标记在这里还原成原文：模型与落库历史看到的都是完整内容，输入框只显示标记。
         val text = viewModel.expandPastes(rawText).trim()
-        if (text == "/btw" || text.startsWith("/btw ")) {
-            viewModel.askSideQuestion(text.removePrefix("/btw").trim()); viewModel.clearInputDraft()
-        } else if (text.isNotEmpty() || pendingAttachments.isNotEmpty()) {
+        if (text.isNotEmpty() || pendingAttachments.isNotEmpty()) {
             val attachments = pendingAttachments
             val modelSupportsVision = activeModelMetadata?.supportsVision == true
             val promptAttachments = if (modelSupportsVision) attachments.filterNot { it.isImage } else attachments
@@ -1186,6 +1189,7 @@ fun AIChatPanel(
                     onToolExpandedChange = { isExpanded -> viewModel.setToolExpanded(message.id, isExpanded) },
                     onToolToggle = onToolItemToggled,
                     reasoningDurationMs = reasoningDurations[message.id],
+                    toolDurationMs = toolDurations[message.id],
                     // 消息自带的思考块（不是抽出来的过程项）也要跟宿主持久化：展开态按消息 id 存。
                     reasoningExpandedOverride = reasoningOverrideSnapshot[message.id],
                     onReasoningExpandedChange = { viewModel.setReasoningExpanded(message.id, it) },
@@ -1391,12 +1395,12 @@ fun AIChatPanel(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    // 高度封顶在可用高度内：内部 weight 才会真正生效，提问面板会按剩余空间收缩
-                    // （它自己已有 verticalScroll），而不是把顶部顶到屏幕外。
+                    // 高度封顶在可用高度内：内部 weight 才会真正生效，提问面板按剩余空间收缩（它自己已有 verticalScroll），而不是把顶部顶到屏幕外。
                     .heightIn(max = floatingLayerMaxHeight)
                     // 实测悬浮层实际高度作为滚动留白，横幅/面板/输入框任何形态都不遮挡最后一条
                     .onGloballyPositioned { if (it.size.height > 0) floatingLayerHeightPx = it.size.height }
             ) {
+            ChatRecoveryNotices(viewModel)
             Box(modifier = Modifier.fillMaxWidth().graphicsLayer { alpha = floatingPanelAlpha }) {
                 StatusBanner(state = agentState, onRetry = { viewModel.retryLastFailedRequest() })
             }

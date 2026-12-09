@@ -12,6 +12,8 @@ import com.aharou.feature.backup.domain.ProviderConflict
 import com.aharou.feature.backup.domain.ProviderConflictStrategy
 import com.aharou.feature.backup.domain.RestoreStats
 import com.aharou.feature.backup.domain.WorkspaceBackupMeta
+import com.aharou.feature.backup.data.BackupRunHistoryStore
+import com.aharou.feature.backup.data.BackupRunKind
 import com.aharou.feature.backup.data.BackupTargetRepository
 import com.aharou.feature.backup.domain.remote.BackupTarget
 import com.aharou.feature.backup.domain.remote.RemoteBackup
@@ -70,7 +72,8 @@ sealed interface NetworkBackupState {
 class BackupViewModel @Inject constructor(
     @param:ApplicationContext private val context: Context,
     private val backupManager: BackupManager,
-    private val targetRepository: BackupTargetRepository
+    private val targetRepository: BackupTargetRepository,
+    private val runHistory: BackupRunHistoryStore
 ) : ViewModel() {
 
     private val _state = MutableStateFlow<BackupState>(BackupState.Idle)
@@ -90,6 +93,13 @@ class BackupViewModel @Inject constructor(
     /** [preparedImport] 是否已解密（true=解密产物，false=明文）；供网络恢复复用同一套导入语义。 */
     @Volatile
     private var preparedIsDecrypted = false
+
+    /**
+     * 正在进行的网络恢复属于哪个目标：下载/预览阶段就把目标记下来，
+     * 真正落地走 [restoreFromStaged] 时才能把结果归到正确的目标上（本地恢复为 null）。
+     */
+    @Volatile
+    private var restoreOrigin: BackupTarget? = null
 
     private val prefs = context.getSharedPreferences("backup_options", Context.MODE_PRIVATE)
 
@@ -133,12 +143,15 @@ class BackupViewModel @Inject constructor(
     fun export(password: String, options: BackupOptions, output: OutputStream) {
         _state.value = BackupState.Working
         viewModelScope.launch {
+            val startedAt = System.currentTimeMillis()
             val pw = password.toCharArray().takeIf { it.isNotEmpty() }
             try {
                 backupManager.export(pw, options, output)
                 _state.value = BackupState.ExportDone
+                recordRun(BackupRunKind.BACKUP, startedAt)
             } catch (e: Exception) {
                 _state.value = BackupState.Error(describeExportError(e))
+                recordRun(BackupRunKind.BACKUP, startedAt, error = e)
             } finally {
                 runCatching { output.close() }
             }
@@ -211,6 +224,7 @@ class BackupViewModel @Inject constructor(
     fun cancelImportSelection() {
         if (_state.value is BackupState.WorkspaceSelection) {
             _state.value = BackupState.Idle
+            restoreOrigin = null
             val file = preparedImport
             preparedImport = null
             viewModelScope.launch(Dispatchers.IO + NonCancellable) { file?.delete() }
@@ -222,6 +236,8 @@ class BackupViewModel @Inject constructor(
         selected: Set<String>?,
         providerConflict: ProviderConflictStrategy
     ) {
+        val startedAt = System.currentTimeMillis()
+        restoreOrigin = null
         try {
             FileLogger.i(TAG, "开始还原：${describeUri(uri)}${if (selected != null) "，勾选工作区=${selected.size}个" else "，全量"}")
             val result = withContext(Dispatchers.IO) {
@@ -233,13 +249,16 @@ class BackupViewModel @Inject constructor(
             result.onSuccess {
                 FileLogger.i(TAG, "还原成功：$it")
                 _state.value = BackupState.ImportSuccess(it)
+                recordRun(BackupRunKind.RESTORE, startedAt)
             }.onFailure {
                 FileLogger.e(TAG, "还原失败", it)
                 _state.value = BackupState.Error(describeImportError(it))
+                recordRun(BackupRunKind.RESTORE, startedAt, error = it)
             }
         } catch (e: Exception) {
             FileLogger.e(TAG, "还原异常", e)
             _state.value = BackupState.Error(describeImportError(e))
+            recordRun(BackupRunKind.RESTORE, startedAt, error = e)
         } finally {
             clearPreparedImport()
         }
@@ -251,6 +270,10 @@ class BackupViewModel @Inject constructor(
         selected: Set<String>?,
         providerConflict: ProviderConflictStrategy
     ) {
+        val startedAt = System.currentTimeMillis()
+        // 归属只在本次恢复内有效，取到就清，免得下一次本地恢复被当成网络恢复。
+        val origin = restoreOrigin
+        restoreOrigin = null
         try {
             val result = withContext(Dispatchers.IO) {
                 source.inputStream().use {
@@ -260,13 +283,16 @@ class BackupViewModel @Inject constructor(
             result.onSuccess {
                 FileLogger.i(TAG, "还原成功（网络源）：$it")
                 _state.value = BackupState.ImportSuccess(it)
+                recordRun(BackupRunKind.RESTORE, startedAt, target = origin)
             }.onFailure {
                 FileLogger.e(TAG, "还原失败（网络源）", it)
                 _state.value = BackupState.Error(describeImportError(it))
+                recordRun(BackupRunKind.RESTORE, startedAt, target = origin, error = it)
             }
         } catch (e: Exception) {
             FileLogger.e(TAG, "还原异常（网络源）", e)
             _state.value = BackupState.Error(describeImportError(e))
+            recordRun(BackupRunKind.RESTORE, startedAt, target = origin, error = e)
         } finally {
             clearPreparedImport()
         }
@@ -378,6 +404,7 @@ class BackupViewModel @Inject constructor(
         }
         _networkState.value = NetworkBackupState.Working
         viewModelScope.launch {
+            val startedAt = System.currentTimeMillis()
             val target = targetRepository.getTarget(id)
             if (target == null) {
                 _networkState.value = NetworkBackupState.Notice(R.string.backup_net_target_missing, true)
@@ -399,14 +426,22 @@ class BackupViewModel @Inject constructor(
                     file
                 }
                 val uploaded = temp
+                val remoteName = "aharou-backup-${System.currentTimeMillis()}.tar.gz"
                 withContext(Dispatchers.IO) {
-                    storage.upload("aharou-backup-${System.currentTimeMillis()}.tar.gz", uploaded)
+                    storage.upload(remoteName, uploaded)
                 }
-                    .onSuccess { _networkState.value = NetworkBackupState.Notice(R.string.backup_net_upload_ok, false) }
-                    .onFailure { _networkState.value = NetworkBackupState.Notice(describeRemoteError(it), true) }
+                    .onSuccess {
+                        _networkState.value = NetworkBackupState.Notice(R.string.backup_net_upload_ok, false)
+                        recordRun(BackupRunKind.BACKUP, startedAt, target = target, remoteName = remoteName)
+                    }
+                    .onFailure {
+                        _networkState.value = NetworkBackupState.Notice(describeRemoteError(it), true)
+                        recordRun(BackupRunKind.BACKUP, startedAt, target = target, error = it)
+                    }
             } catch (e: Exception) {
                 FileLogger.e(TAG, "网络备份上传失败", e)
                 _networkState.value = NetworkBackupState.Notice(describeRemoteError(e), true)
+                recordRun(BackupRunKind.BACKUP, startedAt, target = target, error = e)
             } finally {
                 val file = temp
                 if (file != null) withContext(Dispatchers.IO + NonCancellable) { runCatching { file.delete() } }
@@ -446,12 +481,17 @@ class BackupViewModel @Inject constructor(
     fun restoreFromRemote(targetId: String, name: String, password: String) {
         _networkState.value = NetworkBackupState.Working
         viewModelScope.launch {
+            val startedAt = System.currentTimeMillis()
             val pw = password.toCharArray().takeIf { it.isNotEmpty() }
             var raw: File? = null
+            var target: BackupTarget? = null
             try {
-                val target = targetRepository.getTarget(targetId)
+                val resolved = targetRepository.getTarget(targetId)
                     ?: throw RemoteStorageException(RemoteStorageErrorKind.UNKNOWN, "target missing")
-                val storage = targetRepository.storageFor(target)
+                target = resolved
+                // 下载/预览阶段就把目标记下：真正落地的恢复结果要归到该目标上。
+                restoreOrigin = resolved
+                val storage = targetRepository.storageFor(resolved)
                 val downloaded: File = withContext(Dispatchers.IO + NonCancellable) {
                     val file = File.createTempFile("netrestore", ".tar.gz", context.cacheDir)
                     val result = storage.download(name, file)
@@ -492,11 +532,15 @@ class BackupViewModel @Inject constructor(
                 }.onFailure {
                     FileLogger.e(TAG, "远端备份预览失败", it)
                     _networkState.value = NetworkBackupState.Notice(describeRemoteError(it), true)
+                    restoreOrigin = null
+                    recordRun(BackupRunKind.RESTORE, startedAt, target = target, error = it)
                     clearPreparedImport()
                 }
             } catch (e: Exception) {
                 FileLogger.e(TAG, "远端备份恢复失败", e)
                 _networkState.value = NetworkBackupState.Notice(describeRemoteError(e), true)
+                restoreOrigin = null
+                recordRun(BackupRunKind.RESTORE, startedAt, target = target, error = e)
                 clearPreparedImport()
             } finally {
                 // 口令只在 prepareImport 消费完之后（本协程末尾）清零。
@@ -509,6 +553,27 @@ class BackupViewModel @Inject constructor(
 
     fun dismissNetworkState() {
         _networkState.value = NetworkBackupState.Idle
+    }
+
+    /**
+     * 旁路记录一次备份/恢复结果。历史是旁证：写失败已在 store 内吞掉，绝不影响主流程。
+     */
+    private suspend fun recordRun(
+        kind: BackupRunKind,
+        startedAt: Long,
+        target: BackupTarget? = null,
+        remoteName: String? = null,
+        error: Throwable? = null
+    ) {
+        val outcomes = if (target == null) emptyList() else listOf(BackupRunHistoryStore.outcome(target, error, remoteName))
+        runCatching {
+            runHistory.append(
+                kind = kind,
+                startedAt = startedAt,
+                outcomes = outcomes,
+                errorSummary = error?.let { BackupRunHistoryStore.summarize(it) }
+            )
+        }
     }
 
     /** 网络层异常按分类映射到字符串资源；解密/格式类错误沿用本地导入的文案。 */

@@ -916,8 +916,6 @@
     <string name="chat_no_models_hint">Нет доступных моделей, добавьте её в «AI-провайдеры»</string>
     <string name="chat_stop_long_press_hint">Остановить (долгое нажатие — принудительное прерывание)</string>
     <string name="chat_send">Отправить</string>
-    <string name="chat_side_question_label">Побочный вопрос</string>
-    <string name="chat_side_question_hint">Ответ только на этот раз, в дальнейший контекст диалога не попадает</string>
     <string name="chat_perm_single_use_desc">Содержит подстановку команд, конвейеры или перенаправление — запомнить нельзя, разрешение только однократное</string>
     <string name="chat_perm_always_tool_desc">«Всегда разрешать» запомнит для этого проекта все вызовы данного инструмента</string>
     <string name="chat_perm_always_prefix">«Всегда разрешать» запомнит для этого проекта:</string>
@@ -1000,7 +998,6 @@
     <string name="slash_command_compress_desc">Вручную сжать контекст текущей сессии</string>
     <string name="slash_command_init_desc">Проанализировать кодовую базу рабочего пространства и создать или улучшить правила проекта AGENTS.md</string>
     <string name="slash_command_usage_desc">Показать число вызовов за сегодня и всего, расход token и примерную стоимость</string>
-    <string name="slash_command_btw_desc">Побочный вопрос: спросить о текущем чате, не добавляя ответ в основной контекст</string>
     <string name="retry_error_rate_limit">Лимит запросов</string>
     <string name="retry_error_server_overloaded">Сервер перегружен</string>
     <string name="retry_error_server">Ошибка сервера</string>

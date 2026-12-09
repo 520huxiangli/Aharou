@@ -13,6 +13,7 @@ interface GeminiApi {
     suspend fun generateContent(
         @Url url: String,
         @Header("x-goog-api-key") apiKey: String?,
+        @Header("Authorization") authorization: String? = null,
         @HeaderMap extraHeaders: Map<String, String> = emptyMap(),
         @Body request: Any
     ): com.google.gson.JsonObject
@@ -22,6 +23,7 @@ interface GeminiApi {
     fun streamGenerateContent(
         @Url url: String,
         @Header("x-goog-api-key") apiKey: String?,
+        @Header("Authorization") authorization: String? = null,
         @HeaderMap extraHeaders: Map<String, String> = emptyMap(),
         @Body request: Any
     ): retrofit2.Call<ResponseBody>
@@ -31,6 +33,7 @@ interface GeminiApi {
     suspend fun createInteraction(
         @Url url: String,
         @Header("x-goog-api-key") apiKey: String?,
+        @Header("Authorization") authorization: String? = null,
         @HeaderMap extraHeaders: Map<String, String> = emptyMap(),
         @Body request: Any
     ): com.google.gson.JsonObject
@@ -44,6 +47,7 @@ interface GeminiApi {
     fun streamInteraction(
         @Url url: String,
         @Header("x-goog-api-key") apiKey: String?,
+        @Header("Authorization") authorization: String? = null,
         @HeaderMap extraHeaders: Map<String, String> = emptyMap(),
         @Body request: Any
     ): retrofit2.Call<ResponseBody>

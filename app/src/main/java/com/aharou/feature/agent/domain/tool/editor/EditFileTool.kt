@@ -1,5 +1,7 @@
 package com.aharou.feature.agent.domain.tool.editor
 
+import com.aharou.feature.agent.domain.container.ContainerMountWriteGuard
+import com.aharou.feature.agent.domain.container.ContainerProfileResolver
 import com.aharou.feature.agent.domain.inbox.SharedInbox
 import com.aharou.feature.agent.domain.inbox.SharedInboxEvents
 import com.aharou.feature.agent.domain.model.AgentContext
@@ -26,7 +28,10 @@ import com.aharou.feature.agent.domain.tool.file.MAX_FILE_TOOL_BYTES
 import com.aharou.feature.agent.domain.tool.file.runFileOpWithTimeout
 import com.aharou.core.util.FileLogger
 import com.aharou.core.util.LineDiff
+import com.aharou.feature.settings.data.repository.ExecutionMode
+import com.aharou.feature.settings.data.repository.ExecutionModeHolder
 import com.aharou.feature.workspace.domain.FileAccessProvider
+import com.aharou.feature.workspace.domain.PathHomeResolver
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -74,7 +79,10 @@ class EditFileTool @Inject constructor(
     private val inboxEvents: SharedInboxEvents,
     private val writeLease: SubAgentWriteLease,
     private val sessionUseCase: SessionUseCase,
-    private val eventBus: SubAgentEventBus
+    private val eventBus: SubAgentEventBus,
+    private val profileResolver: ContainerProfileResolver,
+    private val homeResolver: PathHomeResolver,
+    private val executionMode: ExecutionModeHolder
 ) : AgentTool() {
     override val name = "editFile"
     override val description =
@@ -235,6 +243,7 @@ class EditFileTool @Inject constructor(
         val access = fileAccess.forWorkspace(context.projectRoot)
         val path = args["path"]?.jsonPrimitive?.contentOrNull
             ?: return ToolResult.Error("路径参数缺失", "MISSING_PATH")
+        readOnlyMountDenial(path, context.projectRoot)?.let { return it }
         return withEditGuards(access, path, context.sessionId) {
             // 实时查租约：同 writeFile，grant 要能在本轮内生效。
             performEdit(
@@ -243,6 +252,21 @@ class EditFileTool @Inject constructor(
                 context.sessionId, context.projectRoot
             )
         }
+    }
+
+    /**
+     * 只读挂载判定：同 writeFile。命中只读绑定就拒绝，判定自身失败一律放行。
+     */
+    private fun readOnlyMountDenial(path: String, projectRoot: String): ToolResult.Error? {
+        // 只读挂载是本地 proot 的概念：远程 SSH 下路径在服务器上，和本地绑定无关。
+        if (executionMode.currentMode() == ExecutionMode.REMOTE_SSH) return null
+        return runCatching {
+            ContainerMountWriteGuard.denialForPath(
+                path,
+                profileResolver.forWorkspace(projectRoot),
+                homeResolver.home()
+            )
+        }.getOrNull()?.let { ToolResult.Error(it.message, "READ_ONLY_MOUNT") }
     }
 
     /**

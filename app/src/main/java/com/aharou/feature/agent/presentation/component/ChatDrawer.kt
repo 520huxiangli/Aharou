@@ -31,6 +31,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.outlined.PushPin
@@ -81,6 +82,7 @@ import com.aharou.core.theme.Radius
 import com.aharou.core.theme.Spacing
 import com.aharou.core.theme.semanticColors
 import com.aharou.core.ui.SegmentedTabs
+import com.aharou.feature.agent.domain.export.ExportFormat
 import com.aharou.core.ui.rememberImeBottomInset
 import com.aharou.feature.settings.presentation.component.SettingsDivider
 import com.aharou.feature.settings.presentation.component.SettingsGroup
@@ -125,6 +127,7 @@ import compose.icons.feathericons.Trash2
 import compose.icons.feathericons.X
 import androidx.compose.ui.res.stringResource
 import com.aharou.R
+import java.time.DayOfWeek
 import java.time.Instant
 import java.time.YearMonth
 import java.time.ZoneId
@@ -149,6 +152,8 @@ fun ChatDrawerContent(
     onRename: (ChatSession, String) -> Unit,
     onTogglePin: (ChatSession) -> Unit,
     onExport: (ChatSession) -> Unit,
+    /** 长按菜单里的「导出为文本 / JSON」；null 时不显示这两项（备份导出走 onExport）。 */
+    onExportAs: ((ChatSession, ExportFormat) -> Unit)? = null,
     subSessionsByParent: Map<String, List<ChatSession>> = emptyMap(),
     browseState: FileBrowseState,
     expandedPaths: Set<String>,
@@ -186,6 +191,9 @@ fun ChatDrawerContent(
     onSelectExternalSession: ((ExternalSessionSummary) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    // 每个会话的已读时间：晚于它且不是当前会话 → 标题后画未读点。
+    val readAt by SessionReadState.readAt.collectAsStateWithLifecycle()
+
     val fileSearchViewModel: FileSearchViewModel = hiltViewModel()
     val fileSearchQuery by fileSearchViewModel.query.collectAsState()
     val fileSearchState by fileSearchViewModel.state.collectAsState()
@@ -362,7 +370,8 @@ fun ChatDrawerContent(
                     },
                     onSelect = onSelect,
                     onLongClick = { menuSession = it },
-                    onOpenSearchHit = onOpenSearchHit
+                    onOpenSearchHit = onOpenSearchHit,
+                    readAt = readAt
                 )
                 2 -> GuessYouLikeTab(
                     sessionId = currentSessionId,
@@ -438,6 +447,18 @@ fun ChatDrawerContent(
                 menuSession = null
                 onExport(session)
             },
+            onExportText = onExportAs?.let { cb ->
+                {
+                    menuSession = null
+                    cb(session, ExportFormat.PLAIN_TEXT)
+                }
+            },
+            onExportJson = onExportAs?.let { cb ->
+                {
+                    menuSession = null
+                    cb(session, ExportFormat.JSON)
+                }
+            },
             onBatchSelect = {
                 menuSession = null
                 isSelectionMode = true
@@ -508,7 +529,8 @@ private fun SessionListTab(
     onToggleSelectSession: (ChatSession) -> Unit = {},
     onSelect: (ChatSession) -> Unit,
     onLongClick: (ChatSession) -> Unit,
-    onOpenSearchHit: (ChatSearchHit) -> Unit
+    onOpenSearchHit: (ChatSearchHit) -> Unit,
+    readAt: Map<String, Long> = emptyMap()
 ) {
     if (searchQuery.isBlank()) {
         SessionListContent(
@@ -525,7 +547,8 @@ private fun SessionListTab(
             selectedSessionIds = selectedSessionIds,
             onToggleSelectSession = onToggleSelectSession,
             onSelect = onSelect,
-            onLongClick = onLongClick
+            onLongClick = onLongClick,
+            readAt = readAt
         )
     } else {
         ChatSearchResults(state = searchState, onOpenHit = onOpenSearchHit)
@@ -548,7 +571,9 @@ private fun SessionListContent(
     selectedSessionIds: List<String> = emptyList(),
     onToggleSelectSession: (ChatSession) -> Unit = {},
     onSelect: (ChatSession) -> Unit,
-    onLongClick: (ChatSession) -> Unit
+    onLongClick: (ChatSession) -> Unit,
+    /** 每个会话的已读时间，用于画未读点；外层观察，传进来避免每个列表项各自订阅。 */
+    readAt: Map<String, Long> = emptyMap()
 ) {
     if (sessions.isEmpty() && !external.hasContent) {
         Box(
@@ -599,13 +624,18 @@ private fun SessionListContent(
             expandedFolders = expandedFolders + currentWorkspacePath
         }
     }
+    // 日期分段头用：分段只决定「在哪插一行小字」，不改会话顺序。
+    val sectionNow = remember(sessions) { System.currentTimeMillis() }
+    val folderSections = remember(folders, sectionNow) {
+        folders.associate { it.path to buildSessionDateSections(it.sessions, sectionNow) }
+    }
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize()
     ) {
         externalSessionItems(state = external, agentStates = agentStates)
         // 同上：文件夹头与会话行各自成 item，组内 forEach 会让 LazyColumn 失去惰性。
-        folders.forEach { folder ->
+        folders.forEach folderLoop@ { folder ->
             val folderExpanded = folder.path in expandedFolders
             item(key = "folder-${folder.path}", contentType = "folder-header") {
                 FolderHeader(
@@ -622,86 +652,95 @@ private fun SessionListContent(
                     }
                 )
             }
-            if (!folderExpanded) return@forEach
-            itemsIndexed(
-                items = folder.sessions,
-                key = { _, session -> session.id },
-                contentType = { _, _ -> "session" }
-            ) { index, session ->
-                Column {
-                    if (index > 0) SettingsDivider()
-                    val state = agentStates[session.id]
-                    val isExecuting = state is AgentUIState.Loading || state is AgentUIState.Streaming
-                    val subSessions = subSessionsByParent[session.id].orEmpty()
-                    val expanded = session.id in expandedIds
-                    ChatSessionRow(
-                        session = session,
-                        selected = if (selectionMode) false else session.id == currentSessionId,
-                        isExecuting = isExecuting,
-                        awaitingPermission = session.id in awaitingPermissionSessionIds,
-                        pinned = session.isPinned,
-                        selectionMode = selectionMode,
-                        checked = session.id in selectedSessionIds,
-                        onCheckedChange = { onToggleSelectSession(session) },
-                        onClick = {
-                            if (selectionMode) {
-                                onToggleSelectSession(session)
-                            } else {
-                                onSelect(session)
-                            }
-                        },
-                        onLongClick = {
-                            if (selectionMode) {
-                                onToggleSelectSession(session)
-                            } else {
-                                onLongClick(session)
-                            }
-                        },
-                        trailing = if (subSessions.isEmpty()) null else {
-                            {
-                                SubAgentExpandToggle(
-                                    expanded = expanded,
-                                    count = subSessions.size,
-                                    onToggle = {
-                                        expandedIds = if (expanded) {
-                                            expandedIds - session.id
-                                        } else {
-                                            expandedIds + session.id
+            if (!folderExpanded) return@folderLoop
+            folderSections[folder.path].orEmpty().forEach { section ->
+                if (section.key != PINNED_SECTION_KEY) {
+                    item(key = "section-${folder.path}-${section.key}", contentType = "section-header") {
+                        SessionDateHeader(section.key)
+                    }
+                }
+                itemsIndexed(
+                    items = section.sessions,
+                    key = { _, session -> session.id },
+                    contentType = { _, _ -> "session" }
+                ) { index, session ->
+                    Column {
+                        if (index > 0) SettingsDivider()
+                        val state = agentStates[session.id]
+                        val isExecuting = state is AgentUIState.Loading || state is AgentUIState.Streaming
+                        val subSessions = subSessionsByParent[session.id].orEmpty()
+                        val expanded = session.id in expandedIds
+                        ChatSessionRow(
+                            session = session,
+                            selected = if (selectionMode) false else session.id == currentSessionId,
+                            isExecuting = isExecuting,
+                            awaitingPermission = session.id in awaitingPermissionSessionIds,
+                            pinned = session.isPinned,
+                            unread = session.id != currentSessionId && (readAt[session.id] ?: 0L) < session.updatedAt,
+                            selectionMode = selectionMode,
+                            checked = session.id in selectedSessionIds,
+                            onCheckedChange = { onToggleSelectSession(session) },
+                            onClick = {
+                                if (selectionMode) {
+                                    onToggleSelectSession(session)
+                                } else {
+                                    onSelect(session)
+                                }
+                            },
+                            onLongClick = {
+                                if (selectionMode) {
+                                    onToggleSelectSession(session)
+                                } else {
+                                    onLongClick(session)
+                                }
+                            },
+                            trailing = if (subSessions.isEmpty()) null else {
+                                {
+                                    SubAgentExpandToggle(
+                                        expanded = expanded,
+                                        count = subSessions.size,
+                                        onToggle = {
+                                            expandedIds = if (expanded) {
+                                                expandedIds - session.id
+                                            } else {
+                                                expandedIds + session.id
+                                            }
                                         }
-                                    }
-                                )
+                                    )
+                                }
                             }
-                        }
-                    )
-                    if (expanded) {
-                        subSessions.forEach { sub ->
-                            val subState = agentStates[sub.id]
-                            Row(modifier = Modifier.padding(start = Spacing.lg)) {
-                                ChatSessionRow(
-                                    session = sub,
-                                    selected = if (selectionMode) false else sub.id == currentSessionId,
-                                    isExecuting = subState is AgentUIState.Loading ||
-                                        subState is AgentUIState.Streaming,
-                                    awaitingPermission = sub.id in awaitingPermissionSessionIds,
-                                    pinned = false,
-                                    selectionMode = selectionMode,
-                                    checked = sub.id in selectedSessionIds,
-                                    onCheckedChange = { onToggleSelectSession(sub) },
-                                    onClick = {
-                                        if (selectionMode) {
-                                            onToggleSelectSession(sub)
-                                        } else {
-                                            onSelect(sub)
+                        )
+                        if (expanded) {
+                            subSessions.forEach { sub ->
+                                val subState = agentStates[sub.id]
+                                Row(modifier = Modifier.padding(start = Spacing.lg)) {
+                                    ChatSessionRow(
+                                        session = sub,
+                                        selected = if (selectionMode) false else sub.id == currentSessionId,
+                                        isExecuting = subState is AgentUIState.Loading ||
+                                            subState is AgentUIState.Streaming,
+                                        awaitingPermission = sub.id in awaitingPermissionSessionIds,
+                                        pinned = false,
+                                        unread = false,
+                                        selectionMode = selectionMode,
+                                        checked = sub.id in selectedSessionIds,
+                                        onCheckedChange = { onToggleSelectSession(sub) },
+                                        onClick = {
+                                            if (selectionMode) {
+                                                onToggleSelectSession(sub)
+                                            } else {
+                                                onSelect(sub)
+                                            }
+                                        },
+                                        onLongClick = {
+                                            if (selectionMode) {
+                                                onToggleSelectSession(sub)
+                                            } else {
+                                                onLongClick(sub)
+                                            }
                                         }
-                                    },
-                                    onLongClick = {
-                                        if (selectionMode) {
-                                            onToggleSelectSession(sub)
-                                        } else {
-                                            onLongClick(sub)
-                                        }
-                                    }
-                                )
+                                    )
+                                }
                             }
                         }
                     }
@@ -727,6 +766,70 @@ internal data class FolderGroup(
     val sessions: List<ChatSession>,
     val latestAt: Long
 )
+
+/** 侧边栏列表的日期分段：同一段内的会话保持原有顺序（置顶优先 + 最后回复时间倒序）。 */
+internal data class SessionDateSection(
+    val key: String,
+    val sessions: List<ChatSession>
+)
+
+/** 置顶段的 key：置顶会话不参与日期分段，永远排在最上面。 */
+private const val PINNED_SECTION_KEY = "pinned"
+
+/**
+ * 把一个文件夹里的会话按「今天 / 昨天 / 本周 / 本月 / 更早」切段。
+ *
+ * 置顶会话单独成一段且不出段头，排在最前：它们本就是「要一直在上面」的，跟着日期沉到「更早」
+ * 里去等于把置顶弄坏了。其余部分不重排、不合并，分段只在合适位置插一个段头，选中态与多选
+ * 逻辑不受影响。
+ */
+internal fun buildSessionDateSections(sessions: List<ChatSession>, now: Long): List<SessionDateSection> {
+    val out = ArrayList<SessionDateSection>()
+    val pinned = sessions.filter { it.isPinned }
+    if (pinned.isNotEmpty()) out += SessionDateSection(PINNED_SECTION_KEY, pinned)
+    val buckets = LinkedHashMap<String, MutableList<ChatSession>>()
+    for (session in sessions) {
+        if (session.isPinned) continue
+        buckets.getOrPut(sessionDateSectionKey(session.updatedAt, now)) { mutableListOf() } += session
+    }
+    buckets.forEach { (key, list) -> out += SessionDateSection(key, list) }
+    return out
+}
+
+/** 会话所属的日期段 key：today / yesterday / week / month / earlier。 */
+internal fun sessionDateSectionKey(updatedAt: Long, now: Long): String {
+    val zone = ZoneId.systemDefault()
+    val day = Instant.ofEpochMilli(updatedAt).atZone(zone).toLocalDate()
+    val today = Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
+    val days = ChronoUnit.DAYS.between(day, today)
+    return when {
+        days <= 0L -> "today"
+        days == 1L -> "yesterday"
+        // 「本周」按周一起算：周一早上看周日之前的会话不该被当成「上周」。
+        day.with(DayOfWeek.MONDAY) == today.with(DayOfWeek.MONDAY) -> "week"
+        YearMonth.from(day) == YearMonth.from(today) -> "month"
+        else -> "earlier"
+    }
+}
+
+/** 日期段头：一行小字，不占行号、不可点，只做视觉分段。 */
+@Composable
+internal fun SessionDateHeader(sectionKey: String) {
+    val label = when (sectionKey) {
+        "today" -> stringResource(R.string.chat_sessions_section_today)
+        "yesterday" -> stringResource(R.string.chat_sessions_section_yesterday)
+        "week" -> stringResource(R.string.chat_sessions_section_this_week)
+        "month" -> stringResource(R.string.chat_sessions_section_this_month)
+        else -> stringResource(R.string.chat_sessions_section_earlier)
+    }
+    Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall,
+        fontWeight = FontWeight.Medium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+        modifier = Modifier.padding(start = Spacing.md, top = Spacing.sm, bottom = Spacing.xs)
+    )
+}
 
 /**
  * 按最后回复时间（updatedAt）降序的会话列表分组：今天 / 昨天 / 7天内 / 30天内 / 更早按月。

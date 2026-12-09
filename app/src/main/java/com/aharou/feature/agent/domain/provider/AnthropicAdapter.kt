@@ -37,6 +37,9 @@ class AnthropicAdapter @Inject constructor(
 ) : AIProvider {
 
     override var apiKey = ""
+    override var credentialMode: CredentialMode = CredentialMode.API_KEY
+    override var oauthTokenProvider: (suspend (Boolean) -> String)? = null
+    override var oauthHeaderProvider: (suspend () -> Map<String, String>)? = null
     override var keyEntry: ProviderKey? = null
     override var keySwitcher: (suspend (Throwable, String, Set<String>) -> KeySwitchOutcome?)? = null
     override var baseUrl = "https://api.anthropic.com/"
@@ -63,8 +66,81 @@ class AnthropicAdapter @Inject constructor(
     // null 时请求体不带 temperature（Gson 跳过 null 字段），交由服务端默认；开启 thinking 时官方要求必须不带。
     override var temperature: Float? = null
 
-    private fun extraHeaders(): Map<String, String> =
-        resolveCustomHeaders(customHeaders, logSessionId, apiKey)
+    /**
+     * 客户端仿冒时的会话 id：同一个对话会话内保持不变，不同会话不同。
+     * 优先由 [logSessionId] 派生（跨 provider 实例稳定），无会话时退回实例级 UUID。
+     */
+    private val clientSessionId: String by lazy {
+        val seed = logSessionId?.takeIf { it.isNotBlank() }
+        val raw = if (seed != null) {
+            java.security.MessageDigest.getInstance("SHA-256")
+                .digest("$seed\u0000$providerId".toByteArray())
+                .joinToString("") { "%02x".format(it) }.take(32)
+        } else {
+            java.util.UUID.randomUUID().toString().replace("-", "").take(32)
+        }
+        "${raw.substring(0, 8)}-${raw.substring(8, 12)}-${raw.substring(12, 16)}-${raw.substring(16, 20)}-${raw.substring(20, 32)}"
+    }
+
+    /** opencode 的会话 id 形态 `ses_<32位>`。 */
+    private val openCodeSessionId: String by lazy {
+        "ses_${clientSessionId.replace("-", "")}"
+    }
+
+    /**
+     * 自定义头 + OAuth 必需的头。
+     *
+     * - Claude Code / OpenCode 预设里的会话 id 是写死的，同一账号多会话会撞；这里换成每次会话稳定值，
+     *   User-Agent 与 anthropic-beta 原样保留。
+     * - OAuth 登录的请求必须在 anthropic-beta 里带 `oauth-2025-04-20`，否则会按普通 API Key 请求被拒；
+     *   预设已有的 beta 项全部保留，只补缺。
+     */
+    private fun extraHeaders(): Map<String, String> {
+        var headers = resolveCustomHeaders(customHeaders, logSessionId, apiKey)
+        val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value.orEmpty()
+        val isClaudeCli = ua.startsWith("claude-cli", ignoreCase = true)
+        val isOpenCode = ua.startsWith("opencode", ignoreCase = true)
+        if (isClaudeCli) {
+            headers = headers.mapValues { (name, value) ->
+                if (name.equals("X-Claude-Code-Session-Id", ignoreCase = true)) clientSessionId else value
+            }
+            // 只改 User-Agent 不算「像官方客户端」：X-Stainless-* 那一整套也是指纹的一部分，缺了照样被拦。
+            headers = com.aharou.feature.auth.data.ClaudeCliFingerprint.mergeInto(headers)
+        }
+        if (isOpenCode) {
+            headers = headers.mapValues { (name, value) ->
+                if (
+                    name.equals("x-opencode-session-id", ignoreCase = true) ||
+                    name.equals("x-session-affinity", ignoreCase = true) ||
+                    name.equals("x-session-id", ignoreCase = true)
+                ) {
+                    openCodeSessionId
+                } else {
+                    value
+                }
+            }
+        }
+        if (credentialMode == CredentialMode.OAUTH) {
+            headers = ensureAnthropicBeta(headers, OAUTH_BETA)
+        }
+        return headers
+    }
+
+    /** anthropic-beta 是逗号分隔列表；缺哪项补哪项，不覆盖预设。 */
+    private fun ensureAnthropicBeta(headers: Map<String, String>, beta: String): Map<String, String> {
+        val key = headers.keys.firstOrNull { it.equals("anthropic-beta", ignoreCase = true) }
+        val existing = key?.let { headers[it] }.orEmpty()
+        val tokens = existing.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        if (tokens.any { it == beta }) return headers
+        val merged = (tokens + beta).joinToString(",")
+        return if (key != null) headers + (key to merged) else headers + ("anthropic-beta" to merged)
+    }
+
+    /** OAuth 用 Bearer，API Key 用 x-api-key；互斥，绝不两个都发。 */
+    private suspend fun authParams(): Pair<String?, String?> {
+        val token = oauthAccessToken()
+        return if (token != null) null to "Bearer $token" else apiKey.takeIf { it.isNotBlank() } to null
+    }
 
     /** 每次尝试前重算：多 Key 切换会同步改写 baseUrl，捕获一次的 URL 会把新 Key 发到旧地址。 */
     private fun resolveApiUrl(): String =
@@ -121,7 +197,16 @@ class AnthropicAdapter @Inject constructor(
                 maxRetries = maxNetworkRetries,
                 onKeyFailure = { e, _ -> switchKeyOnFailure(e, triedKeys) != null }
             ) {
-                api.createMessage(url = resolveApiUrl(), apiKey = apiKey.takeIf { it.isNotBlank() }, extraHeaders = extraHeaders(), request = request)
+                withOAuthRefreshRetry {
+                    val (key, bearer) = authParams()
+                    api.createMessage(
+                        url = resolveApiUrl(),
+                        apiKey = key,
+                        authorization = bearer,
+                        extraHeaders = extraHeaders(),
+                        request = request
+                    )
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -231,7 +316,18 @@ class AnthropicAdapter @Inject constructor(
             // content block index -> thinking / redacted_thinking 累积；按 index 分槽，避免一轮多个思考块被合并。
             val thinkingBlocks = LinkedHashMap<Int, ThinkingBlockAcc>()
 
-            val body = firstContent.awaitBody(api.streamMessage(url = resolveApiUrl(), apiKey = apiKey.takeIf { it.isNotBlank() }, extraHeaders = extraHeaders(), request = request))
+            val body = withOAuthRefreshRetry {
+                val (key, bearer) = authParams()
+                firstContent.awaitBody(
+                    api.streamMessage(
+                        url = resolveApiUrl(),
+                        apiKey = key,
+                        authorization = bearer,
+                        extraHeaders = extraHeaders(),
+                        request = request
+                    )
+                )
+            }
 
             body.use { rb ->
                 firstContent.attach { rb.close() }
@@ -706,6 +802,9 @@ class AnthropicAdapter @Inject constructor(
 
         /** 开启 thinking 时为正文预留的最小 token 数（max_tokens 必须大于思考预算）。 */
         const val MIN_CONTENT_TOKENS = 4096
+
+        /** OAuth 登录凭据要求的 anthropic-beta 条目（Claude Code 同款）。 */
+        const val OAUTH_BETA = "oauth-2025-04-20"
 
         val gson = com.google.gson.Gson()
     }

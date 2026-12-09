@@ -39,3 +39,6 @@ __pycache__/
 opencode/
 .aharou/build-allowed
 .aharou/build-audit.log
+
+# CMake/NDK 构建中间产物
+app/.cxx/

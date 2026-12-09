@@ -139,7 +139,9 @@ internal fun ToolMessageBody(
     liveOutput: String? = null,
     expandedOverride: Boolean? = null,
     onExpandedChange: ((Boolean) -> Unit)? = null,
-    onToggle: (() -> Unit)? = null
+    onToggle: (() -> Unit)? = null,
+    /** 本次执行耗时（ms）：由 ToolCallStarted / ToolCallFinished 两条事件相减得出，重启后消失。 */
+    durationMs: Long? = null
 ) {
     val streaming = liveOutput != null
     val running = message.isToolRunning(liveOutput)
@@ -303,6 +305,16 @@ internal fun ToolMessageBody(
                 // 折叠态也看得见，不必展开才知道它在跑。
                 Spacer(Modifier.width(Spacing.sm))
                 RippleText(text = stringResource(toolRunningLabelRes(message.toolName)))
+            }
+            // 执行完成后的单次耗时：只在记到这一条时显示，历史会话不编造数字。
+            if (!running && durationMs != null && durationMs > 0) {
+                Spacer(Modifier.width(Spacing.sm))
+                Text(
+                    text = formatTaskDuration(durationMs),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1
+                )
             }
             if (edit != null) {
                 DiffStat(added = edit.added, removed = edit.removed)

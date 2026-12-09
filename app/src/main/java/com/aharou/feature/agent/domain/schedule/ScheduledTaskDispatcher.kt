@@ -15,6 +15,7 @@ import com.aharou.feature.agent.domain.schedule.trigger.EventTriggerBus
 import com.aharou.feature.agent.domain.schedule.trigger.TriggerType
 import com.aharou.feature.agent.domain.schedule.trigger.renderPrompt
 import dagger.hilt.android.qualifiers.ApplicationContext
+import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -36,6 +37,7 @@ class ScheduledTaskDispatcher @Inject constructor(
     private val deviceStateMonitor: DeviceStateMonitor,
     private val scheduler: ScheduledTaskScheduler,
     private val globalSwitch: AutomationGlobalSwitch,
+    private val runRecorder: ScheduledTaskRunRecorder,
     @param:ApplicationContext private val context: Context,
 ) {
 
@@ -105,6 +107,7 @@ class ScheduledTaskDispatcher @Inject constructor(
         if (now - task.nextRunAt > graceMillis(task)) {
             if (once) dao.disableClaimedOnce(task.id, now)
             dao.recordOutcomeForRun(task.id, now, OUTCOME_SKIPPED_MISSED, now)
+            runRecorder.record(task.id, now, ok = false, "错过太久，未补跑", task.triggerType)
             FileLogger.w(TAG, "自动化任务错过太久，未补跑: ${task.name}")
             return false
         }
@@ -112,22 +115,28 @@ class ScheduledTaskDispatcher @Inject constructor(
         if (condition is ConditionResult.Unsatisfied) {
             if (once) dao.disableClaimedOnce(task.id, now)
             dao.recordOutcomeForRun(task.id, now, outcomeOf(condition.failure), now)
+            runRecorder.record(task.id, now, ok = false, "条件不满足：${condition.failure}", task.triggerType)
             FileLogger.w(TAG, "自动化任务条件不满足(${condition.failure})，跳过: ${task.name}")
             return false
         }
         if (withinDebounce(task, now)) {
             if (once) dao.disableClaimedOnce(task.id, now)
             dao.recordOutcomeForRun(task.id, now, OUTCOME_SKIPPED_DEBOUNCE, now)
+            runRecorder.record(task.id, now, ok = false, "在防抖窗口内，跳过", task.triggerType)
             FileLogger.w(TAG, "自动化任务在防抖窗口内，跳过: ${task.name}")
             return false
         }
         if (stillRunning(task, now)) {
             if (once) dao.disableClaimedOnce(task.id, now)
             dao.recordOutcomeForRun(task.id, now, OUTCOME_SKIPPED_RUNNING, now)
+            runRecorder.record(task.id, now, ok = false, "上一次仍在执行，本次跳过", task.triggerType)
             FileLogger.w(TAG, "自动化任务上一次还在跑，跳过: ${task.name}")
             return false
         }
 
+        // 先落一条「已触发」：运行中被杀也能在历史里看到这次触发，跑完再按同一 id 覆盖成真实结果。
+        val runId = UUID.randomUUID().toString()
+        runRecorder.record(task.id, now, ok = false, "已触发，执行中", task.triggerType, id = runId)
         val rendered = renderPrompt(task.prompt, eventPayload(task, now, snapshot))
         val started = runCatching {
             ScheduledTaskExecutionService.start(
@@ -138,12 +147,16 @@ class ScheduledTaskDispatcher @Inject constructor(
                 task.workspacePath,
                 task.targetSessionId,
                 claimedAt = now,
+                runId = runId,
+                triggerType = task.triggerType,
+                firedAt = now,
             )
             true
         }.getOrElse { e ->
             // 前台服务被系统拦（极少数）时落库，App 下次到前台捡跑，不丢任务。
             FileLogger.w(TAG, "自动化任务执行服务启动失败，落库待捡跑: ${task.name} - ${e.message}")
             dao.markPendingRun(task.id, rendered, now, disableOnce = once)
+            runRecorder.record(task.id, now, ok = false, "执行服务启动失败，已挂起待跑：${e.message.orEmpty()}", task.triggerType, id = runId)
             false
         }
         if (started) {

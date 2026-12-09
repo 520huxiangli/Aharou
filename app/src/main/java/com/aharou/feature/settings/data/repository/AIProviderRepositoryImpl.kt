@@ -7,6 +7,7 @@ import com.aharou.feature.settings.data.local.dao.AIProviderDao
 import com.aharou.feature.settings.data.local.entity.AIProviderEntity
 import com.aharou.feature.settings.domain.model.AIProviderConfig
 import com.aharou.feature.settings.domain.model.KeyRotationStrategy
+import com.aharou.feature.settings.domain.model.ProviderCredentialType
 import com.aharou.feature.settings.domain.model.ProviderType
 import com.aharou.feature.settings.domain.model.ProxyType
 import com.aharou.feature.settings.domain.model.parseProviderKeyLines
@@ -86,10 +87,26 @@ class AIProviderRepositoryImpl @Inject constructor(
     override suspend fun saveProvider(provider: AIProviderConfig): Unit = withContext(Dispatchers.IO) {
         agentDatabase.withTransaction {
             val current = aiProviderDao.getProviderById(provider.id)
+            // 设置页/配置通道保存的是 API Key 形态的配置；旧行是 OAuth 登录时不能把凭据顺手洗掉，
+            // 除非调用方显式传了新的 OAuth 值（退出登录/重新登录走 updateOAuthCredential）。
+            val merged = if (
+                provider.credentialType == ProviderCredentialType.API_KEY &&
+                provider.oauthCredentialsCipher.isEmpty() &&
+                current?.credentialType == AIProviderEntity.CREDENTIAL_OAUTH
+            ) {
+                provider.copy(
+                    credentialType = ProviderCredentialType.OAUTH,
+                    oauthCredentialsCipher = current.oauthCredentialsCipher,
+                    oauthAccountLabel = current.oauthAccountLabel
+                )
+            } else {
+                provider
+            }
             val sortOrder = current?.sortOrder ?: (aiProviderDao.getMaxSortOrder() + 1)
             FileLogger.i(TAG, "保存提供商 id=${provider.id} name=${provider.name} sortOrder=$sortOrder")
             aiProviderDao.insertProvider(
-                provider.copy(sortOrder = sortOrder).sanitized().toEntity(preservedCiphertextOf(provider, current))
+                merged.copy(sortOrder = sortOrder).sanitized()
+                    .toEntity(preservedCiphertextOf(provider, current))
             )
         }
     }
@@ -213,7 +230,11 @@ class AIProviderRepositoryImpl @Inject constructor(
             customIcon = customIcon,
             fallbackProviderId = fallbackProviderId,
             fallbackModel = fallbackModel,
-            requestMiddleware = requestMiddleware
+            requestMiddleware = requestMiddleware,
+            credentialType = runCatching { ProviderCredentialType.valueOf(credentialType) }
+                .getOrDefault(ProviderCredentialType.API_KEY),
+            oauthCredentialsCipher = oauthCredentialsCipher,
+            oauthAccountLabel = oauthAccountLabel
         ).sanitized()
     }
 
@@ -254,7 +275,28 @@ class AIProviderRepositoryImpl @Inject constructor(
             customIcon = customIcon,
             fallbackProviderId = fallbackProviderId,
             fallbackModel = fallbackModel,
-            requestMiddleware = requestMiddleware
+            requestMiddleware = requestMiddleware,
+            credentialType = credentialType.name,
+            oauthCredentialsCipher = oauthCredentialsCipher,
+            oauthAccountLabel = oauthAccountLabel
+        )
+    }
+
+    override suspend fun updateOAuthCredential(
+        id: String,
+        credentialType: ProviderCredentialType,
+        credentialsCipher: String,
+        accountLabel: String
+    ) = withContext(Dispatchers.IO) {
+        aiProviderDao.updateOAuthCredential(
+            id = id,
+            credentialType = credentialType.name,
+            cipher = credentialsCipher,
+            accountLabel = accountLabel
+        )
+        FileLogger.i(
+            TAG,
+            "更新 OAuth 凭据 provider=$id type=${credentialType.name} hasCredential=${credentialsCipher.isNotEmpty()}"
         )
     }
 }

@@ -947,8 +947,6 @@
     <string name="chat_remove_attachment">移除附件</string>    <string name="chat_no_models_hint">暫無可用模型，請在「AI 供應商」中新增</string>
     <string name="chat_stop_long_press_hint">停止（長按強制打斷）</string>
     <string name="chat_send">傳送</string>
-    <string name="chat_side_question_label">旁問</string>
-    <string name="chat_side_question_hint">只回答這一次，不進入後續對話上下文</string>
     <string name="chat_perm_single_use_desc">含命令替換/管道/重定向，無法記住，僅可單次放行</string>
     <string name="chat_perm_always_tool_desc">「始終允許」將在本專案記住：該工具的全部呼叫</string>
     <string name="chat_perm_always_prefix">「始終允許」將在本專案記住：</string>
@@ -1036,7 +1034,6 @@
     <string name="slash_command_compress_desc">手動觸發當前會話的上下文壓縮</string>
     <string name="slash_command_init_desc">分析當前工作區程式碼庫，生成或改進專案規則 AGENTS.md</string>
     <string name="slash_command_usage_desc">檢視今日與累計的呼叫次數、token 用量與預估費用</string>
-    <string name="slash_command_btw_desc">旁問：就當前對話問一句，答案不進主線上下文</string>
     <string name="retry_error_rate_limit">速率限制</string>
     <string name="retry_error_server_overloaded">伺服器負載過高</string>
     <string name="retry_error_server">服務端錯誤</string>

@@ -2,6 +2,8 @@ package com.aharou.feature.agent.presentation.component
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.DragInteraction
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -25,6 +27,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusManager
+import androidx.compose.ui.platform.SoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -85,6 +89,39 @@ internal fun AgentUIMessage.isGroupableTool(): Boolean =
 
 /** 分组标识：取组内首条消息 id，保证一批工具调用在追加过程中 item key 稳定（不会重建导致视口跳动）。 */
 internal fun toolGroupKey(first: AgentUIMessage): String = "toolgroup:${first.id}"
+
+/**
+ * 工具分组的「暂缓折叠」状态。
+ *
+ * 分组成形（第二个工具出结果）就默认收起，但用户翻上去看历史时，这一下折叠会把他正在读的那几行
+ * 从视口里抽走、下面的内容整体上移。规则因此改成：用户离底超过阈值（正在浏览）时，**刚成形且
+ * 从未折叠过**的那一组先保持展开；回到底部再按原逻辑折起来。已经折过的组不受影响——它在浏览前
+ * 就已经是一行，再折一次不会移动任何东西。
+ *
+ * 只看列表末尾那一组：分组成形总是发生在会话尾部；上翻补载的旧消息里的组如果也“暂缓”，
+ * 翻历史时满屏都是展开的工具行——那是回归，不是本意。
+ *
+ * 手动点过的组由 groupOverrides 决定，优先级高于这里（见 buildTurnProcessItems）。
+ */
+internal class ToolFoldHoldBack {
+    private val everFolded = HashSet<String>()
+
+    /** 当前应保持展开的组 key（至多一个：列表末尾那一组）。 */
+    var heldKeys by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    fun update(groupKeys: List<String>, browsing: Boolean) {
+        if (!browsing) {
+            // 回到底部：这些组按原逻辑折起来，从此算「折过」，上翻时不再为它们暂缓。
+            everFolded += groupKeys
+            if (heldKeys.isNotEmpty()) heldKeys = emptySet()
+            return
+        }
+        val tail = groupKeys.lastOrNull()
+        val next = if (tail != null && tail !in everFolded) setOf(tail) else emptySet()
+        if (next != heldKeys) heldKeys = next
+    }
+}
 
 /**
  * 该助手消息是否会渲染出「气泡下方的元信息行」——即能不能承接那排「复制 / 更多」按钮。
@@ -271,7 +308,8 @@ internal fun turnOutcomeOf(messages: List<AgentUIMessage>, cancelled: Boolean = 
  * 身份行只挂每轮第一条有可见正文的助手消息；「一轮」由 [splitChatTurns] 直接给出，
  * 不再需要单独追踪运行态。
  *
- * 工具调用分组仍**默认收起**，只认 [groupOverrides] 的手动选择。
+ * 工具调用分组仍**默认收起**（手动选择见 [groupOverrides]；用户正翻看历史时新成形的组暂不折，
+ * 见 [ToolFoldHoldBack] 与 [holdBackGroupKeys]）。
  */
 internal fun buildChatItems(
     messages: List<AgentUIMessage>,
@@ -281,6 +319,7 @@ internal fun buildChatItems(
     sessionId: String? = null,
     turnKeys: Map<String, String> = emptyMap(),
     cancelledTurnKey: String? = null,
+    holdBackGroupKeys: Set<String> = emptySet(),
 ): List<ChatRenderItem> {
     val items = ArrayList<ChatRenderItem>(messages.size)
     val (leading, turns) = splitChatTurns(messages)
@@ -294,7 +333,7 @@ internal fun buildChatItems(
         // 只有它的思考与更早的过程步骤折进折叠头，与完整轮次的呈现一致。
         val resultId = leading.last().takeIf { it.isResultCandidate() }?.id
         // 身份行不在这里补：这一截的轮首助手消息已被窗口切掉，给它挂身份行等于把身份行挂到轮中间。
-        val process = buildTurnProcessItems(leading, resultId, groupOverrides, soulHeaderId = null)
+        val process = buildTurnProcessItems(leading, resultId, groupOverrides, holdBackGroupKeys, soulHeaderId = null)
         if (process.isNotEmpty()) {
             items += ChatRenderItem(
                 message = leading.last(),
@@ -328,7 +367,7 @@ internal fun buildChatItems(
             it.role == MessageRole.ASSISTANT && !it.isSystemCardInTurn() && it.content.hasVisibleContent()
         }?.id
         // 过程项挂在轮头 item 里一起展开（保证展开动画是整体高度变化）；常显项与结果另作独立 item。
-        val process = buildTurnProcessItems(turn.messages, resultId, groupOverrides, soulHeaderId)
+        val process = buildTurnProcessItems(turn.messages, resultId, groupOverrides, holdBackGroupKeys, soulHeaderId)
         val expanded = turnOverrides[key] ?: running
         if (process.isNotEmpty() || running) {
             items += ChatRenderItem(
@@ -396,6 +435,7 @@ private fun buildTurnProcessItems(
     messages: List<AgentUIMessage>,
     resultId: String?,
     groupOverrides: Map<String, Boolean>,
+    holdBackGroupKeys: Set<String>,
     soulHeaderId: String?,
 ): List<ChatRenderItem> {
     val out = ArrayList<ChatRenderItem>(messages.size)
@@ -416,7 +456,8 @@ private fun buildTurnProcessItems(
             key = key,
             contentType = TOOL_GROUP_CONTENT_TYPE,
             toolGroup = members,
-            groupExpanded = groupOverrides[key] == true,
+            // 手动选择 > 暂缓折叠 > 默认收起（见 [ToolFoldHoldBack]）。
+            groupExpanded = groupOverrides[key] ?: (key in holdBackGroupKeys),
         )
     }
     var i = 0
@@ -491,6 +532,28 @@ private const val TURN_ELAPSED_TICK_MS = 500L
 
 /** 圆悬浮按钮直径（dp）：回底 / 回上一条用户消息两个按钮共用（面板堆叠偏移也读它）。 */
 internal const val SCROLL_BUTTON_SIZE_DP = 34
+
+/**
+ * 真实手指拖动聊天列表时收起输入法并释放焦点：拖的是历史，不是在打字。
+ *
+ * 靠 [DragInteraction] 而不是滚动位置判断——程序化滚动（贴底跟随、回底按钮、定位消息）
+ * 不产生拖拽交互，不会被误判成用户操作而把键盘收掉。
+ */
+@Composable
+internal fun HideKeyboardOnListDrag(
+    listState: LazyListState,
+    keyboardController: SoftwareKeyboardController?,
+    focusManager: FocusManager
+) {
+    LaunchedEffect(listState) {
+        listState.interactionSource.interactions.collect { interaction ->
+            if (interaction is DragInteraction.Start) {
+                keyboardController?.hide()
+                focusManager.clearFocus()
+            }
+        }
+    }
+}
 
 /**
  * 整轮任务折叠头：一行「状态 + 耗时 + 折叠箭头」，点一下展开/收起整轮过程（见 [flattenTurnProcesses]）。
@@ -662,9 +725,11 @@ internal fun rememberChatRenderItems(
     cancelledTurnKey: String?,
     sessionId: String?,
     turnKeys: Map<String, String>,
+    holdBackGroupKeys: Set<String> = emptySet(),
 ): List<ChatRenderItem> {
     val key = remember(
-        messages, groupOverrides, turnOverrides, activeTurnKey, cancelledTurnKey, sessionId, turnKeys
+        messages, groupOverrides, turnOverrides, activeTurnKey, cancelledTurnKey, sessionId, turnKeys,
+        holdBackGroupKeys,
     ) { Any() }
     // 同一个 id 出现两条（重试、占位与最终行合并的交界处）会让下面的渲染项 key 重复，
     // LazyColumn 直接抛异常整页崩掉。保留靠后的那条：它才是结果行。
@@ -685,6 +750,7 @@ internal fun rememberChatRenderItems(
             sessionId = sessionId,
             turnKeys = turnKeys,
             cancelledTurnKey = cancelledTurnKey,
+            holdBackGroupKeys = holdBackGroupKeys,
         )), messages)))
     }
     val useAsync = messages.size > ASYNC_CHAT_ITEMS_THRESHOLD

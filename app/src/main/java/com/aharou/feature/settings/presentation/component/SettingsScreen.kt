@@ -69,6 +69,7 @@ import com.aharou.core.theme.semanticColors
 import com.aharou.core.ui.pageEnter
 import com.aharou.core.ui.pageExit
 import com.aharou.R
+import com.aharou.deeplink.SettingsDeepLinkRequests
 import com.aharou.feature.agent.domain.prompt.PromptFragment
 import com.aharou.feature.agent.domain.prompt.PromptFragmentSource
 import com.aharou.feature.agent.presentation.component.MarkdownContent
@@ -312,6 +313,12 @@ fun SettingsScreen(
     // 市场列表的滚动位置：放在这一层，进技能详情页再返回时不会跳回第一条
     val marketListState = rememberLazyListState()
     var logReturnSection by rememberSaveable(stateSaver = sectionSaver) { mutableStateOf(SettingsSection.Menu) }
+    // 深链 aharou://settings/<section>：只切分区，不改任何设置值。
+    LaunchedEffect(Unit) {
+        SettingsDeepLinkRequests.pending.collect { requested ->
+            if (requested != null) { section = requested; SettingsDeepLinkRequests.consume() }
+        }
+    }
     var editingProvider by remember { mutableStateOf<AIProviderConfig?>(null) }
     var showAddProviderSheet by remember { mutableStateOf(false) }
     var providerPresetPrefill by remember { mutableStateOf<ProviderPreset?>(null) }

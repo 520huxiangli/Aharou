@@ -308,7 +308,9 @@ enum class RetryErrorKind {
  */
 data class RetryErrorInfo(
     val kind: RetryErrorKind,
-    val statusCode: Int? = null
+    val statusCode: Int? = null,
+    /** 证书类失败的细分提示（时间不对 / 域名不匹配 / 证书不受信任）；其它错误为 null。 */
+    val detail: String? = null
 )
 
 /** 把触发重试的异常归类为 UI 可展示的错误摘要。 */
@@ -329,7 +331,10 @@ fun Throwable.toRetryErrorInfo(): RetryErrorInfo = when {
     this is UnknownHostException -> RetryErrorInfo(RetryErrorKind.DNS_FAILED)
     this is ConnectException -> RetryErrorInfo(RetryErrorKind.CONNECTION_REFUSED)
     // SSLException / ConnectException / UnknownHostException 都是 IOException 子类，必须先于 IOException 匹配
-    this is SSLException -> RetryErrorInfo(RetryErrorKind.SSL_ERROR)
+    this is SSLException -> RetryErrorInfo(
+        RetryErrorKind.SSL_ERROR,
+        detail = com.aharou.core.net.TlsFailure.detailOrNull(this)
+    )
     this is IOException -> if (isConnectionReset(this)) {
         RetryErrorInfo(RetryErrorKind.CONNECTION_RESET)
     } else {

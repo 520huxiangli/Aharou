@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.MaterialTheme
@@ -234,7 +233,7 @@ class MainActivity : ComponentActivity() {
      */
     @Suppress("DEPRECATION")
     private fun handleShareIntent(intent: Intent?) {
-        if (intent == null) return
+        if (intent == null || com.aharou.deeplink.AharouDeepLinks.isDeepLink(intent)) return
         val direct = when (intent.action) {
             Intent.ACTION_SEND -> listOfNotNull(intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))
             Intent.ACTION_SEND_MULTIPLE ->
@@ -308,6 +307,7 @@ class MainActivity : ComponentActivity() {
      */
     private fun handleLaunchIntent(intent: Intent?) {
         if (intent == null) return
+        if (com.aharou.deeplink.AharouDeepLinks.accept(intent)) return
         when (intent.action) {
             ACTION_START_VOICE -> pendingStartVoice = true
             Intent.ACTION_PROCESS_TEXT, ACTION_NEW_CHAT,
@@ -377,8 +377,7 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    // 全局自定义背景图：叠加在所有页面内容之上（水印效果），透明度可调。
-                    // 不拦截触摸事件；弹窗（Dialog 独立窗口）不受层级影响。
+                    // 全局自定义背景图：叠在所有页面之上（水印效果），不拦触摸；弹窗是独立窗口，不受层级影响。
                     val bgPath by backgroundSettings.imagePathFlow.collectAsStateWithLifecycle(initialValue = null)
                     val bgAlpha by backgroundSettings.alphaFlow.collectAsStateWithLifecycle(initialValue = BackgroundSettingsRepository.DEFAULT_ALPHA)
                     Box(modifier = Modifier.fillMaxSize()) {
@@ -656,6 +655,7 @@ fun AppNavigation(
     // 常驻侧栏只在聊天页开：终端 / 编辑器 / 设置都是全屏页，被侧栏挤窄反而难用。
     // 常驻侧栏只看窗口宽度：它只在聊天页展开，切到其他页会滑回去（见下方 sidebarWidth）。
     val permanentDrawer = expanded
+    com.aharou.deeplink.AharouDeepLinkEffect(navController, agentViewModel, drawerState, permanentDrawer)
 
     // 侧栏出现时刷一次文件列表：本地模式兼顾 inotify 漏事件，远程模式无 inotify 则完全靠它。
     // 不能直接盯 drawerState.isOpen：大屏常驻侧栏不走 ModalNavigationDrawer，drawerState 永远是 Closed，
@@ -860,6 +860,7 @@ fun AppNavigation(
                 val safeTitle = session.title.replace(Regex("[^\\w\\u4e00-\\u9fa5\\-]"), "_")
                 sessionExportLauncher.launch("aharou-session-$safeTitle-${System.currentTimeMillis()}.tar.gz")
             },
+            onExportAs = { session, format -> agentViewModel.exportSession(session.id, format) },
             onNavigateToSettings = {
                 navController.navigate("settings")
                 if (!permanentDrawer) scope.launch { drawerState.snapTo(DrawerValue.Closed) }
@@ -1174,15 +1175,13 @@ fun AppNavigation(
     if (expanded) {
         // 大屏不套 ModalNavigationDrawer：侧栏常驻在左，抽屉那套 scrim / 手势 / 锚点在这里完全用不上。
         // 侧栏只在聊天页展开：设置页自己就是「菜单 + 详情」两栏，外面再套一层会话侧栏就成了三栏。
-        // 宽度走补间而不是直接增删，否则右侧区域宽度突变，切页时会明显闪一下；
-        // 时长与页面过渡取同一个值，两段动画同时收尾。
+        // 宽度走补间而不是直接增删（右侧宽度突变会闪）；时长与页面过渡取同一个值，两段动画同时收尾。
         val sidebarWidth by animateDpAsState(
             targetValue = if (currentRoute == "chat") drawerWidth() else 0.dp,
             animationSpec = tween(durationMillis = PAGE_MOTION_MS),
             label = "sidebar-width"
         )
-        // 侧栏完全收起后整棵子树离开组合，要拿 SaveableStateHolder 接住内部状态，
-        // 否则每次从设置页回来 tab 都跳回「会话」、文件树滚动位置也丢。
+        // 侧栏完全收起后整棵子树离开组合，要用 SaveableStateHolder 接住内部状态，否则回来 tab 和滚动位置都丢。
         val sidebarStateHolder = rememberSaveableStateHolder()
         Row(modifier = Modifier.fillMaxSize()) {
             if (sidebarWidth > 0.dp) {
@@ -1228,6 +1227,8 @@ fun AppNavigation(
             navBody()
         }
     }
+
+    com.aharou.feature.agent.presentation.component.PendingQuestionGlobalBanner(agentViewModel, currentRoute == "chat") { sid -> agentViewModel.selectSession(sid); navController.navigate("chat") { launchSingleTop = true } }
 
     // 检查更新弹窗（全局宿主：自动检测与关于页手动检查共用，覆盖所有页面）
     val updateCheckState by settingsViewModel.updateCheckState.collectAsStateWithLifecycle()

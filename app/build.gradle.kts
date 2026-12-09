@@ -149,6 +149,10 @@ android {
         }
     }
 
+    // SIGPIPE 的 JNI 走预编译 .so（src/_armJniLibs、src/_x86JniLibs），不用 AGP 的 externalNativeBuild：
+    // 官方 NDK 只带 linux-x86_64 的主机工具链，本机是 aarch64，NDK 里的 CMake/clang 根本跑不起来。
+    // 源码在 src/main/cpp，重建用 scripts/build-sigpipe-so.sh；加载失败时 Kotlin 侧自动降级。
+
     // 容器镜像按 flavor 共享 sourceSet：
     //   _armAssets 仅物理一份 arm 镜像，由 universal + armsolo 共享
     //   _x86Assets 仅物理一份 x86 镜像，由 universal + x86solo 共享
@@ -245,7 +249,10 @@ android {
                 "**/libproot-loader.so",
                 "**/libproot-loader32.so",
                 "**/libtalloc.so",
-                "**/libandroid-shmem.so"
+                "**/libandroid-shmem.so",
+                // 自编的 SIGPIPE 库：本机没有可用的 NDK strip 工具（aarch64 容器），
+                // 让它原样打包，不要交给构建流程后处理。
+                "**/libaharou-sigpipe.so"
             )
         }
         resources {

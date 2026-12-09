@@ -33,11 +33,15 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
 import com.aharou.R
 import com.aharou.core.theme.Spacing
 import com.aharou.core.ui.AdaptiveModalBottomSheet
+import com.aharou.core.ui.AppSwitch
 import com.aharou.core.ui.AppTextField
+import com.aharou.feature.voice.correction.VoiceCorrectionSettings
 import com.aharou.feature.voice.domain.VoiceModelState
 import com.aharou.feature.voice.tts.CloudVoice
 import com.aharou.feature.voice.tts.VoiceProfile
@@ -46,8 +50,17 @@ import com.aharou.feature.voice.tts.VoiceProfileViewModel
 import com.aharou.feature.voice.tts.VoiceTarget
 import com.aharou.feature.voice.tts.localVoiceIdOrNull
 import compose.icons.FeatherIcons
+import compose.icons.feathericons.BookOpen
+import compose.icons.feathericons.CheckCircle
 import compose.icons.feathericons.Mic
 import compose.icons.feathericons.Volume2
+import compose.icons.feathericons.Zap
+import dagger.hilt.android.lifecycle.HiltViewModel
+import javax.inject.Inject
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 
 /**
  * 「AI 音色 / 用户音色」可选项：各自用一套音色，空着就是默认音色。
@@ -500,4 +513,86 @@ private fun ActionRow(
         }
     }
     Spacer(Modifier.height(Spacing.xs))
+}
+
+/**
+ * 「语音纠错」分组：总开关、自动应用修正、从我的修改中学习。
+ *
+ * 三项都直接读写 [VoiceCorrectionSettings]（DataStore `voice_correction`），不在 UI 里另存一份状态；
+ * 自动应用修正依赖总开关，总开关关着时整行置灰不可点。
+ */
+@Composable
+internal fun VoiceCorrectionGroup(modifier: Modifier = Modifier) {
+    val viewModel: VoiceCorrectionViewModel = hiltViewModel()
+    val enabled by viewModel.enabled.collectAsStateWithLifecycle()
+    val autoApply by viewModel.autoApply.collectAsStateWithLifecycle()
+    val learning by viewModel.learning.collectAsStateWithLifecycle()
+    SettingsGroupHeader(stringResource(R.string.voice_correction_title))
+    SettingsGroup(modifier = modifier) {
+        SettingsRow(
+            icon = FeatherIcons.CheckCircle,
+            title = stringResource(R.string.voice_correction_enabled),
+            trailing = {
+                AppSwitch(
+                    checked = enabled,
+                    onCheckedChange = { viewModel.toggleEnabled() },
+                )
+            },
+        )
+        SettingsDivider()
+        SettingsRow(
+            icon = FeatherIcons.Zap,
+            title = stringResource(R.string.voice_correction_auto_apply),
+            // 纠错总开关关着就不跑纠错，自动应用也就无从谈起；整行置灰，避免用户以为改了生效
+            enabled = enabled,
+            trailing = {
+                AppSwitch(
+                    checked = autoApply,
+                    onCheckedChange = { viewModel.toggleAutoApply() },
+                    enabled = enabled,
+                )
+            },
+        )
+        SettingsDivider()
+        SettingsRow(
+            icon = FeatherIcons.BookOpen,
+            title = stringResource(R.string.voice_correction_learning),
+            trailing = {
+                AppSwitch(
+                    checked = learning,
+                    onCheckedChange = { viewModel.toggleLearning() },
+                )
+            },
+        )
+    }
+}
+
+@HiltViewModel
+internal class VoiceCorrectionViewModel @Inject constructor(
+    private val settings: VoiceCorrectionSettings,
+) : ViewModel() {
+
+    val enabled: StateFlow<Boolean> = settings.enabled
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+
+    val autoApply: StateFlow<Boolean> = settings.autoApply
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+
+    // 与存储默认值保持一致：learning 默认是开的，先画成关会闪一下
+    val learning: StateFlow<Boolean> = settings.learning
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
+
+    // 不拿界面上的 checked 当真值：界面状态一旦过期，算出来的目标值就是错的，
+    // 表现就是「开关只能开、关不掉」。统一读存储真值再取反。
+    fun toggleEnabled() {
+        viewModelScope.launch { settings.setEnabled(!settings.isEnabled()) }
+    }
+
+    fun toggleAutoApply() {
+        viewModelScope.launch { settings.setAutoApply(!settings.isAutoApply()) }
+    }
+
+    fun toggleLearning() {
+        viewModelScope.launch { settings.setLearning(!settings.isLearning()) }
+    }
 }

@@ -74,5 +74,22 @@ data class AIProviderEntity(
     /** 回退时使用的模型；空串表示用回退供应商自己的有效模型。 */
     val fallbackModel: String = "",
     /** 声明式请求中间件配置（JSON）；空串表示不启用。schema 见 domain/middleware/MiddlewareConfig。 */
-    val requestMiddleware: String = ""
-)
+    val requestMiddleware: String = "",
+    /** 凭据类型：api_key 用 [apiKey]，oauth 用 [oauthCredentialsCipher]。 */
+    @ColumnInfo(name = "credential_type", defaultValue = "'api_key'")
+    val credentialType: String = CREDENTIAL_API_KEY,
+    /** Keystore 加密后的 OAuth 凭据 JSON；仅 [credentialType] 为 oauth 时有意义。 */
+    @ColumnInfo(name = "oauth_credentials_cipher", defaultValue = "''")
+    val oauthCredentialsCipher: String = "",
+    /** OAuth 账号标签（邮箱或用户名），用于界面展示。 */
+    @ColumnInfo(name = "oauth_account_label", defaultValue = "''")
+    val oauthAccountLabel: String = ""
+) {
+    companion object {
+        /** 用 API Key 鉴权（默认）。 */
+        const val CREDENTIAL_API_KEY = "api_key"
+
+        /** 用 OAuth 凭据鉴权，凭据以 [oauthCredentialsCipher] 加密存储。 */
+        const val CREDENTIAL_OAUTH = "oauth"
+    }
+}

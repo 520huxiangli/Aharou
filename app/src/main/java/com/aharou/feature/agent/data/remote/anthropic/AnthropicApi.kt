@@ -13,6 +13,7 @@ interface AnthropicApi {
     suspend fun createMessage(
         @Url url: String,
         @Header("x-api-key") apiKey: String?,
+        @Header("Authorization") authorization: String? = null,
         @Header("anthropic-version") version: String = "2023-06-01",
         @HeaderMap extraHeaders: Map<String, String> = emptyMap(),
         @Body request: AnthropicMessageRequest
@@ -24,6 +25,7 @@ interface AnthropicApi {
     fun streamMessage(
         @Url url: String,
         @Header("x-api-key") apiKey: String?,
+        @Header("Authorization") authorization: String? = null,
         @Header("anthropic-version") version: String = "2023-06-01",
         @HeaderMap extraHeaders: Map<String, String> = emptyMap(),
         @Body request: AnthropicMessageRequest

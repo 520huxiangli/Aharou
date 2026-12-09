@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -157,8 +159,18 @@ internal const val MARKDOWN_GUARD_THRESHOLD_CHARS = 32_000
  * 流式渲染窗口（字符）：流式气泡每 tick 重排且关掉了缓存与护栏，几十万字符的正文不截断就会
  * 在主线程全量预处理 + 整篇重解析。窗口取在护栏 [MARKDOWN_GUARD_THRESHOLD_CHARS] 之下，
  * 保证进解析器的流式文本永远够不到护栏；数值同时等于流式提示的阈值。
+ *
+ * 取 8k：流式期间每帧都在重解析，解析量要按「看得见多少」而不是「结束时能看多少」定——
+ * 超出后根本不会进 Markdown 解析（见 [STREAMING_PLAIN_TAIL_CHARS] 与 StatusBubbles 的
+ * StreamingBubble），收尾落库后仍由完整消息渲染。
  */
-internal const val STREAMING_RENDER_WINDOW_CHARS = MARKDOWN_GUARD_THRESHOLD_CHARS - 12_000
+internal const val STREAMING_RENDER_WINDOW_CHARS = 8_000
+
+/**
+ * 超长流式正文只渲染末尾这么多字符，且**按纯文本**渲染：这段唯一的作用是「能看到模型正在写
+ * 什么」，不做 Markdown 解析就不会每帧重建整篇 AST，主线程开销恒定。
+ */
+internal const val STREAMING_PLAIN_TAIL_CHARS = 3_000
 
 /**
  * 取 [text] 末尾不超过 [maxChars] 的一段，起点对齐行首。
@@ -518,6 +530,11 @@ private object CodeHighlightCache {
     }
 }
 
+/**
+ * 代码块默认最大高度：超出后改在块内部细滚动（见 [SafeMarkdownHighlightedCode]）。
+ */
+private val CODE_BLOCK_MAX_HEIGHT = 400.dp
+
 @Composable
 internal fun SafeMarkdownHighlightedCode(
     code: String,
@@ -550,10 +567,15 @@ internal fun SafeMarkdownHighlightedCode(
         language = language,
         code = code,
     ) {
+        // 代码块限高内滚：长文件几百行时不再把整轮回复顶出屏幕；短代码块自然高度不受影响。
+        // 横向滚动保留（长行仍可右滑），两个方向各自独立滚动。
+        val verticalScrollState = rememberScrollState()
         MarkdownBasicText(
             text = highlighted,
             style = style,
             modifier = Modifier
+                .heightIn(max = CODE_BLOCK_MAX_HEIGHT)
+                .verticalScroll(verticalScrollState)
                 .horizontalScroll(rememberScrollState())
                 .padding(LocalMarkdownPadding.current.codeBlock),
         )

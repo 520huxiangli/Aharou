@@ -974,8 +974,6 @@
     <string name="chat_remove_attachment">移除附件</string>    <string name="chat_no_models_hint">暂无可用模型，请在「AI 供应商」中添加</string>
     <string name="chat_stop_long_press_hint">停止（长按强制打断）</string>
     <string name="chat_send">发送</string>
-    <string name="chat_side_question_label">旁问</string>
-    <string name="chat_side_question_hint">只回答这一次，不进入后续对话上下文</string>
     <string name="chat_perm_single_use_desc">含命令替换/管道/重定向，无法记住，仅可单次放行</string>
     <string name="chat_perm_always_tool_desc">「始终允许」将在本项目记住：该工具的全部调用</string>
     <string name="chat_perm_always_prefix">「始终允许」将在本项目记住：</string>
@@ -1055,6 +1053,16 @@
     <string name="chat_sampling_loop_stopped">检测到模型在重复输出同一段内容，已截断并中止本次回复</string>
     <string name="chat_compressing_context">正在压缩上下文</string>
     <string name="chat_key_switched">已切换到第 %1$d/%2$d 个 Key</string>
+    <string name="chat_fallback_switched">已切换到 %1$s</string>
+    <string name="chat_fallback_reverted">备用 %1$s 没接上，已回到 %2$s</string>
+    <string name="chat_fallback_dismiss">关闭提示</string>
+    <string name="chat_continue_hint">上一轮没有跑完</string>
+    <string name="chat_continue_interrupted">继续</string>
+    <string name="chat_question_pending_banner">有一个提问在等你回答</string>
+    <string name="chat_question_pending_open">去回答</string>
+    <string name="chat_export_as_text">导出为文本</string>
+    <string name="chat_export_as_json">导出为 JSON</string>
+    <string name="chat_export_failed_reason">导出失败：%1$s</string>
     <string name="chat_retry_badge">%1$d/%2$d</string>
     <string name="chat_retry_badge_desc">自动重试第 %1$d 次，共 %2$d 次</string>
     <string name="chat_retry_records_title">本次重试记录</string>
@@ -1063,7 +1071,6 @@
     <string name="slash_command_compress_desc">手动触发当前会话的上下文压缩</string>
     <string name="slash_command_init_desc">分析当前工作区代码库，生成或改进项目规则 AGENTS.md</string>
     <string name="slash_command_usage_desc">查看今日与累计的调用次数、token 用量与预估费用</string>
-    <string name="slash_command_btw_desc">旁问：就当前对话问一句，答案不进主线上下文</string>
     <string name="retry_error_rate_limit">速率限制</string>
     <string name="retry_error_server_overloaded">服务器负载过高</string>
     <string name="retry_error_server">服务端错误</string>
@@ -2437,6 +2444,16 @@
     <string name="chat_fork_title">%1$s 的分支</string>
     <string name="chat_action_delete">删除消息</string>
     <string name="chat_action_regenerate">重新生成</string>
+    <string name="chat_action_share_image">分享为图片</string>
+    <string name="chat_share_image_chooser">分享对话图片</string>
+    <string name="chat_share_image_failed">图片生成失败，请稍后再试</string>
+    <string name="chat_share_image_truncated">对话太长，图片只包含前面的部分</string>
+    <string name="chat_share_image_footer">由 Aharou 生成</string>
+    <string name="chat_sessions_section_today">今天</string>
+    <string name="chat_sessions_section_yesterday">昨天</string>
+    <string name="chat_sessions_section_this_week">本周</string>
+    <string name="chat_sessions_section_this_month">本月</string>
+    <string name="chat_sessions_section_earlier">更早</string>
     <string name="chat_retry_action">重试</string>
     <string name="chat_variant_previous">上一个版本</string>
     <string name="chat_variant_next">下一个版本</string>
@@ -4198,4 +4215,38 @@
     <string name="settings_sftp_channel_limit_desc">该连接上同时进行的 SFTP 操作数；调大更快，调小更省服务器会话名额</string>
     <string name="settings_sftp_channel_limit_value">%1$d</string>
     <string name="settings_sftp_channel_limit_input_hint">1-20</string>
+
+    <!-- OAuth 供应商登录 -->
+    <string name="provider_oauth_sign_in">登录账号</string>
+    <string name="provider_oauth_sign_out">退出登录</string>
+    <string name="provider_oauth_reauth_required">需要重新登录</string>
+    <string name="provider_oauth_account_label">账号：%1$s</string>
+    <string name="provider_oauth_client_secret">OAuth 客户端密钥</string>
+    <string name="provider_oauth_client_secret_hint">部分供应商（如 Google 系）需要自备客户端密钥；在服务商控制台创建 OAuth 客户端后填入</string>
+    <string name="provider_oauth_login_failed">登录失败：%1$s</string>
+    <string name="provider_oauth_port_busy">本地回调端口被占用，请重试或先关闭占用它的应用</string>
+    <string name="provider_oauth_cancelled">已取消登录</string>
+    <!-- 定时任务运行记录 -->
+    <string name="scheduled_runs_title">运行记录</string>
+    <string name="scheduled_runs_empty">还没有运行记录</string>
+    <string name="scheduled_run_success">成功</string>
+    <string name="scheduled_run_failed">失败</string>
+    <string name="scheduled_run_skipped">跳过</string>
+    <!-- 语音纠错 -->
+    <string name="voice_correction_title">语音纠错</string>
+    <string name="voice_correction_enabled">纠正识别错误</string>
+    <string name="voice_correction_auto_apply">自动应用修正</string>
+    <string name="voice_correction_learning">从我的修改中学习</string>
+    <!-- 备份记录 -->
+    <string name="backup_history_title">备份记录</string>
+    <string name="backup_history_empty">还没有备份记录</string>
+    <string name="backup_history_partial">部分失败</string>
+    <!-- 多选消息分享 -->
+    <string name="chat_share_select_title">选择消息分享</string>
+    <string name="chat_share_select_count">已选 %1$d 条</string>
+    <string name="chat_share_select_confirm">分享</string>
+    <string name="chat_share_select_hint">勾选要一起发出去的消息</string>
+    <string name="chat_role_user">我</string>
+    <string name="chat_role_assistant">助手</string>
+    <string name="chat_role_tool">工具</string>
 </resources>

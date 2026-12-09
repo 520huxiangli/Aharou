@@ -287,7 +287,7 @@ class MigrationTest {
     @Test
     fun open_current_schema_passes_All_tables_and_indices() {
         val currentBundle = loadDatabaseBundle(AgentDatabase.SCHEMA_VERSION)
-        assertEquals(88, currentBundle.version)
+        assertEquals(90, currentBundle.version)
 
         BundledSQLiteDriver().open(":memory:").use { conn ->
             createSchemaInConnection(conn, currentBundle)
@@ -550,7 +550,7 @@ class MigrationTest {
 
     /**
      * 回归：v2.39.0 的 74 号迁移用 `ADD COLUMN customIcon TEXT` 建了可空列，而 Entity 是非空 String，
-     * 75 号迁移重建表并把 NULL 补成空串。本用例在真 SQLite 上跑完 73 → 88 全部真实 SQL 并核对数据与表结构。
+     * 75 号迁移重建表并把 NULL 补成空串。本用例在真 SQLite 上跑完 73 → 90 全部真实 SQL 并核对数据与表结构。
      */
     @Test
     fun migrate_73_to_current_fills_provider_custom_icon() {
@@ -591,7 +591,7 @@ class MigrationTest {
     /**
      * 遍历 `app/schemas/.../` 下现存的全部历史 Schema 快照（56..85 共 25 个历史版本），
      * 对每一个起始版本在真实 SQLite 3.46 中建表 → 依次执行 `(startVer + 1)..88` 全部迁移脚本 →
-     * 严格对齐 `88.json` 的全部 Entity 表、字段类型/非空约束、主键列序、索引及外键。
+     * 严格对齐 `90.json` 的全部 Entity 表、字段类型/非空约束、主键列序、索引及外键。
      */
     @Test
     fun migrate_all_historical_schemas_to_current() {

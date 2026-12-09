@@ -119,6 +119,7 @@ import com.aharou.feature.settings.domain.model.DEFAULT_PROVIDER_MAX_CONCURRENT_
 import com.aharou.feature.settings.domain.model.KeyRotationStrategy
 import com.aharou.feature.settings.domain.model.ModelMetadata
 import com.aharou.feature.settings.domain.model.MAX_KEY_WEIGHT
+import com.aharou.feature.settings.domain.model.ProviderCredentialType
 import com.aharou.feature.settings.domain.model.ProviderKey
 import com.aharou.feature.settings.domain.model.ProviderType
 import com.aharou.feature.settings.data.repository.ProxyConfig
@@ -244,9 +245,7 @@ fun ProviderEditorScreen(
     var editingModel by remember { mutableStateOf<String?>(null) }
     val pagerState = rememberPagerState(initialPage = initialTab) { 2 }
     LaunchedEffect(initialTab) {
-        if (pagerState.currentPage != initialTab) {
-            pagerState.animateScrollToPage(initialTab)
-        }
+        if (pagerState.currentPage != initialTab) pagerState.animateScrollToPage(initialTab)
     }
     var showTypeSheet by remember { mutableStateOf(false) }
     var showAddModelSheet by remember { mutableStateOf(false) }
@@ -308,29 +307,25 @@ fun ProviderEditorScreen(
     val autoRemoveStaleModels by viewModel.autoRemoveStaleModels.collectAsStateWithLifecycle()
     val testResults by viewModel.testResults.collectAsStateWithLifecycle()
     val allProviders by viewModel.providers.collectAsStateWithLifecycle()
+    val liveProvider = allProviders.firstOrNull { it.id == providerId }
     val testing by viewModel.testing.collectAsStateWithLifecycle()
     val proxyTestState by viewModel.proxyTestState.collectAsStateWithLifecycle()
     val dashboardTestState by viewModel.dashboardTestState.collectAsStateWithLifecycle()
     val dashboardScripts by viewModel.dashboardScripts.collectAsStateWithLifecycle()
     val modelMetadata by viewModel.modelMetadata.collectAsStateWithLifecycle()
-    val modelIdSet by remember {
-        derivedStateOf { models.toSet() }
-    }
+    val modelIdSet by remember { derivedStateOf { models.toSet() } }
 
     DisposableEffect(Unit) {
-        viewModel.resetFetchState()
-        viewModel.clearTestResults()
-        viewModel.clearDashboardTestState()
-        onDispose {
+        fun reset() {
             viewModel.resetFetchState()
             viewModel.clearTestResults()
             viewModel.clearDashboardTestState()
         }
+        reset()
+        onDispose { reset() }
     }
 
-    LaunchedEffect(type, modelIdSet) {
-        viewModel.resolveModelMetadata(providerId, type, models.toList())
-    }
+    LaunchedEffect(type, modelIdSet) { viewModel.resolveModelMetadata(providerId, type, models.toList()) }
 
     LaunchedEffect(onboardingStep) {
         if (onboardingStep == OnboardingStep.SIMULATE_FETCH_DIALOG) {
@@ -339,9 +334,7 @@ fun ProviderEditorScreen(
         }
     }
 
-    LaunchedEffect(providerId) {
-        customMetadata = customMetadataStore.all()
-    }
+    LaunchedEffect(providerId) { customMetadata = customMetadataStore.all() }
 
     fun currentConfig() = AIProviderConfig(
         id = providerId,
@@ -380,7 +373,10 @@ fun ProviderEditorScreen(
         scriptParams = scriptParams.filter { it.first.isNotBlank() }.toMap(),
         customIcon = customIcon,
         fallbackProviderId = fallbackProviderId,
-        fallbackModel = fallbackModel
+        fallbackModel = fallbackModel,
+        credentialType = liveProvider?.credentialType ?: ProviderCredentialType.API_KEY,
+        oauthCredentialsCipher = liveProvider?.oauthCredentialsCipher.orEmpty(),
+        oauthAccountLabel = liveProvider?.oauthAccountLabel.orEmpty()
     ).sanitized()
 
     // 新建场景下判断用户是否填写了实质内容：名称、API Key、Base URL 任一非空白，或已添加模型 / DIY 脚本参数。
@@ -537,6 +533,8 @@ fun ProviderEditorScreen(
                         apiKeyVisible = apiKeyVisible,
                         onToggleApiKeyVisible = { apiKeyVisible = !apiKeyVisible },
                         multiKeyEnabled = multiKeyEnabled,
+                        credentialType = liveProvider?.credentialType ?: ProviderCredentialType.API_KEY,
+                        oauthAccountLabel = liveProvider?.oauthAccountLabel.orEmpty(),
                         baseUrl = baseUrl,
                         onBaseUrlChange = { baseUrl = it },
                         headers = customHeaders,
@@ -544,6 +542,9 @@ fun ProviderEditorScreen(
                         typeLabel = providerTypeLabel(type),
                         onOpenType = { showTypeSheet = true },
                     )
+
+                    // ── 登录账号 ──
+                    ProviderOAuthGroup(providerId = providerId, providerType = type, ensureProviderSaved = { currentConfig() })
 
                     // ── 选项 ──
                     SettingsGroupHeader(text = stringResource(R.string.provider_section_options))

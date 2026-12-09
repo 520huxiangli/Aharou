@@ -1,6 +1,7 @@
 package com.aharou.feature.settings.domain.repository
 
 import com.aharou.feature.settings.domain.model.AIProviderConfig
+import com.aharou.feature.settings.domain.model.ProviderCredentialType
 import kotlinx.coroutines.flow.Flow
 
 interface AIProviderRepository {
@@ -20,4 +21,12 @@ interface AIProviderRepository {
 
     /** 按传入顺序重排提供商（重分配 sortOrder 并整体保存）。 */
     suspend fun reorderProviders(providers: List<AIProviderConfig>)
+
+    /** 只写 OAuth 三列（凭据类型、加密凭据、账号标签），不动其它字段。 */
+    suspend fun updateOAuthCredential(
+        id: String,
+        credentialType: ProviderCredentialType,
+        credentialsCipher: String,
+        accountLabel: String
+    )
 }

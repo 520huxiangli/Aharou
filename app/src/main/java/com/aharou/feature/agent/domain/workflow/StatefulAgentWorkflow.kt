@@ -817,11 +817,14 @@ class StatefulAgentWorkflow @Inject constructor(
             // provider 级失败且本轮未吐出内容：切回退供应商重发（放在溢出恢复之前，压缩救不回来这类错）
             if (finalResponse == null && acc.isEmpty() && reasoningAcc.isEmpty() && (e.isKeySwitchFailure() || e.isQuotaExhausted())) {
                 if (failoverCoordinator.isActive(currentContext.sessionId)) {
+                    // 备用也撑不住：撤销覆盖回到主供应商，并把「备用为什么没接上」随事件交给 UI。
                     failoverCoordinator.deactivate(currentContext.sessionId)
+                    emit(revertedFallbackEvent(currentContext.sessionId, providerInUse, e, aiProviderRepository, sessionUseCase, defaultModelSettingsRepository))
                 } else {
                     val origin = aiProviderRepository.getProviderById(providerInUse.providerId)
                     val target = origin?.let { failoverCoordinator.activate(currentContext.sessionId, it) }
                     if (target != null) {
+                        emit(switchedFallbackEvent(origin, target, e))
                         val fb = createStandaloneProvider(target, currentContext.sessionId).also { ownedProviders.add(it) }
                         return executeLlmEffect(state, currentContext, currentTools, systemPrompt, fb,
                             ownedProviders, inputBudget, modelMetadata, budget, actionQueue, emit, telemetry)
@@ -848,8 +851,8 @@ class StatefulAgentWorkflow @Inject constructor(
                 if (captureSnapshot().hasSnapshotData()) publishSnapshot()
             }
             // 多 Key 的自动切换与重发已在 adapter 内完成（见 AIProvider.keySwitcher）；
-            // 走到这里说明不是 Key 问题、或候选 Key 已全部失败，直接上报原始错误。
-            val errorText = "LLM 调用失败: ${e.message}"
+            // 走到这里说明不是 Key 问题、或候选 Key 已全部失败；证书类失败再补一句可操作提示。
+            val errorText = "LLM 调用失败: ${e.message}" + (com.aharou.core.net.TlsFailure.detailOrNull(e)?.let { "（$it）" } ?: "")
             actionQueue.addLast(AgentAction.LlmError(errorText))
         } finally {
             // 取消展开期间绝不允许异常逃出 finally：待传播的取消异常一旦再叠上抛出的异常
@@ -925,9 +928,13 @@ class StatefulAgentWorkflow @Inject constructor(
         val rejectedResults = mutableMapOf<String, ToolBatchResult>()
         val asks = mutableListOf<Pair<ToolCall, PermissionVerdict.Ask>>()
         val argsPreviews = toolCalls.associate { it.id to JsonObject(it.arguments).toString().take(500) }
-
+        // 参数预检先于权限评估：缺必填参数的调用不弹授权、不执行，直接回一条模型能读懂的错误。
+        rejectedResults.putAll(ToolArgumentPrecheck.rejectInvalid(toolCalls, toolsByName, argsPreviews, emit) { call, problem ->
+            toolError(call, problem, ToolArgumentPrecheck.ERROR_CODE)
+        })
         toolCalls.forEach { toolCall ->
             val argsPreview = argsPreviews.getValue(toolCall.id)
+            if (toolCall.id in rejectedResults) return@forEach
             val tool = toolsByName[toolCall.name]
             val vaultDenied = tool != null && !tool.acceptsSecrets && vault.hasPlaceholders(toolCall.arguments)
             val verdict = if (tool == null) {
@@ -1011,6 +1018,7 @@ class StatefulAgentWorkflow @Inject constructor(
         }
 
         val pathLocks = java.util.concurrent.ConcurrentHashMap<String, Mutex>() // 同批内写同一文件的调用按 path 取锁串行化，避免并行互相干扰
+        val ordering = BatchToolOrder.plan(toolCalls, fileAccess.forWorkspace(initialContext.projectRoot)::toDisplayPath)
         val runResults = if (toolCalls.isEmpty()) {
             emptyList()
         } else {
@@ -1018,23 +1026,26 @@ class StatefulAgentWorkflow @Inject constructor(
                 toolCalls.mapIndexed { index, toolCall ->
                     val isDuplicate = duplicateCall[index]
                     async {
-                        if (isDuplicate) {
-                            ToolRunResult(
-                                toolError(toolCall, "与本次响应中前面同名的调用参数完全相同，已跳过重复执行。", "DUPLICATE_TOOL_CALL"),
-                                true
-                            )
-                        } else {
-                            val tool = toolsByName[toolCall.name]
-                            val execute: suspend () -> ToolRunResult = { when {
-                                tool == null -> ToolRunResult(toolError(toolCall, "工具「${toolCall.name}」在当前会话不可用（不在允许的工具清单内）。", TOOL_NOT_ALLOWED_CODE), true)
-                                tool is StreamingAgentTool -> runToolStream(tool, toolCall, currentContext) { emit(it) }
-                                else -> runToolSync(tool, toolCall, currentContext)
-                            } }
-                            val lock = (toolCall.arguments["path"] as? JsonPrimitive)?.contentOrNull?.let { pathLocks.computeIfAbsent(it) { Mutex() } }
-                            runIdempotentToolCall(idempotencyStore, currentContext.sessionId, toolCall,
-                                computeSignature = { toolCallSignature(toolCall) },
-                                conflict = { ToolRunResult(toolError(toolCall, "同一工具调用 id 的参数与上次不同，已拒绝重跑。", TOOL_CALL_ARGUMENT_MISMATCH_CODE), true) }
-                            ) { if (lock == null) execute() else lock.withLock { execute() } }
+                        ordering.awaitWrites(index)
+                        ordering.trackWrite(index) {
+                            if (isDuplicate) {
+                                ToolRunResult(
+                                    toolError(toolCall, "与本次响应中前面同名的调用参数完全相同，已跳过重复执行。", "DUPLICATE_TOOL_CALL"),
+                                    true
+                                )
+                            } else {
+                                val tool = toolsByName[toolCall.name]
+                                val execute: suspend () -> ToolRunResult = { when {
+                                    tool == null -> ToolRunResult(toolError(toolCall, "工具「${toolCall.name}」在当前会话不可用（不在允许的工具清单内）。", TOOL_NOT_ALLOWED_CODE), true)
+                                    tool is StreamingAgentTool -> runToolStream(tool, toolCall, currentContext) { emit(it) }
+                                    else -> runToolSync(tool, toolCall, currentContext)
+                                } }
+                                val lock = (toolCall.arguments["path"] as? JsonPrimitive)?.contentOrNull?.let { pathLocks.computeIfAbsent(it) { Mutex() } }
+                                runIdempotentToolCall(idempotencyStore, currentContext.sessionId, toolCall,
+                                    computeSignature = { toolCallSignature(toolCall) },
+                                    conflict = { ToolRunResult(toolError(toolCall, "同一工具调用 id 的参数与上次不同，已拒绝重跑。", TOOL_CALL_ARGUMENT_MISMATCH_CODE), true) }
+                                ) { if (lock == null) execute() else lock.withLock { execute() } }
+                            }
                         }
                     }
                 }.awaitAll()

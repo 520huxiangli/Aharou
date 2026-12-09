@@ -57,6 +57,9 @@ class ScheduledTaskExecutionService : Service() {
     @Inject
     lateinit var sessionUseCase: SessionUseCase
 
+    @Inject
+    lateinit var runRecorder: ScheduledTaskRunRecorder
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val executions = ScheduledTaskExecutions()
@@ -72,9 +75,17 @@ class ScheduledTaskExecutionService : Service() {
         val taskId = intent?.getStringExtra(EXTRA_TASK_ID)
         val taskName = intent?.getStringExtra(EXTRA_TASK_NAME) ?: taskId.orEmpty()
         val claimedAt = intent?.takeIf { it.hasExtra(EXTRA_CLAIMED_AT) }?.getLongExtra(EXTRA_CLAIMED_AT, 0L)
+        val runId = intent?.getStringExtra(EXTRA_RUN_ID)
+        val triggerType = intent?.getStringExtra(EXTRA_TRIGGER_TYPE)
+            ?: com.aharou.feature.agent.data.local.entity.ScheduledTaskEntity.TYPE_TIME
+        val firedAt = intent?.takeIf { it.hasExtra(EXTRA_FIRED_AT) }?.getLongExtra(EXTRA_FIRED_AT, 0L)
+            ?.takeIf { it > 0L } ?: claimedAt ?: System.currentTimeMillis()
         if (!startForegroundWithNotification(taskName)) {
             if (taskId != null) serviceScope.launch {
                 recordOutcome(taskId, taskName, claimedAt, ScheduledTaskOutcome.FAILED)
+                runRecorder.record(
+                    taskId, firedAt, ok = false, "前台服务启动失败", triggerType, id = runId ?: java.util.UUID.randomUUID().toString(),
+                )
             }
             return START_NOT_STICKY
         }
@@ -92,7 +103,7 @@ class ScheduledTaskExecutionService : Service() {
         val workspacePath = intent.getStringExtra(EXTRA_WORKSPACE_PATH)
         val targetSessionId = intent.getStringExtra(EXTRA_TARGET_SESSION_ID)
         val job = serviceScope.launch(start = CoroutineStart.LAZY) {
-            runTask(taskId, taskName, prompt, workspacePath, targetSessionId, claimedAt)
+            runTask(taskId, taskName, prompt, workspacePath, targetSessionId, claimedAt, runId, triggerType, firedAt)
         }
         executions.register(startId, job)
         job.invokeOnCompletion {
@@ -113,20 +124,27 @@ class ScheduledTaskExecutionService : Service() {
         workspacePath: String?,
         targetSessionId: String?,
         claimedAt: Long?,
+        runId: String?,
+        triggerType: String,
+        firedAt: Long,
     ) {
         var outcome = ScheduledTaskOutcome.FAILED
+        var sessionId: String? = null
+        var firstReply: String? = null
+        var failureReason: String? = null
         try {
             val existing = targetSessionId?.takeIf { it.isNotBlank() }?.let { sessionUseCase.getSessionById(it) }
             val effectiveRoot = existing?.workspacePath ?: workspacePath?.takeIf { it.isNotBlank() }
                 ?: throw IllegalStateException("Scheduled task has no session or workspace")
-            val sessionId = existing?.id ?: agentTurnRunner.ensureSession(effectiveRoot)
+            val effectiveSessionId = existing?.id ?: agentTurnRunner.ensureSession(effectiveRoot)
+            sessionId = effectiveSessionId
             val completion = AgentTurnCompletion()
             val result = coroutineScope {
                 val execution = launch {
                     try {
                         agentTurnRunner.run(
                             AgentTurnRequest(
-                                sessionId = sessionId,
+                                sessionId = effectiveSessionId,
                                 text = prompt,
                                 projectRoot = effectiveRoot,
                                 isAutoTrigger = true,
@@ -135,7 +153,11 @@ class ScheduledTaskExecutionService : Service() {
                             )
                         ).collect { event ->
                             completion.observe(event)
+                            if (firstReply == null && event is AgentEvent.AssistantText) {
+                                firstReply = event.content.takeIf { it.isNotBlank() }
+                            }
                             if (event is AgentEvent.Failed) {
+                                failureReason = event.error
                                 FileLogger.w(TAG, "自动化任务执行失败: $taskName - ${event.error}")
                             }
                         }
@@ -156,14 +178,35 @@ class ScheduledTaskExecutionService : Service() {
             }
         } catch (e: CancellationException) {
             outcome = ScheduledTaskOutcome.FAILED
+            failureReason = "已取消"
             FileLogger.i(TAG, "自动化任务已取消: $taskName")
             throw e
         } catch (e: Exception) {
+            failureReason = e.message
             FileLogger.e(TAG, "自动化任务服务执行异常: $taskName", e)
         } finally {
-            withContext(NonCancellable) { recordOutcome(taskId, taskName, claimedAt, outcome) }
+            withContext(NonCancellable) {
+                recordOutcome(taskId, taskName, claimedAt, outcome)
+                runRecorder.record(
+                    taskId = taskId,
+                    firedAt = firedAt,
+                    ok = outcome == ScheduledTaskOutcome.COMPLETED,
+                    summary = summaryOf(outcome, firstReply, failureReason),
+                    triggerType = triggerType,
+                    sessionId = sessionId,
+                    id = runId ?: java.util.UUID.randomUUID().toString(),
+                )
+            }
         }
     }
+
+    /** 成功取首条回复的前 [ScheduledTaskRunRecorder.SUMMARY_LIMIT] 字，失败给原因。 */
+    private fun summaryOf(outcome: String, firstReply: String?, failureReason: String?): String =
+        if (outcome == ScheduledTaskOutcome.COMPLETED) {
+            firstReply?.trim()?.replace('\n', ' ')?.takeIf { it.isNotEmpty() } ?: "已完成"
+        } else {
+            failureReason?.trim()?.takeIf { it.isNotEmpty() }?.let { "失败：$it" } ?: "执行失败"
+        }
 
     private suspend fun recordOutcome(taskId: String, taskName: String, claimedAt: Long?, outcome: String) {
         runCatching { scheduledTaskDao.recordOutcomeForRun(taskId, claimedAt, outcome, System.currentTimeMillis()) }
@@ -248,9 +291,23 @@ class ScheduledTaskExecutionService : Service() {
         const val EXTRA_WORKSPACE_PATH = "workspace_path"
         const val EXTRA_TARGET_SESSION_ID = "target_session_id"
         const val EXTRA_CLAIMED_AT = "claimed_at"
+        const val EXTRA_RUN_ID = "run_id"
+        const val EXTRA_TRIGGER_TYPE = "trigger_type"
+        const val EXTRA_FIRED_AT = "fired_at"
 
         /** Worker 投递失败时启动本服务；Android 8+ 必须走 startForegroundService。 */
-        fun start(context: Context, taskId: String, taskName: String, prompt: String, workspacePath: String?, targetSessionId: String?, claimedAt: Long? = null) {
+        fun start(
+            context: Context,
+            taskId: String,
+            taskName: String,
+            prompt: String,
+            workspacePath: String?,
+            targetSessionId: String?,
+            claimedAt: Long? = null,
+            runId: String? = null,
+            triggerType: String? = null,
+            firedAt: Long? = null,
+        ) {
             val intent = Intent(context, ScheduledTaskExecutionService::class.java).apply {
                 putExtra(EXTRA_TASK_ID, taskId)
                 putExtra(EXTRA_TASK_NAME, taskName)
@@ -258,6 +315,9 @@ class ScheduledTaskExecutionService : Service() {
                 putExtra(EXTRA_WORKSPACE_PATH, workspacePath)
                 putExtra(EXTRA_TARGET_SESSION_ID, targetSessionId)
                 if (claimedAt != null) putExtra(EXTRA_CLAIMED_AT, claimedAt)
+                if (runId != null) putExtra(EXTRA_RUN_ID, runId)
+                if (triggerType != null) putExtra(EXTRA_TRIGGER_TYPE, triggerType)
+                if (firedAt != null) putExtra(EXTRA_FIRED_AT, firedAt)
             }
             ContextCompat.startForegroundService(context, intent)
         }

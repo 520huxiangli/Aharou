@@ -14,6 +14,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.aharou.R
 import com.aharou.feature.onboarding.domain.OnboardingStep
+import com.aharou.feature.settings.domain.model.ProviderCredentialType
 import com.aharou.feature.onboarding.presentation.onboardingTarget
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.Eye
@@ -34,6 +35,8 @@ internal fun ProviderBasicGroup(
     apiKeyVisible: Boolean,
     onToggleApiKeyVisible: () -> Unit,
     multiKeyEnabled: Boolean,
+    credentialType: ProviderCredentialType,
+    oauthAccountLabel: String,
     baseUrl: String,
     onBaseUrlChange: (String) -> Unit,
     headers: List<Pair<String, String>>,
@@ -50,7 +53,17 @@ internal fun ProviderBasicGroup(
             value = name,
             onValueChange = onNameChange
         )
-        if (!multiKeyEnabled) {
+        if (credentialType == ProviderCredentialType.OAUTH) {
+            SettingsRow(
+                icon = null,
+                title = stringResource(R.string.provider_api_key),
+                subtitle = if (oauthAccountLabel.isBlank()) {
+                    stringResource(R.string.provider_oauth_sign_in)
+                } else {
+                    stringResource(R.string.provider_oauth_account_label, oauthAccountLabel)
+                }
+            )
+        } else if (!multiKeyEnabled) {
             ProviderTextFieldRow(
                 label = stringResource(R.string.provider_api_key),
                 value = apiKey,

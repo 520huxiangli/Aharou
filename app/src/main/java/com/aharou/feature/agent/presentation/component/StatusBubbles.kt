@@ -476,8 +476,9 @@ private const val TYPEWRITER_RATE_WINDOW_MS = 500L
 private const val TYPEWRITER_RENDER_INTERVAL_MS = 24L
 
 /**
- * 超长流式正文（超出 [STREAMING_RENDER_WINDOW_CHARS]）的打字机快照间隔：每个快照都要重解析
- * 整个末尾窗口，把间隔放到 ~16fps 换得主线程一半解析量；常规长度仍走 ~40fps 的 [TYPEWRITER_RENDER_INTERVAL_MS]。
+ * 超长流式正文（超出 [STREAMING_RENDER_WINDOW_CHARS]）的打字机快照间隔：这类正文不再解析
+ * Markdown，但每帧仍要排版末尾那一段，把间隔放到 ~16fps 也够用；常规长度仍走 ~40fps 的
+ * [TYPEWRITER_RENDER_INTERVAL_MS]。
  */
 private const val TYPEWRITER_RENDER_INTERVAL_LONG_MS = 64L
 
@@ -606,7 +607,7 @@ internal class TypewriterStreamingState(
  * 保证打字期间渲染持续可见增长），把 md 解析频率压在 ~10fps；text 突变（换会话 /
  * 新一轮 / 重试）时补全为当前全文，之后继续跟着 delta 打字。超长流式正文（超出
  * [STREAMING_RENDER_WINDOW_CHARS]）把快照间隔放到 [TYPEWRITER_RENDER_INTERVAL_LONG_MS]：
- * 这类文本每快照都要重解析整个末尾窗口，阅读节奏本来就慢，不值得为帧率持续烧主线程。
+ * 这类文本只画末尾一段纯文本（见 StreamingBubble），阅读节奏本来就慢，不值得为帧率持续烧主线程。
  *
  * 上游结束（[active] 变 false）**不再一帧补全**：剩余那一小段按 [typewriterDrainRate] 匀速
  * 打完（约 0.2 秒，硬上限 [TYPEWRITER_DRAIN_HARD_MS] 兜底），打完后再让落库消息完全接管——
@@ -740,8 +741,10 @@ internal fun rememberTypewriterStreamingText(
  * [rememberTypewriterStreamingText] 驱动，见 [AIChatPanel]），打字速度随模型吐字
  * 速度自适应，上游结束时自动补全为完整文本，与落库消息无缝接力。
  *
- * 只渲染末尾 [STREAMING_RENDER_WINDOW_CHARS]（[streamingTailWindow]）：本气泡关了缓存、
- * 也不进长文护栏，不自己截断的话每个快照都会在主线程全量预处理 + 整篇重解析。
+ * 只渲染末尾 [STREAMING_RENDER_WINDOW_CHARS]，且超出窗口后**按纯文本**画末尾
+ * [STREAMING_PLAIN_TAIL_CHARS]：本气泡关了缓存、也不进长文护栏，不自己截断的话每个快照都会
+ * 在主线程全量预处理 + 整篇重解析；超长时连解析都不做，开销与正文长度无关。
+ * 落库后的完整消息仍由普通助手气泡渲染 Markdown。
  */
 @Composable
 internal fun StreamingBubble(
@@ -749,22 +752,28 @@ internal fun StreamingBubble(
     cache: MarkdownRenderCache? = null
 ) {
     val truncated = text.length > STREAMING_RENDER_WINDOW_CHARS
-    val renderText = if (truncated) streamingTailWindow(text) else text
     Column(modifier = Modifier.fillMaxWidth()) {
         if (truncated) {
             Text(stringResource(R.string.agent_streaming_preview_notice), style = MaterialTheme.typography.bodySmall)
+            Text(
+                text = breakableText(streamingTailWindow(text, STREAMING_PLAIN_TAIL_CHARS)),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.fillMaxWidth()
+            )
+        } else {
+            MarkdownContent(
+                text = text,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.fillMaxWidth(),
+                cache = cache,
+                cacheEnabled = false,
+                // 必须 retainState：解析未完成的那几帧要沿用上一次解析好的排版，否则会回落到
+                // 纯文本兜底——纯文本与 Markdown 的行高、段落间距不同，而列表是贴底钉住的，
+                // 两态每帧交替就把整块内容顶上去又落下来（流式期间的上下抖动）。
+                retainState = true
+            )
         }
-        MarkdownContent(
-            text = renderText,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.fillMaxWidth(),
-            cache = cache,
-            cacheEnabled = false,
-            // 必须 retainState：解析未完成的那几帧要沿用上一次解析好的排版，否则会回落到
-            // 纯文本兜底——纯文本与 Markdown 的行高、段落间距不同，而列表是贴底钉住的，
-            // 两态每帧交替就把整块内容顶上去又落下来（流式期间的上下抖动）。
-            retainState = true
-        )
         Spacer(Modifier.height(Spacing.xs))
         TypingDots(color = MaterialTheme.colorScheme.primary, dotSize = 5.dp)
     }

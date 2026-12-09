@@ -1,5 +1,7 @@
 package com.aharou.feature.agent.domain.tool.file
 
+import com.aharou.feature.agent.domain.container.ContainerMountWriteGuard
+import com.aharou.feature.agent.domain.container.ContainerProfileResolver
 import com.aharou.feature.agent.domain.inbox.SharedInbox
 import com.aharou.feature.agent.domain.inbox.SharedInboxEvents
 import com.aharou.feature.agent.domain.model.AgentContext
@@ -22,7 +24,10 @@ import com.aharou.feature.agent.domain.tool.WorkspaceFileLock
 import com.aharou.feature.agent.domain.tool.staleFileMessage
 import com.aharou.core.util.FileLogger
 import com.aharou.core.util.LineDiff
+import com.aharou.feature.settings.data.repository.ExecutionMode
+import com.aharou.feature.settings.data.repository.ExecutionModeHolder
 import com.aharou.feature.workspace.domain.FileAccessProvider
+import com.aharou.feature.workspace.domain.PathHomeResolver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withTimeoutOrNull
@@ -260,7 +265,10 @@ class WriteFileTool @Inject constructor(
     private val inboxEvents: SharedInboxEvents,
     private val writeLease: SubAgentWriteLease,
     private val sessionUseCase: SessionUseCase,
-    private val eventBus: SubAgentEventBus
+    private val eventBus: SubAgentEventBus,
+    private val profileResolver: ContainerProfileResolver,
+    private val homeResolver: PathHomeResolver,
+    private val executionMode: ExecutionModeHolder
 ) : AgentTool() {
     override val name = "writeFile"
     override val description = "写入完整文件内容，文件不存在时自动创建（含父目录）。局部修改请用 editFile。"
@@ -300,6 +308,7 @@ class WriteFileTool @Inject constructor(
             FileLogger.w(TAG, "write_file 缺少 path 参数")
             return ToolResult.Error("路径参数缺失", "MISSING_PATH")
         }
+        readOnlyMountDenial(path, context.projectRoot)?.let { return it }
         val result = withWriteGuards(access, path, context.sessionId) {
             // 实时查租约：grant 可能在本轮中途追加过路径，而 context.writePaths 是轮首快照，
             // 读快照会让主会话的 grant 对正在跑的轮次不生效。未登记时退回快照（主会话为 null）。
@@ -311,6 +320,24 @@ class WriteFileTool @Inject constructor(
         }
         if (result is ToolResult.Success && SharedInbox.isInboxPath(path)) inboxEvents.notifyChanged()
         return result
+    }
+
+    /**
+     * 只读挂载判定：路径落在用户标了只读的额外绑定里时返回工具错误，其余一律放行。
+     *
+     * 判定自身失败（拿不到 profile、路径解析不了）也放行——这层是辅助保护，
+     * 不能因为它自己出错就挡住本来能写的文件。
+     */
+    private fun readOnlyMountDenial(path: String, projectRoot: String): ToolResult.Error? {
+        // 只读挂载是本地 proot 的概念：远程 SSH 下路径在服务器上，和本地绑定无关，不能拿本地的表去拦。
+        if (executionMode.currentMode() == ExecutionMode.REMOTE_SSH) return null
+        return runCatching {
+            ContainerMountWriteGuard.denialForPath(
+                path,
+                profileResolver.forWorkspace(projectRoot),
+                homeResolver.home()
+            )
+        }.getOrNull()?.let { ToolResult.Error(it.message, "READ_ONLY_MOUNT") }
     }
 
     /**

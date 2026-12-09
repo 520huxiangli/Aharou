@@ -766,25 +766,32 @@ class BrowserTabPool(
             picked ?: currentTabs.firstOrNull()
         }
 
-        if (tab != null) {
+        // [T-android-browser-wedged-tab] 页面已判死（渲染进程退出 / JS 截止时间耗尽）：销毁 WebView
+        // 并原地换一个新 tab，原 URL 能恢复就恢复，不能就空白页。
+        var resolved = tab
+        if (resolved != null && resolved.manager.isWedged) {
+            resolved = rebuildWedgedTab(resolved, currentTabs)
+        }
+
+        if (resolved != null) {
             // Re-acquiring a tab that was sitting in its post-action grace window
             // cancels the pending release — it's actively in use again now.
-            tab.inUseGraceJob?.cancel()
-            tab.inUseGraceJob = null
-            tab.inUse = true
-            tab.lastActivityDate = Date()
-            _selectedTabId.value = tab.id
+            resolved.inUseGraceJob?.cancel()
+            resolved.inUseGraceJob = null
+            resolved.inUse = true
+            resolved.lastActivityDate = Date()
+            _selectedTabId.value = resolved.id
             _tabs.value = currentTabs
         }
 
         // Apply the pending blank-page load from createTab() now that we're
         // in a suspend context. Must happen BEFORE returning so the agent's
         // first JS evaluation on this tab sees `document.body` populated.
-        if (tab != null && tab.needsInitialBlankPage) {
-            tab.needsInitialBlankPage = false
-            tab.manager.loadBlankPage()
+        if (resolved != null && resolved.needsInitialBlankPage) {
+            resolved.needsInitialBlankPage = false
+            resolved.manager.loadBlankPage()
         }
-        tab
+        resolved
     }
 
     private fun buildTabManager(webView: WebView): BrowserUseManager {
@@ -806,7 +813,7 @@ class BrowserTabPool(
         return manager
     }
 
-    private fun createTab(tabs: MutableList<Tab>, url: String? = null): Tab? {
+    internal fun createTab(tabs: MutableList<Tab>, url: String? = null): Tab? {
         if (tabs.size >= MAX_TABS) return null
 
         val id = nextTabId++
@@ -842,7 +849,7 @@ class BrowserTabPool(
      * renderer and the native peer; without this each closed tab kept a WebView
      * alive for the rest of the app's lifetime.
      */
-    private fun destroyTab(tab: Tab) {
+    internal fun destroyTab(tab: Tab) {
         tab.inUseGraceJob?.cancel()
         val webView = tab.manager.webView
         webView.stopLoading()

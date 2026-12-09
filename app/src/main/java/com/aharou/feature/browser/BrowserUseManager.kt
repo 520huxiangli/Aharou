@@ -11,12 +11,14 @@ import android.util.Log
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -458,6 +460,18 @@ class BrowserUseManager(
                 }
             }
 
+            override fun onRenderProcessGone(
+                view: WebView, detail: RenderProcessGoneDetail
+            ): Boolean {
+                // [T-android-browser-wedged-tab] 渲染进程没了，这个 WebView 再也回不来：置位后进行中的
+                // 求值立刻失败（不再白等 30s），池子下次取用时重建；返回 true，否则系统按崩溃杀掉本进程。
+                health.markWedged("渲染进程已退出（didCrash=${detail.didCrash()}）")
+                _isLoading.value = false
+                navigationDeferred?.complete(Unit)
+                navigationDeferred = null
+                return true
+            }
+
             override fun shouldInterceptRequest(
                 view: WebView, request: WebResourceRequest
             ): android.webkit.WebResourceResponse? {
@@ -582,7 +596,17 @@ class BrowserUseManager(
 
     // -- Execute Action --
 
-    suspend fun execute(input: BrowserActionInput): BrowserActionResult {
+    /** [T-android-browser-wedged-tab] 动作内各条路径都可能抛 [BrowserWedgedException]，在此统一翻成
+     *  可读错误；用户按停止（协程取消）原样透传，不当成失败。 */
+    suspend fun execute(input: BrowserActionInput): BrowserActionResult = try {
+        executeWithInput(input)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: BrowserWedgedException) {
+        BrowserActionResult.error(e.userMessage)
+    }
+
+    private suspend fun executeWithInput(input: BrowserActionInput): BrowserActionResult {
         val prevUrl = withContext(Dispatchers.Main) { webView.url }
         var result: BrowserActionResult = when (input.action) {
             BrowserAction.NAVIGATE -> navigate(input.url)
@@ -910,6 +934,12 @@ class BrowserUseManager(
                 Log.w(TAG, "captureWebViewBitmap 尺寸过大 ${w}x$h（${pixels / 1_000_000}MP），拒绝生成位图")
                 null
             } else {
+                // [T-android-browser-gpu-screenshot] 先交给真 GPU 合成一帧（WebGL / <video> 才截得到，
+                // 见 BrowserGpuCapture）；不适用或失败返回 null，照旧走下面的软件画布。实时预览仍走软件路径。
+                if (awaitVisual) {
+                    val gpu = BrowserGpuCapture.capture(webView, w, h, maxW, maxH)
+                    if (gpu != null) return@withContext gpu
+                }
                 val scale = if (maxW > 0 && maxH > 0) minOf(maxW.toFloat() / w, maxH.toFloat() / h, 1f) else 1f
                 val bitmap = Bitmap.createBitmap((w * scale).toInt().coerceAtLeast(1), (h * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
                 // [T-android-screenshot-stability] 切层/重绘会滞后一帧，等一次视觉状态提交再绘制。
@@ -1350,27 +1380,13 @@ class BrowserUseManager(
 
     // -- JS Evaluation Helpers --
 
-    private suspend fun evaluateJavascript(js: String): String = withContext(Dispatchers.Main) {
-        val deferred = CompletableDeferred<String>()
-        webView.evaluateJavascript(js) { result ->
-            // Android WebView returns JSON-encoded strings, so unquote
-            val unquoted = if (result != null && result.startsWith("\"") && result.endsWith("\"")) {
-                try {
-                    JSONObject("{\"v\":$result}").getString("v")
-                } catch (_: Exception) {
-                    result
-                }
-            } else {
-                result ?: "null"
-            }
-            deferred.complete(unquoted)
-        }
-        // 回调可能永远不回来（执行途中页面被 reload/导航、WebView 处于异常态），
-        // 而 click / get_text / scroll / find_elements 全走这里：没超时就会永久挂起，
-        // 调用方的 per-tab 锁与 inUse 也因 finally 不执行而一直占着。
-        // 同文件的 executeJS(30s) / awaitPromiseJs(60s) 都有超时，这里补齐。
-        withTimeoutOrNull(30_000L) { deferred.await() } ?: "null"
-    }
+    /** [T-android-browser-wedged-tab] 页面健康状态；[BrowserTabPool] 取用前据此决定是否重建。 */
+    private val health = BrowserTabHealth()
+    val isWedged: Boolean get() = health.isWedged
+    val wedgedReason: String? get() = health.wedgedReason
+
+    /** 带硬截止的 JS 求值：超时 / 渲染进程退出时抛 [BrowserWedgedException]，不再返回 "null" 冒充 null。 */
+    private suspend fun evaluateJavascript(js: String): String = health.evaluate(webView, js)
 
     private suspend fun evaluateAndReturn(js: String): BrowserActionResult {
         return try {
@@ -1385,8 +1401,10 @@ class BrowserUseManager(
             } else {
                 BrowserActionResult(text = raw)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            BrowserActionResult.error("JavaScript error: ${e.message}")
+            BrowserActionResult.error(jsErrorText(e))
         }
     }
 
@@ -1403,8 +1421,10 @@ class BrowserUseManager(
             } else {
                 BrowserActionResult(text = raw)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            BrowserActionResult.error("JavaScript error: ${e.message}")
+            BrowserActionResult.error(jsErrorText(e))
         }
     }
 

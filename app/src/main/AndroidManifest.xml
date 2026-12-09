@@ -157,6 +157,15 @@
                 <data android:scheme="file" />
                 <data android:mimeType="*/*" />
             </intent-filter>
+            <!-- 应用内深链 aharou://：只做只读导航（会话 / 设置 / 新建），不执行任何动作。
+                 用自定义 scheme 而非 https App Links，免得绑定域名、依赖 assetlinks 校验；
+                 必须与上面「打开方式」分开写 filter，多个 data 会合并成一个匹配条件。 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="aharou" />
+            </intent-filter>
             <!-- 长按桌面图标弹出的静态快捷方式（新建对话 / 开始语音通话）。 -->
             <meta-data
                 android:name="android.app.shortcuts"

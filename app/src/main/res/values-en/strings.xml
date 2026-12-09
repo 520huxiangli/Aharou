@@ -975,8 +975,6 @@
     <string name="chat_remove_attachment">Remove attachment</string>    <string name="chat_no_models_hint">No models available, add one in "AI Vendors"</string>
     <string name="chat_stop_long_press_hint">Stop (long press to force interrupt)</string>
     <string name="chat_send">Send</string>
-    <string name="chat_side_question_label">Side question</string>
-    <string name="chat_side_question_hint">Answered once, not added to later conversation context</string>
     <string name="chat_perm_single_use_desc">Contains command substitution/pipes/redirects, cannot be remembered, single-use only</string>
     <string name="chat_perm_always_tool_desc">"Always allow" will remember all calls of this tool for this project</string>
     <string name="chat_perm_always_prefix">"Always allow" will remember for this project:</string>
@@ -1056,6 +1054,16 @@
     <string name="chat_sampling_loop_stopped">The model was repeating the same content, so this reply was truncated and stopped</string>
     <string name="chat_compressing_context">Compressing context</string>
     <string name="chat_key_switched">Switched to key %1$d of %2$d</string>
+    <string name="chat_fallback_switched">Switched to %1$s</string>
+    <string name="chat_fallback_reverted">Backup %1$s didn\'t work, back to %2$s</string>
+    <string name="chat_fallback_dismiss">Dismiss</string>
+    <string name="chat_continue_hint">Last turn didn\'t finish</string>
+    <string name="chat_continue_interrupted">Continue</string>
+    <string name="chat_question_pending_banner">A question is waiting for your answer</string>
+    <string name="chat_question_pending_open">Answer</string>
+    <string name="chat_export_as_text">Export as text</string>
+    <string name="chat_export_as_json">Export as JSON</string>
+    <string name="chat_export_failed_reason">Export failed: %1$s</string>
     <string name="chat_retry_badge">%1$d/%2$d</string>
     <string name="chat_retry_badge_desc">Auto retry %1$d of %2$d</string>
     <string name="chat_retry_records_title">Retry attempts</string>
@@ -1064,7 +1072,6 @@
     <string name="slash_command_compress_desc">Manually compact this session context</string>
     <string name="slash_command_init_desc">Analyze the workspace codebase and generate or improve the AGENTS.md project rules</string>
     <string name="slash_command_usage_desc">View today and all-time call count, token usage and estimated cost</string>
-    <string name="slash_command_btw_desc">Side question: ask about this chat without pulling it into the main context</string>
     <string name="retry_error_rate_limit">Rate limit</string>
     <string name="retry_error_server_overloaded">Server overloaded</string>
     <string name="retry_error_server">Server error</string>
@@ -2438,6 +2445,16 @@
     <string name="chat_fork_title">Branch of %1$s</string>
     <string name="chat_action_delete">Delete Message</string>
     <string name="chat_action_regenerate">Regenerate</string>
+    <string name="chat_action_share_image">Share as image</string>
+    <string name="chat_share_image_chooser">Share chat image</string>
+    <string name="chat_share_image_failed">Couldn\'t create the image. Please try again.</string>
+    <string name="chat_share_image_truncated">The chat is too long, so the image only includes the beginning</string>
+    <string name="chat_share_image_footer">Generated with Aharou</string>
+    <string name="chat_sessions_section_today">Today</string>
+    <string name="chat_sessions_section_yesterday">Yesterday</string>
+    <string name="chat_sessions_section_this_week">This week</string>
+    <string name="chat_sessions_section_this_month">This month</string>
+    <string name="chat_sessions_section_earlier">Earlier</string>
     <string name="chat_retry_action">Retry</string>
     <string name="chat_variant_previous">Previous version</string>
     <string name="chat_variant_next">Next version</string>
@@ -4200,4 +4217,38 @@
     <string name="settings_sftp_channel_limit_desc">Concurrent SFTP operations per connection; higher is faster, lower uses fewer server session slots</string>
     <string name="settings_sftp_channel_limit_value">%1$d</string>
     <string name="settings_sftp_channel_limit_input_hint">1-20</string>
+
+    <!-- Provider OAuth sign-in -->
+    <string name="provider_oauth_sign_in">Sign in</string>
+    <string name="provider_oauth_sign_out">Sign out</string>
+    <string name="provider_oauth_reauth_required">Sign in again</string>
+    <string name="provider_oauth_account_label">Account: %1$s</string>
+    <string name="provider_oauth_client_secret">OAuth client secret</string>
+    <string name="provider_oauth_client_secret_hint">Some providers (Google-based ones) require your own client secret. Create an OAuth client in the provider\'s console and paste the secret here.</string>
+    <string name="provider_oauth_login_failed">Sign-in failed: %1$s</string>
+    <string name="provider_oauth_port_busy">The local callback port is in use. Try again or close the app holding it.</string>
+    <string name="provider_oauth_cancelled">Sign-in cancelled</string>
+    <!-- Scheduled task run history -->
+    <string name="scheduled_runs_title">Run history</string>
+    <string name="scheduled_runs_empty">No runs yet</string>
+    <string name="scheduled_run_success">Succeeded</string>
+    <string name="scheduled_run_failed">Failed</string>
+    <string name="scheduled_run_skipped">Skipped</string>
+    <!-- Voice correction -->
+    <string name="voice_correction_title">Voice correction</string>
+    <string name="voice_correction_enabled">Correct recognition errors</string>
+    <string name="voice_correction_auto_apply">Apply corrections automatically</string>
+    <string name="voice_correction_learning">Learn from my edits</string>
+    <!-- Backup history -->
+    <string name="backup_history_title">Backup history</string>
+    <string name="backup_history_empty">No backups yet</string>
+    <string name="backup_history_partial">Partially failed</string>
+    <!-- Multi-select message share -->
+    <string name="chat_share_select_title">Select messages to share</string>
+    <string name="chat_share_select_count">%1$d selected</string>
+    <string name="chat_share_select_confirm">Share</string>
+    <string name="chat_share_select_hint">Pick the messages to send together</string>
+    <string name="chat_role_user">You</string>
+    <string name="chat_role_assistant">Assistant</string>
+    <string name="chat_role_tool">Tool</string>
 </resources>

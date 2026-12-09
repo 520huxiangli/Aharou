@@ -53,7 +53,9 @@ fun ChatSessionRow(
     trailing: (@Composable () -> Unit)? = null,
     selectionMode: Boolean = false,
     checked: Boolean = false,
-    onCheckedChange: ((Boolean) -> Unit)? = null
+    onCheckedChange: ((Boolean) -> Unit)? = null,
+    /** 有未读新消息：标题后面一个小圆点。正在看的会话不算未读，由调用方判定。 */
+    unread: Boolean = false
 ) {
     Row(
         modifier = Modifier
@@ -112,6 +114,15 @@ fun ChatSessionRow(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
+        if (unread) {
+            Box(
+                modifier = Modifier
+                    .padding(start = Spacing.sm)
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary)
+            )
+        }
         trailing?.invoke()
     }
 }

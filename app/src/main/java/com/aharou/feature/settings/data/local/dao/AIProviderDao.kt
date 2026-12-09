@@ -49,4 +49,11 @@ interface AIProviderDao {
 
     @Query("UPDATE ai_providers SET isEnabled = :isEnabled WHERE id IN (:ids)")
     suspend fun setProvidersEnabled(ids: List<String>, isEnabled: Boolean)
+
+    /** 只写 OAuth 三列，避免整行 REPLACE 覆盖并发修改的其它字段。 */
+    @Query(
+        "UPDATE ai_providers SET credential_type = :credentialType, " +
+            "oauth_credentials_cipher = :cipher, oauth_account_label = :accountLabel WHERE id = :id"
+    )
+    suspend fun updateOAuthCredential(id: String, credentialType: String, cipher: String, accountLabel: String)
 }

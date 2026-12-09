@@ -1,0 +1,47 @@
+#!/bin/sh
+# aharou-notify：向 Android 通知栏发一条通知。
+#
+# 用法：aharou-notify "标题" "正文"
+#       aharou-notify "标题"          # 只发标题
+set -u
+
+DIR="${HOME:-/root}/.aharou/cli"
+mkdir -p "$DIR" 2>/dev/null
+
+id="$$-$(date +%s)-$(od -An -N2 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+REQ="$DIR/cli-req-$id"
+PAYLOAD="$REQ.payload"
+RESP="$DIR/cli-resp-$id"
+
+# 标题会作为请求文件的 KV 行，必须压成一行；正文走 payload，多行原样保留。
+title=$(printf '%s' "${1:-}" | tr '\n\r' '  ')
+if [ "$#" -gt 1 ]; then
+    shift
+    printf '%s' "$*" > "$PAYLOAD"
+fi
+
+printf 'cmd=notification_send\ntitle=%s\n' "$title" > "$REQ" || {
+    echo "无法写入请求文件：$REQ（宿主侧 Aharou 是否已启动过？）" >&2
+    exit 1
+}
+
+i=0
+while [ ! -f "$RESP" ]; do
+    i=$((i + 1))
+    if [ "$i" -gt 40 ]; then
+        rm -f "$REQ" "$PAYLOAD"
+        echo "宿主没有响应（已等待 20 秒）：请确认 Aharou 正在运行" >&2
+        exit 2
+    fi
+    sleep 0.5
+done
+
+status=$(sed -n 's/^status=//p' "$RESP" | head -n 1)
+message=$(sed -n 's/^message=//p' "$RESP" | head -n 1)
+rm -f "$REQ" "$PAYLOAD" "$RESP" "$RESP.payload"
+
+if [ "$status" = "ok" ]; then
+    exit 0
+fi
+echo "${message:-宿主返回错误}" >&2
+exit 3

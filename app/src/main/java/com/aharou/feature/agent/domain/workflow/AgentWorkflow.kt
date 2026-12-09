@@ -109,6 +109,31 @@ sealed class AgentEvent {
     data class KeySwitched(val newIndex: Int, val total: Int) : AgentEvent()
 
     /**
+     * 跨供应商回退已发生或已撤销（只在本轮零输出时触发，触发条件与回退策略未变）。
+     *
+     * 只用于让用户看得出「模型换家」：不落库，消费方可直接忽略。
+     *
+     * [Outcome.SWITCHED]：从 [fromName] 切到了备用 [toName]，[reason] / [reasonCode] 是触发原因。
+     * [Outcome.REVERTED]：备用 [fromName] 自己也失败、已撤销覆盖回到 [toName]，[failure] 是备用没接上的原因。
+     */
+    data class ProviderFallback(
+        val fromName: String,
+        val toName: String,
+        /** 人类可读原因（含原始错误摘要）。 */
+        val reason: String,
+        /** 结构化原因：`quota_exhausted` / `key_unusable`。 */
+        val reasonCode: String,
+        val fromProviderId: String = "",
+        val toProviderId: String = "",
+        val toModel: String = "",
+        val outcome: Outcome = Outcome.SWITCHED,
+        /** 仅 [Outcome.REVERTED]：备用供应商没接上的原始错误。 */
+        val failure: String? = null
+    ) : AgentEvent() {
+        enum class Outcome { SWITCHED, REVERTED }
+    }
+
+    /**
      * 采样循环检测命中：模型在反复输出同一段内容（[inReasoning] 表示命中在思考还是正文），
      * 已截断到首次出现处并中止本次流式。UI 据此落一条提示记录，免得内容无声断在半截。
      */

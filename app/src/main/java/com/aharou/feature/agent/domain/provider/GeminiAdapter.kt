@@ -30,6 +30,9 @@ class GeminiAdapter @Inject constructor(
 ) : AIProvider {
 
     override var apiKey = ""
+    override var credentialMode: CredentialMode = CredentialMode.API_KEY
+    override var oauthTokenProvider: (suspend (Boolean) -> String)? = null
+    override var oauthHeaderProvider: (suspend () -> Map<String, String>)? = null
     override var keyEntry: ProviderKey? = null
     override var keySwitcher: (suspend (Throwable, String, Set<String>) -> KeySwitchOutcome?)? = null
     override var baseUrl = "https://generativelanguage.googleapis.com/"
@@ -56,6 +59,14 @@ class GeminiAdapter @Inject constructor(
 
     private fun extraHeaders(): Map<String, String> =
         resolveCustomHeaders(customHeaders, logSessionId, apiKey)
+
+    /** OAuth 登录走 `Authorization: Bearer`，与 x-goog-api-key 互斥。 */
+    private suspend fun authParams(): Pair<String?, String?> {
+        val token = oauthAccessToken()
+        return if (token != null) null to "Bearer $token" else apiKey.takeIf { it.isNotBlank() } to null
+    }
+
+    private suspend fun requestHeaders(): Map<String, String> = extraHeaders() + oauthExtraHeaders()
 
     /**
      * Interactions API 的目标端点。与 generateContent 的两点不同：
@@ -113,7 +124,16 @@ class GeminiAdapter @Inject constructor(
                 maxRetries = maxNetworkRetries,
                 onKeyFailure = { e, _ -> switchKeyOnFailure(e, triedKeys) != null }
             ) {
-                api.generateContent(url = resolveGenerateContentUrl(stream = false), apiKey = apiKey.takeIf { it.isNotBlank() }, extraHeaders = extraHeaders(), request = request)
+                withOAuthRefreshRetry {
+                    val (key, bearer) = authParams()
+                    api.generateContent(
+                        url = resolveGenerateContentUrl(stream = false),
+                        apiKey = key,
+                        authorization = bearer,
+                        extraHeaders = requestHeaders(),
+                        request = request
+                    )
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -242,7 +262,18 @@ class GeminiAdapter @Inject constructor(
                 var streamOutputTokens = 0
                 var streamCachedInputTokens = 0
 
-                val body = firstContent.awaitBody(api.streamGenerateContent(url = resolveGenerateContentUrl(stream = true), apiKey = apiKey.takeIf { it.isNotBlank() }, extraHeaders = extraHeaders(), request = request))
+                val body = withOAuthRefreshRetry {
+                    val (key, bearer) = authParams()
+                    firstContent.awaitBody(
+                        api.streamGenerateContent(
+                            url = resolveGenerateContentUrl(stream = true),
+                            apiKey = key,
+                            authorization = bearer,
+                            extraHeaders = requestHeaders(),
+                            request = request
+                        )
+                    )
+                }
 
                 body.use { rb ->
                     firstContent.attach { rb.close() }
@@ -440,7 +471,16 @@ class GeminiAdapter @Inject constructor(
                 maxRetries = maxNetworkRetries,
                 onKeyFailure = { e, _ -> switchKeyOnFailure(e, triedKeys) != null }
             ) {
-                api.createInteraction(url = resolveInteractionsUrl(stream = false), apiKey = apiKey.takeIf { it.isNotBlank() }, extraHeaders = extraHeaders(), request = request)
+                withOAuthRefreshRetry {
+                    val (key, bearer) = authParams()
+                    api.createInteraction(
+                        url = resolveInteractionsUrl(stream = false),
+                        apiKey = key,
+                        authorization = bearer,
+                        extraHeaders = requestHeaders(),
+                        request = request
+                    )
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -505,12 +545,18 @@ class GeminiAdapter @Inject constructor(
                     val acc = GeminiInteractionsStreamAccumulator()
                     val argProgress = ToolArgProgressSampler()
 
-                    val body = firstContent.awaitBody(api.streamInteraction(
-                        url = resolveInteractionsUrl(stream = true),
-                        apiKey = apiKey.takeIf { it.isNotBlank() },
-                        extraHeaders = extraHeaders(),
-                        request = request
-                    ))
+                    val body = withOAuthRefreshRetry {
+                        val (key, bearer) = authParams()
+                        firstContent.awaitBody(
+                            api.streamInteraction(
+                                url = resolveInteractionsUrl(stream = true),
+                                apiKey = key,
+                                authorization = bearer,
+                                extraHeaders = requestHeaders(),
+                                request = request
+                            )
+                        )
+                    }
 
                     body.use { rb ->
                         firstContent.attach { rb.close() }
@@ -731,10 +777,10 @@ class GeminiAdapter @Inject constructor(
         }.getOrNull()
     }
 
-    /** 思考强度 → Gemini thinkingConfig。模型名含 gemini-3 用 thinkingLevel，否则用 thinkingBudget（2.5 系）。显式带上 includeThoughts 以返回思考内容。 */
+    /** 思考强度 → Gemini thinkingConfig。Gemini 3 及以后世代用 thinkingLevel，2.5 系及更早用 thinkingBudget。显式带上 includeThoughts 以返回思考内容。 */
     private fun buildThinkingConfig(reasoningEffort: String?): Map<String, Any>? {
         if (reasoningEffort == null) return null
-        return if (model.contains("gemini-3")) {
+        return if (THINKING_LEVEL_MODEL.containsMatchIn(model)) {
             // thinkingLevel 仅支持 minimal/low/medium/high；none 跳过（不发 thinking），xhigh/max 归一到 high
             val level = when (reasoningEffort) {
                 "none" -> return null
@@ -852,6 +898,14 @@ class GeminiAdapter @Inject constructor(
         )
     }
 }
+
+/**
+ * Gemini 3 及以后世代（含 gemini-4）：思考参数走 thinkingLevel；2.5 系及更早用 thinkingBudget。
+ * Gemini 4 上发 thinkingBudget 会被官方直连/Vertex 拒（400 INVALID_ARGUMENT），
+ * 消费端 Gemini API 虽会映射但只给警告，统一按世代走 thinkingLevel 最稳。
+ * 两位数世代（gemini-10 起）也要覆盖，不能写成只认单个数字。
+ */
+private val THINKING_LEVEL_MODEL = Regex("""gemini-(?:[3-9]|[1-9][0-9])(?:[.-]|$)""")
 
 /**
  * 递归剔除 Gemini 不接受的 JSON Schema 字段。

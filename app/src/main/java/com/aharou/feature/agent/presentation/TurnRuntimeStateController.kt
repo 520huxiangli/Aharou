@@ -196,6 +196,30 @@ class TurnRuntimeStateController @Inject constructor() {
         _keySwitchStates.value = if (state == null) _keySwitchStates.value - sessionId else _keySwitchStates.value + (sessionId to state)
     }
 
+    // ── 供应商回退提示 ──
+
+    private val _fallbackNotices = MutableStateFlow<Map<String, ProviderFallbackNotice?>>(emptyMap())
+
+    /** 会话当前的回退提示；null 表示无提示（未发生过回退或已被用户关掉）。 */
+    fun fallbackNotice(sessionIds: Flow<String?>, scope: CoroutineScope): StateFlow<ProviderFallbackNotice?> = sessionIds
+        .flatMapLatest { id ->
+            if (id == null) flowOf(null) else _fallbackNotices.map { it[id] }
+        }
+        .stateIn(scope, SharingStarted.Eagerly, null)
+
+    fun reportProviderFallback(sessionId: String, event: AgentEvent.ProviderFallback) {
+        _fallbackNotices.value = _fallbackNotices.value + (sessionId to ProviderFallbackNotice(
+            fromName = event.fromName,
+            toName = event.toName,
+            reverted = event.outcome == AgentEvent.ProviderFallback.Outcome.REVERTED,
+            failure = event.failure
+        ))
+    }
+
+    fun dismissFallbackNotice(sessionId: String) {
+        _fallbackNotices.value = _fallbackNotices.value - sessionId
+    }
+
     // ── 思考块展开态 ──
 
     /**

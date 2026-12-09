@@ -55,8 +55,10 @@ import compose.icons.FeatherIcons
 import compose.icons.feathericons.CheckSquare
 import compose.icons.feathericons.ChevronDown
 import compose.icons.feathericons.ChevronRight
+import compose.icons.feathericons.Code
 import compose.icons.feathericons.Download
 import compose.icons.feathericons.Edit2
+import compose.icons.feathericons.FileText
 import compose.icons.feathericons.Folder
 import compose.icons.feathericons.Trash2
 
@@ -182,7 +184,10 @@ internal fun SessionActionSheet(
     onExport: () -> Unit,
     onBatchSelect: () -> Unit,
     onDelete: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    /** 导出为纯文本 / JSON 并系统分享；不传时菜单不显示这两项。 */
+    onExportText: (() -> Unit)? = null,
+    onExportJson: (() -> Unit)? = null
 ) {
     val sheetState = rememberModalBottomSheetState()
     AdaptiveModalBottomSheet(
@@ -232,6 +237,28 @@ internal fun SessionActionSheet(
                     onExport()
                 }
             )
+            if (onExportText != null) {
+                SheetActionRow(
+                    icon = FeatherIcons.FileText,
+                    label = stringResource(R.string.chat_export_as_text),
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    onClick = {
+                        onDismiss()
+                        onExportText()
+                    }
+                )
+            }
+            if (onExportJson != null) {
+                SheetActionRow(
+                    icon = FeatherIcons.Code,
+                    label = stringResource(R.string.chat_export_as_json),
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    onClick = {
+                        onDismiss()
+                        onExportJson()
+                    }
+                )
+            }
             SheetActionRow(
                 icon = FeatherIcons.CheckSquare,
                 label = stringResource(R.string.chat_batch_select),

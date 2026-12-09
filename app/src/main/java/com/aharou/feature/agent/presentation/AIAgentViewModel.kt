@@ -96,7 +96,6 @@ import com.aharou.feature.agent.domain.command.SlashCommandRegistry
 import com.aharou.feature.agent.domain.command.SlashCommandRegistry.ResolvedCommand
 import com.aharou.feature.agent.domain.skill.Skill
 import com.aharou.feature.agent.presentation.AgentAttachment
-import com.aharou.feature.agent.domain.sidequestion.SideQuestionRunner
 import com.aharou.feature.agent.presentation.component.PendingUploadAttachment
 import com.aharou.feature.agent.presentation.component.decodeAttachmentJson
 import com.aharou.feature.agent.presentation.component.PastedText
@@ -188,7 +187,6 @@ class AIAgentViewModel @Inject constructor(
     private val agentDefinitionRepository: AgentDefinitionRepository,
     private val agentTurnRunner: AgentTurnRunner,
     private val ruleFileRepository: com.aharou.feature.agent.domain.rule.RuleFileRepository,
-    private val sideQuestionRunner: SideQuestionRunner,
     private val turnEndBridge: AgentTurnEndBridge,
     private val sessionPanels: SessionPanelController,
     private val composer: ComposerStateController,
@@ -201,6 +199,7 @@ class AIAgentViewModel @Inject constructor(
     private val stopController: SessionStopController,
     private val messageRouter: AgentMessageRouter,
     private val turnHandlers: TurnEventHandlers,
+    private val chatRecovery: ChatRecoveryController,
     private val scheduledTaskDao: ScheduledTaskDao,
     val fileAccess: FileAccessProvider,
     private val fileChangeHub: FileChangeHub,
@@ -565,6 +564,9 @@ class AIAgentViewModel @Inject constructor(
     /** 思考过程耗时（毫秒）：key = 助手消息 id。记录流式思考的实际耗时，供落库后的卡片展示一位小数秒数。 */
     val reasoningDurations = runRegistry.reasoningDurations
 
+    /** 单次工具耗时（毫秒）：key = 工具消息 id，本次进程内有效（见 [SessionRunRegistry.toolDurations]）。 */
+    val toolDurations = runRegistry.toolDurations
+
     fun loadMoreMessages() {
         val sid = _currentSessionId.value ?: return
         val state = messagesState.value
@@ -784,49 +786,6 @@ class AIAgentViewModel @Inject constructor(
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ChatMessagesState(null, emptyList(), loaded = false))
 
-    /**
-     * 变体选择：同一 [AgentMessageEntity.variantGroupId] 的多个版本只渲染选中的那一个，
-     * 其余整组留在库里（供 ‹ n/N › 左右切换）不占时间线。
-     *
-     * 渲染位置取该组在时间线上的**最后一条**：重新生成后新版本追加在末尾，故选中任一版本都落在
-     * 同一条用户消息之后——否则切回旧版本会把它渲染到用户消息前面。
-     */
-    private fun applyVariantSelection(
-        entities: List<AgentMessageEntity>,
-        selections: Map<String, Int>
-    ): List<AgentUIMessage> {
-        if (entities.none { it.variantGroupId != null }) return entities.map { it.toUIMessage() }
-        val groupIndices = HashMap<String, List<Int>>()
-        val groupLastPosition = HashMap<String, Int>()
-        entities.forEachIndexed { index, entity ->
-            val group = entity.variantGroupId ?: return@forEachIndexed
-            groupLastPosition[group] = index
-            val indices = groupIndices[group]
-            groupIndices[group] = when {
-                indices == null -> listOf(entity.variantIndex)
-                entity.variantIndex in indices -> indices
-                else -> (indices + entity.variantIndex).sorted()
-            }
-        }
-        val result = ArrayList<AgentUIMessage>(entities.size)
-        val emitted = HashSet<String>()
-        entities.forEachIndexed { index, entity ->
-            val group = entity.variantGroupId
-            if (group == null) {
-                result += entity.toUIMessage()
-                return@forEachIndexed
-            }
-            if (group in emitted || groupLastPosition[group] != index) return@forEachIndexed
-            emitted += group
-            val indices = groupIndices[group].orEmpty().ifEmpty { listOf(0) }
-            val position = (selections[group] ?: (indices.size - 1)).coerceIn(0, indices.size - 1)
-            entities.asSequence()
-                .filter { it.variantGroupId == group && it.variantIndex == indices[position] }
-                .forEach { result += it.toUIMessage().copy(variantIndex = position, variantCount = indices.size) }
-        }
-        return result
-    }
-
     val runningTool: StateFlow<List<RunningToolOutput>> =
         turnRuntime.runningTool(_currentSessionId, viewModelScope)
 
@@ -893,6 +852,14 @@ class AIAgentViewModel @Inject constructor(
 
     /** 按 sessionId 维护的多 Key 切换提示；重新出内容或本轮结束时置 null。 */
     val keySwitchState: StateFlow<KeySwitchState?> = turnRuntime.keySwitchState(_currentSessionId, viewModelScope)
+
+    /** 跨供应商回退的提示（「已切换到 X」/「备用没接上，已回到 X」）；用户关掉或下一轮覆盖前一直显示。 */
+    val fallbackNotice: StateFlow<ProviderFallbackNotice?> = turnRuntime.fallbackNotice(_currentSessionId, viewModelScope)
+
+    fun dismissFallbackNotice() = _currentSessionId.value?.let { turnRuntime.dismissFallbackNotice(it) }
+
+    /** 尾部断在哪一形状（非空即展示「继续」入口）；流式中、有提问待答时为 null。 */
+    val resumableTail: StateFlow<ResumableTail?> = chatRecovery.resumableTail(_currentSessionId, agentState, askUserQuestionManager.pendingQuestion, viewModelScope)
 
     private fun setKeySwitchState(sessionId: String, state: KeySwitchState?) =
         turnRuntime.setKeySwitchState(sessionId, state)
@@ -1370,6 +1337,18 @@ class AIAgentViewModel @Inject constructor(
         }
     }
 
+    /**
+     * 尾部中断后的「继续」：发一条普通用户消息触发下一轮，与手打发送完全同一条链路；
+     * 界面看到的文案是「继续」，真正给模型的是重发的用户问题或继续提醒（[ChatRecoveryController.continueModelRequest]）。
+     */
+    fun continueInterrupted(tail: ResumableTail) {
+        val sid = _currentSessionId.value ?: return
+        enqueueAgentRequest(context.getString(R.string.chat_continue_interrupted), modelRequest = chatRecovery.continueModelRequest(tail), projectRoot = currentSessionState.value?.workspacePath.orEmpty(), targetSessionId = sid)
+    }
+
+    /** 导出单个会话为文本/JSON 并交系统分享；不碰备份（备份走抽屉里的导出）。 */
+    fun exportSession(sessionId: String, format: com.aharou.feature.agent.domain.export.ExportFormat) = viewModelScope.launch { chatRecovery.exportAndShare(context, sessionId, format) }
+
     /** 从当前会话队列移除指定条目（队列面板删除按钮）。 */
     fun removeQueuedRequest(id: String) {
         _currentSessionId.value?.let { sessionQueue.remove(it, id) }
@@ -1633,11 +1612,10 @@ class AIAgentViewModel @Inject constructor(
                     is AgentEvent.ToolCallProgress -> turnHandlers.handleToolCallProgress(turnScope, event)
                     is AgentEvent.ToolCallFinished -> turnHandlers.handleToolCallFinished(turnScope, event)
                     is AgentEvent.Failed -> turnHandlers.handleFailed(turnScope, event)
+                    is AgentEvent.ProviderFallback -> turnRuntime.reportProviderFallback(sessionId, event)
                     AgentEvent.Completed -> turnHandlers.handleCompleted(turnScope, runRegistry.executionScope)
-                    is AgentEvent.ModeChanged -> {
-                        // 模式切换事件：PlanApprovalManager 已在 workflow 层面挂起等待用户批准
-                        // 这里只更新 streamingText 显示
-                    }
+                    // 模式切换：PlanApprovalManager 已在 workflow 层挂起等待批准，界面无需额外动作。
+                    is AgentEvent.ModeChanged -> Unit
                 }
             }
 
@@ -2315,11 +2293,6 @@ class AIAgentViewModel @Inject constructor(
             it.role == MessageRole.USER.name && !it.isCompactionMarker && !it.isContextSummary &&
                 !it.content.startsWith(BACKGROUND_NOTIFICATION_PREFIX)
         }
-
-    override fun askSideQuestion(question: String) {
-        val sid = _currentSessionId.value ?: return
-        viewModelScope.launch { if (question.isNotBlank()) sideQuestionRunner.ask(sid, question) }
-    }
 
     /** 中断当前轮并清掉运行态（重试 / 重新生成前调用），与回退流程同款收尾。 */
     private suspend fun cancelRunningTurn(sessionId: String) {

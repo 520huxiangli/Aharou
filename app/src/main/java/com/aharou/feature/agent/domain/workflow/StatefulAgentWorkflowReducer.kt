@@ -64,9 +64,17 @@ internal fun StatefulAgentWorkflow.reduce(
                     action.response.reasoning.isNullOrBlank() &&
                     action.response.images.isEmpty()
                 ) {
-                    // 空响应（无正文、无思考、无图）：静默收尾会让用户只看到一张空白气泡，
-                    // 与「模型真的答完了」无法区分；交给 UI 按 errorCode 展示原因并允许重试。
-                    newState = newState.copy(isFinished = true, error = "", errorCode = "empty_response")
+                    if (emptyTurnNudgeAlreadyFired(state.messages)) {
+                        // 已经自动恢复过一次仍然空：静默收尾会让用户只看到一张空白气泡，
+                        // 与「模型真的答完了」无法区分；交给 UI 按 errorCode 展示原因并允许重试。
+                        newState = newState.copy(isFinished = true, error = "", errorCode = "empty_response")
+                    } else {
+                        // 第一次空响应：不产出空 assistant 行，丢掉它、塞一句一次性提醒，再调一次模型。
+                        val reminder = AgentMessage.UserMessage(content = EMPTY_TURN_NUDGE)
+                        newState = newState.copy(messages = state.messages + reminder)
+                        effects.add(AgentSideEffect.CallLlm)
+                        FileLogger.i(StatefulAgentWorkflow.TAG, "空响应恢复：塞回一次提醒，再试一轮")
+                    }
                 } else if (!turnEndNudge.isNullOrBlank() && !nudgedAlready(newState.messages, turnEndNudge)) {
                     // 提醒只塞一次（nudgedAlready 挡住重复）：塞过之后模型仍选择收尾就放行，不死循环。
                     newState = newState.copy(messages = newState.messages + AgentMessage.UserMessage(content = turnEndNudge))
@@ -237,6 +245,22 @@ internal fun toolLoopCircuitBreakText(toolName: String, repeatCount: Int): Strin
 
 /** 孤儿工具调用的结果占位文案。 */
 internal const val ORPHAN_TOOL_RESULT_TEXT = "(无结果：App 在这条调用完成前重启了)"
+
+/**
+ * 空响应自我恢复用的提醒文案（模型面向文本，英文；不落库、只在内存历史里追加一次）。
+ *
+ * 尾部天然带一次限制：[emptyTurnNudgeAlreadyFired] 看到它已经是最后一条就不再恢复，
+ * 所以同一次回复里最多自动恢复一轮，不会无限重试。
+ */
+internal const val EMPTY_TURN_NUDGE =
+    "<system-reminder>The previous response was empty. You MUST continue: if the last message was a " +
+        "completed sub-agent result or a notice, acknowledge it and take the next step or give the user a " +
+        "final answer; if more work is needed, respond with the next tool call(s). Do not return an empty " +
+        "response.</system-reminder>"
+
+/** 上一轮是否就是因为空响应恢复塞回的那句提醒（已经是最后一条 → 不能再恢复一次）。 */
+private fun emptyTurnNudgeAlreadyFired(messages: List<AgentMessage>): Boolean =
+    (messages.lastOrNull() as? AgentMessage.UserMessage)?.content == EMPTY_TURN_NUDGE
 
 /**
  * 卡死探测：最近 [STUCK_WINDOW] 条 assistant 消息（文本 + 工具调用整体）完全相同即判定卡死。

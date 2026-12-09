@@ -11,6 +11,7 @@ import com.aharou.R
 import com.aharou.core.datastore.preferencesCorruptionHandler
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.container.CommandResult
+import com.aharou.feature.agent.domain.container.ContainerDnsCustom
 import com.aharou.feature.agent.domain.container.LinuxContainerEngine
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -39,11 +40,14 @@ enum class ContainerMirrorMode {
     CHINA
 }
 
-/** 容器 DNS：跟随手机当前网络，或两套固定公共 DNS。 */
+/** 容器 DNS：跟随手机当前网络、两套固定公共 DNS，或用户自己填的地址。 */
 enum class ContainerDnsMode {
     SYSTEM,
     CLOUDFLARE_GOOGLE,
-    ALI_DNSPOD
+    ALI_DNSPOD,
+
+    /** 用户填的地址列表（多行 / 空格 / 逗号均可）：非法项丢弃，一条合法地址都没有时回退到阿里 + DNSPod。 */
+    CUSTOM
 }
 
 /** 正在执行的动作。UI 据此只在被点的那一行转圈，而不是整页禁用。 */
@@ -66,6 +70,8 @@ data class ContainerSourcesUiState(
     /** 上次实际选中的镜像站主机名，仅用于副标题展示（为空说明还没换过或已切回官方）。 */
     val mirrorHost: String = "",
     val dns: ContainerDnsMode = ContainerDnsMode.ALI_DNSPOD,
+    /** 自定义档位下用户填的地址原文（已规范成一行一个）；其它档位不使用。 */
+    val dnsCustom: String = "",
     val busy: ContainerSourcesBusy? = null,
     val message: String? = null,
     val messageIsError: Boolean = false,
@@ -76,7 +82,8 @@ data class ContainerSourcesUiState(
 data class ContainerSourcesSettings(
     val mirror: ContainerMirrorMode = ContainerMirrorMode.CHINA,
     val mirrorHost: String = "",
-    val dns: ContainerDnsMode = ContainerDnsMode.ALI_DNSPOD
+    val dns: ContainerDnsMode = ContainerDnsMode.ALI_DNSPOD,
+    val dnsCustom: String = ""
 )
 
 private val Context.containerSourcesDataStore by preferencesDataStore(
@@ -98,6 +105,7 @@ class ContainerSourcesRepository @Inject constructor(
     private val mirrorKey = stringPreferencesKey("mirror_mode")
     private val mirrorHostKey = stringPreferencesKey("mirror_host")
     private val dnsKey = stringPreferencesKey("dns_mode")
+    private val dnsCustomKey = stringPreferencesKey("dns_custom")
 
     /** 读失败一直重试：流一旦结束，收它的 UI 就再也拿不到值（同 VoiceWakeSettingsRepository）。 */
     val settingsFlow: Flow<ContainerSourcesSettings> = dataStore.data
@@ -105,7 +113,8 @@ class ContainerSourcesRepository @Inject constructor(
             ContainerSourcesSettings(
                 mirror = prefs[mirrorKey].toMirrorMode(),
                 mirrorHost = prefs[mirrorHostKey].orEmpty(),
-                dns = prefs[dnsKey].toDnsMode()
+                dns = prefs[dnsKey].toDnsMode(),
+                dnsCustom = prefs[dnsCustomKey].orEmpty()
             )
         }
         .retryWhen { cause, attempt ->
@@ -121,6 +130,7 @@ class ContainerSourcesRepository @Inject constructor(
             prefs[mirrorKey] = settings.mirror.name
             prefs[mirrorHostKey] = settings.mirrorHost
             prefs[dnsKey] = settings.dns.name
+            prefs[dnsCustomKey] = settings.dnsCustom
         }
     }
 
@@ -231,8 +241,8 @@ class ContainerSourcesApplier @Inject constructor(
         return ApplyResult.Ok(host, warning)
     }
 
-    suspend fun applyDns(mode: ContainerDnsMode): ApplyResult {
-        val servers = dnsServersFor(mode)
+    suspend fun applyDns(mode: ContainerDnsMode, customRaw: String = ""): ApplyResult {
+        val servers = dnsServersFor(mode, customRaw)
         val result = run(dnsScript(servers), QUICK_TIMEOUT_MS) ?: return notReady()
         if (result.exitCode != 0) return ApplyResult.Failure(errorText(null, SourcesStep.DNS, result))
 
@@ -309,7 +319,7 @@ class ContainerSourcesApplier @Inject constructor(
             markMirror(settings.copy(mirrorHost = host))
         }
         if (dnsDirty) {
-            when (val applied = applyDns(settings.dns)) {
+            when (val applied = applyDns(settings.dns, settings.dnsCustom)) {
                 is ApplyResult.Failure -> return ReplayOutcome.Failed(applied.message)
                 is ApplyResult.Ok -> Unit
             }
@@ -319,10 +329,12 @@ class ContainerSourcesApplier @Inject constructor(
         return ReplayOutcome.Applied(host)
     }
 
-    private fun dnsServersFor(mode: ContainerDnsMode): List<String> = when (mode) {
+    private fun dnsServersFor(mode: ContainerDnsMode, customRaw: String): List<String> = when (mode) {
         ContainerDnsMode.SYSTEM -> systemDnsServers().ifEmpty { FALLBACK_SYSTEM_DNS }
         ContainerDnsMode.CLOUDFLARE_GOOGLE -> CLOUDFLARE_GOOGLE_DNS
         ContainerDnsMode.ALI_DNSPOD -> ALI_DNSPOD_DNS
+        // 自定义档：合法项优先；全非法 / 未填时退回现有的固定档，避免写出一份没有 nameserver 的文件。
+        ContainerDnsMode.CUSTOM -> ContainerDnsCustom.effectiveServers(customRaw, ALI_DNSPOD_DNS)
     }
 
     /** 标记里的源指纹（只存值，键名由 writeMarker 拼）。系统 DNS 的具体地址也写进去：换网络后打开设置页会自动跟上。 */
@@ -337,6 +349,8 @@ class ContainerSourcesApplier @Inject constructor(
             ContainerDnsMode.CLOUDFLARE_GOOGLE -> "cloudflare_google"
             ContainerDnsMode.ALI_DNSPOD -> "ali_dnspod"
             ContainerDnsMode.SYSTEM -> "system:${systemDnsServers().ifEmpty { FALLBACK_SYSTEM_DNS }.joinToString(",")}"
+            // 指纹带上生效地址：用户改了自定义地址后，重放才会发现容器内已不一致。
+            ContainerDnsMode.CUSTOM -> "custom:" + dnsServersFor(ContainerDnsMode.CUSTOM, settings.dnsCustom).joinToString(",")
         }
 
     private fun dnsScript(servers: List<String>): String {
@@ -568,6 +582,7 @@ class ContainerSourcesViewModel @Inject constructor(
                     mirror = saved.mirror,
                     mirrorHost = saved.mirrorHost,
                     dns = saved.dns,
+                    dnsCustom = saved.dnsCustom,
                     loaded = true
                 )
             }
@@ -584,14 +599,24 @@ class ContainerSourcesViewModel @Inject constructor(
             mutex.withLock {
                 // 先落盘再应用：容器还没初始化时写不进去，但选择必须记住——首次解压 rootfs 时
                 // ContainerInstaller 会读它直接写源，否则「先选源再初始化」永远是个死循环。
-                val saved = ContainerSourcesSettings(mode, _state.value.mirrorHost, _state.value.dns)
+                val saved = ContainerSourcesSettings(
+                    mirror = mode,
+                    mirrorHost = _state.value.mirrorHost,
+                    dns = _state.value.dns,
+                    dnsCustom = _state.value.dnsCustom
+                )
                 runCatching { repository.save(saved) }
                     .onFailure { FileLogger.w(TAG, "保存镜像源选择失败", it) }
                 when (val applied = applier.applyMirror(mode)) {
                     is ApplyResult.Failure ->
                         if (applied.notReady) finishSavedPending(saved) else finishError(applied.message)
                     is ApplyResult.Ok -> {
-                        val updated = ContainerSourcesSettings(mode, applied.detail, _state.value.dns)
+                        val updated = ContainerSourcesSettings(
+                            mirror = mode,
+                            mirrorHost = applied.detail,
+                            dns = _state.value.dns,
+                            dnsCustom = _state.value.dnsCustom
+                        )
                         runCatching { repository.save(updated) }
                             .onFailure { FileLogger.w(TAG, "保存镜像源选择失败", it) }
                         applier.markMirror(updated)
@@ -610,7 +635,9 @@ class ContainerSourcesViewModel @Inject constructor(
 
     fun selectDns(mode: ContainerDnsMode) {
         val snapshot = _state.value
-        if (!snapshot.loaded || snapshot.busy != null || snapshot.dns == mode) return
+        // 自定义档允许已选中时再点一次：用户改完地址后靠它重新下发，其它档位重复点击无意义。
+        if (!snapshot.loaded || snapshot.busy != null) return
+        if (snapshot.dns == mode && mode != ContainerDnsMode.CUSTOM) return
         _state.update {
             it.copy(busy = ContainerSourcesBusy.Dns(mode), message = null, messageIsError = false)
         }
@@ -619,23 +646,63 @@ class ContainerSourcesViewModel @Inject constructor(
                 val saved = ContainerSourcesSettings(
                     mirror = _state.value.mirror,
                     mirrorHost = _state.value.mirrorHost,
-                    dns = mode
+                    dns = mode,
+                    dnsCustom = _state.value.dnsCustom
                 )
                 runCatching { repository.save(saved) }
                     .onFailure { FileLogger.w(TAG, "保存 DNS 选择失败", it) }
-                when (val applied = applier.applyDns(mode)) {
+                when (val applied = applier.applyDns(mode, saved.dnsCustom)) {
                     is ApplyResult.Failure ->
                         if (applied.notReady) finishSavedPending(saved) else finishError(applied.message)
                     is ApplyResult.Ok -> {
-                        val updated = ContainerSourcesSettings(
-                            mirror = _state.value.mirror,
-                            mirrorHost = _state.value.mirrorHost,
-                            dns = mode
-                        )
+                        val updated = saved.copy(mirror = _state.value.mirror, mirrorHost = _state.value.mirrorHost)
                         runCatching { repository.save(updated) }
                             .onFailure { FileLogger.w(TAG, "保存 DNS 选择失败", it) }
                         applier.markDns(updated)
                         finishOk(updated, context.getString(R.string.container_sources_applied_dns), applied.warning)
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 应用自定义 DNS：先规范成一行一个合法地址（非法项直接丢弃），再切到 CUSTOM 档下发。
+     *
+     * 全部非法 / 留空时不会写出空 resolv.conf——[ContainerSourcesApplier] 会退回阿里 + DNSPod 那组
+     * 固定地址，容器里至少还能解析域名。
+     */
+    fun applyCustomDns(raw: String) {
+        val snapshot = _state.value
+        if (!snapshot.loaded || snapshot.busy != null) return
+        val normalized = ContainerDnsCustom.normalize(raw)
+        if (normalized == snapshot.dnsCustom && snapshot.dns == ContainerDnsMode.CUSTOM) return
+        _state.update {
+            it.copy(
+                dnsCustom = normalized,
+                busy = ContainerSourcesBusy.Dns(ContainerDnsMode.CUSTOM),
+                message = null,
+                messageIsError = false
+            )
+        }
+        viewModelScope.launch {
+            mutex.withLock {
+                val saved = ContainerSourcesSettings(
+                    mirror = _state.value.mirror,
+                    mirrorHost = _state.value.mirrorHost,
+                    dns = ContainerDnsMode.CUSTOM,
+                    dnsCustom = normalized
+                )
+                runCatching { repository.save(saved) }
+                    .onFailure { FileLogger.w(TAG, "保存自定义 DNS 失败", it) }
+                when (val applied = applier.applyDns(ContainerDnsMode.CUSTOM, normalized)) {
+                    is ApplyResult.Failure ->
+                        if (applied.notReady) finishSavedPending(saved) else finishError(applied.message)
+                    is ApplyResult.Ok -> {
+                        runCatching { repository.save(saved) }
+                            .onFailure { FileLogger.w(TAG, "保存自定义 DNS 失败", it) }
+                        applier.markDns(saved)
+                        finishOk(saved, context.getString(R.string.container_sources_applied_dns), applied.warning)
                     }
                 }
             }
@@ -655,7 +722,12 @@ class ContainerSourcesViewModel @Inject constructor(
                 if (!snapshot.loaded) return@withLock
                 // 容器没建好就不打扰用户：这里不是切换动作，没必要弹「请先初始化终端」。
                 if (!applier.isContainerReady()) return@withLock
-                val settings = ContainerSourcesSettings(snapshot.mirror, snapshot.mirrorHost, snapshot.dns)
+                val settings = ContainerSourcesSettings(
+                    snapshot.mirror,
+                    snapshot.mirrorHost,
+                    snapshot.dns,
+                    snapshot.dnsCustom
+                )
                 _state.update { it.copy(busy = ContainerSourcesBusy.Replay) }
                 when (val outcome = applier.replayIfNeeded(settings)) {
                     ReplayOutcome.None -> _state.update { it.copy(busy = null) }
@@ -683,6 +755,7 @@ class ContainerSourcesViewModel @Inject constructor(
                 mirror = settings.mirror,
                 mirrorHost = settings.mirrorHost,
                 dns = settings.dns,
+                dnsCustom = settings.dnsCustom,
                 busy = null,
                 message = warning ?: message,
                 messageIsError = warning != null
@@ -706,6 +779,7 @@ class ContainerSourcesViewModel @Inject constructor(
                 mirror = settings.mirror,
                 mirrorHost = settings.mirrorHost,
                 dns = settings.dns,
+                dnsCustom = settings.dnsCustom,
                 busy = null,
                 message = context.getString(R.string.container_sources_saved_pending_init),
                 messageIsError = false,

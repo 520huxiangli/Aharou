@@ -158,6 +158,23 @@ import androidx.compose.ui.res.stringResource
 import com.aharou.R
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.aharou.feature.auth.domain.OAuthErrorCode
+import com.aharou.feature.auth.domain.OAuthLoginState
+import com.aharou.feature.auth.domain.ProviderOAuthKind
+import com.aharou.feature.auth.domain.ProviderOAuthService
+import com.aharou.feature.settings.domain.model.ProviderCredentialType
+import com.aharou.feature.settings.domain.repository.AIProviderRepository
+import dagger.hilt.android.lifecycle.HiltViewModel
+import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -266,6 +283,429 @@ internal fun ProviderTypeSelectionSheet(
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * 供应商编辑页的「登录账号」分区：凭据方式切换（API Key / OAuth）、按登录方式发起授权、
+ * 已登录账号展示与退出、需要重新登录、客户端密钥自备。
+ *
+ * 状态全部来自 [ProviderOAuthService] 与仓库，不在本地记「已登录」之类的开关；
+ * 切换回 API Key 时只改 `credential_type`，加密凭据与账号标签原样保留，方便随时切回 OAuth。
+ */
+@Composable
+internal fun ProviderOAuthGroup(
+    providerId: String,
+    providerType: ProviderType,
+    ensureProviderSaved: () -> AIProviderConfig,
+    viewModel: ProviderOAuthViewModel = hiltViewModel()
+) {
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    LaunchedEffect(providerId, providerType) { viewModel.bind(providerId, providerType) }
+
+    val loginState = state.loginState
+    val failure = loginState as? OAuthLoginState.Failure
+
+    SettingsGroupHeader(text = stringResource(R.string.provider_oauth_sign_in))
+    SettingsGroup {
+        SettingsRow(
+            title = stringResource(R.string.provider_api_key),
+            onClick = { viewModel.selectMode(ProviderCredentialType.API_KEY) },
+            trailing = { if (state.mode == ProviderCredentialType.API_KEY) OAuthSelectedMark() }
+        )
+        SettingsDivider()
+        SettingsRow(
+            title = stringResource(R.string.provider_oauth_sign_in),
+            subtitle = state.accountLabel?.takeIf { it.isNotBlank() }
+                ?.let { stringResource(R.string.provider_oauth_account_label, it) },
+            onClick = { viewModel.selectMode(ProviderCredentialType.OAUTH) },
+            trailing = { if (state.mode == ProviderCredentialType.OAUTH) OAuthSelectedMark() }
+        )
+    }
+    if (state.mode != ProviderCredentialType.OAUTH) return
+
+    if (state.busy) {
+        SettingsGroup {
+            OAuthProgressRow(state = loginState, onCancel = viewModel::cancelLogin)
+        }
+        return
+    }
+
+    if (state.connected && !state.needsReauth) {
+        SettingsGroup {
+            SettingsRow(
+                title = stringResource(
+                    R.string.provider_oauth_account_label,
+                    state.accountLabel ?: state.kind?.let(::oauthKindLabel)
+                        ?: stringResource(R.string.provider_oauth_sign_in)
+                ),
+                subtitle = state.kind?.let(::oauthKindLabel),
+                trailing = {
+                    TextButton(onClick = viewModel::signOut) {
+                        Text(
+                            text = stringResource(R.string.provider_oauth_sign_out),
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            )
+        }
+        return
+    }
+
+    if (state.needsReauth) {
+        SettingsGroup {
+            SettingsRow(
+                title = stringResource(R.string.provider_oauth_reauth_required),
+                subtitle = state.accountLabel?.takeIf { it.isNotBlank() }
+                    ?.let { stringResource(R.string.provider_oauth_account_label, it) },
+                trailing = {
+                    TextButton(onClick = viewModel::signOut) {
+                        Text(
+                            text = stringResource(R.string.provider_oauth_sign_out),
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            )
+        }
+    } else {
+        SettingsGroup {
+            state.kinds.forEachIndexed { index, kind ->
+                if (index > 0) SettingsDivider()
+                SettingsRow(
+                    title = oauthKindLabel(kind),
+                    subtitle = kind.suggestedBaseUrl,
+                    onClick = { viewModel.selectKind(kind) },
+                    trailing = { if (kind == state.selectedKind) OAuthSelectedMark() }
+                )
+            }
+        }
+    }
+
+    val kind = state.selectedKind
+    if (kind?.requiresClientSecret == true) {
+        var secretVisible by remember(kind) { mutableStateOf(false) }
+        SettingsGroup {
+            ProviderTextFieldRow(
+                label = stringResource(R.string.provider_oauth_client_secret),
+                value = state.clientSecretDraft,
+                onValueChange = viewModel::setClientSecret,
+                visualTransformation = if (secretVisible) {
+                    VisualTransformation.None
+                } else {
+                    PasswordVisualTransformation()
+                },
+                trailing = {
+                    Icon(
+                        imageVector = if (secretVisible) FeatherIcons.EyeOff else FeatherIcons.Eye,
+                        contentDescription = stringResource(
+                            if (secretVisible) R.string.provider_hide_api_key else R.string.provider_show_api_key
+                        ),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clickable { secretVisible = !secretVisible }
+                            .padding(2.dp)
+                    )
+                }
+            )
+            Text(
+                text = stringResource(R.string.provider_oauth_client_secret_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = if (state.clientSecretMissing) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.semanticColors.subtleText
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Spacing.lg, vertical = Spacing.xs)
+            )
+        }
+    }
+
+    if (failure != null) {
+        Text(
+            text = oauthErrorText(failure),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = Spacing.lg, vertical = Spacing.xs)
+        )
+    }
+
+    Button(
+        onClick = { viewModel.startLogin(ensureProviderSaved) },
+        enabled = state.canStartLogin,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = Spacing.xs)
+    ) {
+        Text(stringResource(R.string.provider_oauth_sign_in))
+    }
+}
+
+@Composable
+private fun OAuthSelectedMark() {
+    Icon(
+        imageVector = FeatherIcons.Check,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.size(18.dp)
+    )
+}
+
+/** 登录中的进度卡片：设备码流程额外展示用户码与授权地址。 */
+@Composable
+private fun OAuthProgressRow(state: OAuthLoginState, onCancel: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = Spacing.lg, vertical = Spacing.md)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+            Spacer(Modifier.width(Spacing.sm))
+            Text(
+                text = stringResource(R.string.provider_oauth_sign_in),
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(onClick = onCancel) {
+                Text(stringResource(R.string.common_cancel))
+            }
+        }
+        val awaiting = state as? OAuthLoginState.AwaitingBrowser ?: return
+        awaiting.userCode?.let { code ->
+            Text(
+                text = code,
+                style = MaterialTheme.typography.titleMedium,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.padding(top = Spacing.sm)
+            )
+        }
+        awaiting.verificationUri?.let { uri ->
+            Text(
+                text = uri,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.semanticColors.subtleText,
+                modifier = Modifier.padding(top = Spacing.xs)
+            )
+        }
+    }
+}
+
+/** 失败原因按错误码映射到既有文案；无法细分的类型带上服务端细节，便于自查。 */
+@Composable
+private fun oauthErrorText(failure: OAuthLoginState.Failure): String = when (failure.code) {
+    OAuthErrorCode.PORT_UNAVAILABLE -> stringResource(R.string.provider_oauth_port_busy)
+    OAuthErrorCode.CANCELLED -> stringResource(R.string.provider_oauth_cancelled)
+    OAuthErrorCode.MISSING_CLIENT_SECRET -> stringResource(R.string.provider_oauth_client_secret_hint)
+    OAuthErrorCode.NEEDS_REAUTH -> stringResource(R.string.provider_oauth_reauth_required)
+    else -> stringResource(R.string.provider_oauth_login_failed, failure.detail ?: failure.code.name)
+}
+
+private fun oauthKindLabel(kind: ProviderOAuthKind): String = when (kind) {
+    ProviderOAuthKind.CLAUDE -> "Claude"
+    ProviderOAuthKind.OPENAI_CODEX -> "OpenAI Codex"
+    ProviderOAuthKind.GEMINI -> "Gemini"
+    ProviderOAuthKind.XAI -> "xAI"
+    ProviderOAuthKind.KIMI -> "Kimi"
+    ProviderOAuthKind.GITHUB_COPILOT -> "GitHub Copilot"
+    ProviderOAuthKind.OPENROUTER -> "OpenRouter"
+    ProviderOAuthKind.ANTIGRAVITY -> "Antigravity"
+}
+
+@HiltViewModel
+class ProviderOAuthViewModel @Inject constructor(
+    private val service: ProviderOAuthService,
+    private val repository: AIProviderRepository
+) : ViewModel() {
+
+    data class UiState(
+        val providerId: String = "",
+        val providerType: ProviderType = ProviderType.OPENAI,
+        /** 界面上的凭据方式（用户意图）；真实 credential_type 以仓库为准。 */
+        val mode: ProviderCredentialType = ProviderCredentialType.API_KEY,
+        val loginState: OAuthLoginState = OAuthLoginState.Idle,
+        val kinds: List<ProviderOAuthKind> = emptyList(),
+        val selectedKind: ProviderOAuthKind? = null,
+        val connected: Boolean = false,
+        val needsReauth: Boolean = false,
+        val accountLabel: String? = null,
+        val kind: ProviderOAuthKind? = null,
+        val clientSecretDraft: String = "",
+        val clientSecretConfigured: Boolean = false
+    ) {
+        val busy: Boolean
+            get() = loginState is OAuthLoginState.AwaitingBrowser ||
+                loginState is OAuthLoginState.Completing
+
+        val clientSecretMissing: Boolean
+            get() = selectedKind?.requiresClientSecret == true && !clientSecretConfigured
+
+        val canStartLogin: Boolean
+            get() = selectedKind != null && !busy && !clientSecretMissing
+    }
+
+    private val _state = MutableStateFlow(UiState())
+    val state: StateFlow<UiState> = _state.asStateFlow()
+
+    private var observeJob: Job? = null
+    private var boundKey: String? = null
+    private var modeInitialized = false
+
+    fun bind(providerId: String, providerType: ProviderType) {
+        val key = "$providerId|${providerType.name}"
+        if (boundKey != key) {
+            boundKey = key
+            modeInitialized = false
+            observeJob?.cancel()
+            _state.value = UiState(providerId = providerId, providerType = providerType)
+            observeJob = viewModelScope.launch {
+                service.observe(providerId).collect { login ->
+                    _state.update { it.copy(loginState = login) }
+                    if (login is OAuthLoginState.Success || login is OAuthLoginState.Failure) refresh()
+                }
+            }
+        }
+        refresh()
+    }
+
+    private fun refresh() {
+        viewModelScope.launch {
+            val current = _state.value
+            val providerId = current.providerId
+            if (providerId.isEmpty()) return@launch
+            val status = service.status(providerId)
+            val kinds = service.descriptors().filter { it.providerType == current.providerType }
+            val selected = current.selectedKind?.takeIf { it in kinds }
+                ?: status.kind?.takeIf { it in kinds }
+                ?: kinds.firstOrNull()
+            val config = repository.getProviderById(providerId)
+            val mode = if (modeInitialized) {
+                current.mode
+            } else {
+                modeInitialized = true
+                config?.credentialType ?: ProviderCredentialType.API_KEY
+            }
+            // OpenRouter 登录换来的是永久 API Key，不进 OAuth 凭据列；账号标签能区分它和手动切换。
+            val apiKeyLogin = config != null &&
+                config.credentialType == ProviderCredentialType.API_KEY &&
+                config.oauthCredentialsCipher.isEmpty() &&
+                config.oauthAccountLabel.isNotBlank()
+            _state.update {
+                it.copy(
+                    mode = mode,
+                    connected = status.connected || apiKeyLogin,
+                    needsReauth = status.needsReauth,
+                    accountLabel = status.accountLabel
+                        ?: config?.oauthAccountLabel?.takeIf { it.isNotBlank() },
+                    kind = status.kind,
+                    kinds = kinds,
+                    selectedKind = selected,
+                    clientSecretConfigured = selected?.let(service::clientSecretConfigured) ?: false,
+                    clientSecretDraft = if (selected == it.selectedKind) it.clientSecretDraft else ""
+                )
+            }
+        }
+    }
+
+    /**
+     * 切换凭据方式。切回 API Key 只改类型、不清加密凭据与账号标签；
+     * 切回 OAuth 时若本地仍有凭据，直接恢复为可用状态，无需重新登录。
+     */
+    fun selectMode(mode: ProviderCredentialType) {
+        _state.update { it.copy(mode = mode) }
+        val providerId = _state.value.providerId
+        if (providerId.isEmpty()) return
+        viewModelScope.launch {
+            if (mode == ProviderCredentialType.API_KEY) service.cancelLogin(providerId)
+            val config = repository.getProviderById(providerId) ?: return@launch
+            val target = when (mode) {
+                ProviderCredentialType.API_KEY ->
+                    if (config.credentialType == ProviderCredentialType.OAUTH) {
+                        ProviderCredentialType.API_KEY
+                    } else {
+                        return@launch
+                    }
+                ProviderCredentialType.OAUTH ->
+                    if (config.credentialType == ProviderCredentialType.API_KEY &&
+                        config.oauthCredentialsCipher.isNotEmpty()
+                    ) {
+                        ProviderCredentialType.OAUTH
+                    } else {
+                        return@launch
+                    }
+            }
+            repository.updateOAuthCredential(
+                id = providerId,
+                credentialType = target,
+                credentialsCipher = config.oauthCredentialsCipher,
+                accountLabel = config.oauthAccountLabel
+            )
+            refresh()
+        }
+    }
+
+    fun selectKind(kind: ProviderOAuthKind) {
+        _state.update {
+            it.copy(
+                mode = ProviderCredentialType.OAUTH,
+                selectedKind = kind,
+                clientSecretDraft = "",
+                clientSecretConfigured = service.clientSecretConfigured(kind)
+            )
+        }
+    }
+
+    fun setClientSecret(secret: String) {
+        val kind = _state.value.selectedKind ?: return
+        service.setClientSecret(kind, secret)
+        _state.update {
+            it.copy(
+                clientSecretDraft = secret,
+                clientSecretConfigured = service.clientSecretConfigured(kind)
+            )
+        }
+    }
+
+    /** 未落库的新供应商先存一行，否则 OAuth 服务找不到可写入凭据的供应商。 */
+    fun startLogin(ensureProviderSaved: () -> AIProviderConfig) {
+        val snapshot = _state.value
+        val kind = snapshot.selectedKind ?: return
+        if (snapshot.clientSecretMissing) return
+        viewModelScope.launch {
+            if (repository.getProviderById(snapshot.providerId) == null) {
+                repository.saveProvider(ensureProviderSaved())
+            }
+            try {
+                service.startLogin(snapshot.providerId, kind)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // 失败原因由服务通过 observe 推送，这里不再重复记录。
+            }
+        }
+    }
+
+    fun cancelLogin() {
+        val providerId = _state.value.providerId
+        if (providerId.isNotEmpty()) service.cancelLogin(providerId)
+    }
+
+    fun signOut() {
+        val providerId = _state.value.providerId
+        if (providerId.isEmpty()) return
+        viewModelScope.launch {
+            service.signOut(providerId)
+            _state.update { it.copy(mode = ProviderCredentialType.OAUTH) }
+            refresh()
         }
     }
 }

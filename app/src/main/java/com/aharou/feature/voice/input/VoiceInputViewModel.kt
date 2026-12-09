@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.aharou.R
 import com.aharou.core.util.FileLogger
+import com.aharou.feature.voice.correction.VoiceCorrectionEngine
 import com.aharou.feature.voice.data.RecordStartResult
 import com.aharou.feature.voice.data.CloudSttClient
 import com.aharou.feature.voice.data.StreamingAsrEngine
@@ -14,6 +15,7 @@ import com.aharou.feature.voice.domain.VoiceModels
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlin.math.abs
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -50,6 +52,7 @@ internal class VoiceInputViewModel @Inject constructor(
     private val asrEngine: StreamingAsrEngine,
     private val cloudStt: CloudSttClient,
     private val modelManager: VoiceModelManager,
+    private val correction: VoiceCorrectionEngine,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow<VoiceInputState>(VoiceInputState.Idle)
@@ -150,12 +153,34 @@ internal class VoiceInputViewModel @Inject constructor(
         // 还在准备阶段就松手，说明按得太短，不提交也不提示：这时候说「没听清」只会让人以为麦克风坏了。
         val committing = current is VoiceInputState.Listening
         if (committing && text.isNotBlank()) {
-            _draft.value = prefix + text
+            val committed = prefix + text
+            _draft.value = committed
             FileLogger.i(TAG, "按住说话结束，识别 ${text.length} 字")
+            refineInBackground(prefix, text, committed)
         } else if (committing) {
             flash(R.string.voice_input_empty)
         }
         closing = false
+    }
+
+    /**
+     * 识别文本已经落到输入框，再在后台跑一次文本纠错；开关默认是关的，[VoiceCorrectionEngine.refinedText]
+     * 在关着时直接返回原文。用户动过输入框（内容不再等于刚落下的那段）就不回写，不抢用户的字。
+     */
+    private fun refineInBackground(prefix: String, raw: String, committed: String) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val refined = try {
+                correction.refinedText(raw)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                raw
+            }
+            if (refined == raw) return@launch
+            if (_draft.value != committed) return@launch
+            _draft.value = prefix + refined
+            FileLogger.i(TAG, "语音纠错：${raw.length} 字 → ${refined.length} 字")
+        }
     }
 
     private fun onChunk(samples: FloatArray) {

@@ -1,6 +1,7 @@
 package com.aharou.feature.agent.data.local.di
 
 import com.aharou.feature.agent.data.local.dao.ScheduledTaskDao
+import com.aharou.feature.agent.data.local.dao.ScheduledTaskRunDao
 import com.aharou.feature.agent.data.local.database.AgentDatabase
 import dagger.Module
 import dagger.Provides
@@ -16,4 +17,8 @@ object ScheduledTaskModule {
     @Provides
     @Singleton
     fun provideScheduledTaskDao(database: AgentDatabase): ScheduledTaskDao = database.scheduledTaskDao()
+
+    @Provides
+    @Singleton
+    fun provideScheduledTaskRunDao(database: AgentDatabase): ScheduledTaskRunDao = database.scheduledTaskRunDao()
 }
