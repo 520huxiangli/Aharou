@@ -1018,7 +1018,7 @@ class StatefulAgentWorkflow @Inject constructor(
         }
 
         val pathLocks = java.util.concurrent.ConcurrentHashMap<String, Mutex>() // 同批内写同一文件的调用按 path 取锁串行化，避免并行互相干扰
-        val ordering = BatchToolOrder.plan(toolCalls, fileAccess.forWorkspace(initialContext.projectRoot)::toDisplayPath)
+        val ordering = BatchToolOrder.plan(toolCalls, runCatching { fileAccess.forWorkspace(initialContext.projectRoot)::toDisplayPath }.getOrNull() ?: { _: String -> null })
         val runResults = if (toolCalls.isEmpty()) {
             emptyList()
         } else {
