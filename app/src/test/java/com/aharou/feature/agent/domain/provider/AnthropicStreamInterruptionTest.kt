@@ -28,6 +28,7 @@ class AnthropicStreamInterruptionTest {
         override suspend fun createMessage(
             url: String,
             apiKey: String?,
+            authorization: String?,
             version: String,
             extraHeaders: Map<String, String>,
             request: AnthropicMessageRequest
@@ -36,6 +37,7 @@ class AnthropicStreamInterruptionTest {
         override fun streamMessage(
             url: String,
             apiKey: String?,
+            authorization: String?,
             version: String,
             extraHeaders: Map<String, String>,
             request: AnthropicMessageRequest

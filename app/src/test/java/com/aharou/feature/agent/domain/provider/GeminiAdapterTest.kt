@@ -25,6 +25,7 @@ class GeminiAdapterTest {
         override suspend fun generateContent(
             url: String,
             apiKey: String?,
+            authorization: String?,
             extraHeaders: Map<String, String>,
             request: Any
         ): JsonObject {
@@ -36,6 +37,7 @@ class GeminiAdapterTest {
         override fun streamGenerateContent(
             url: String,
             apiKey: String?,
+            authorization: String?,
             extraHeaders: Map<String, String>,
             request: Any
         ): Call<ResponseBody> = throw UnsupportedOperationException("本测试只覆盖非流式路径")
@@ -43,6 +45,7 @@ class GeminiAdapterTest {
         override suspend fun createInteraction(
             url: String,
             apiKey: String?,
+            authorization: String?,
             extraHeaders: Map<String, String>,
             request: Any
         ): JsonObject {
@@ -54,6 +57,7 @@ class GeminiAdapterTest {
         override fun streamInteraction(
             url: String,
             apiKey: String?,
+            authorization: String?,
             extraHeaders: Map<String, String>,
             request: Any
         ): Call<ResponseBody> = throw UnsupportedOperationException("本测试只覆盖非流式路径")

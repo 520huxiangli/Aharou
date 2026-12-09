@@ -27,6 +27,7 @@ class AnthropicAdapterTest {
         override suspend fun createMessage(
             url: String,
             apiKey: String?,
+            authorization: String?,
             version: String,
             extraHeaders: Map<String, String>,
             request: AnthropicMessageRequest
@@ -38,6 +39,7 @@ class AnthropicAdapterTest {
         override fun streamMessage(
             url: String,
             apiKey: String?,
+            authorization: String?,
             version: String,
             extraHeaders: Map<String, String>,
             request: AnthropicMessageRequest

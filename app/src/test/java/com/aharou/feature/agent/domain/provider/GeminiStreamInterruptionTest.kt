@@ -28,6 +28,7 @@ class GeminiStreamInterruptionTest {
         override suspend fun generateContent(
             url: String,
             apiKey: String?,
+            authorization: String?,
             extraHeaders: Map<String, String>,
             request: Any
         ): JsonObject = unsupportedNonStreaming()
@@ -35,6 +36,7 @@ class GeminiStreamInterruptionTest {
         override fun streamGenerateContent(
             url: String,
             apiKey: String?,
+            authorization: String?,
             extraHeaders: Map<String, String>,
             request: Any
         ): Call<ResponseBody> = stream()
@@ -42,6 +44,7 @@ class GeminiStreamInterruptionTest {
         override suspend fun createInteraction(
             url: String,
             apiKey: String?,
+            authorization: String?,
             extraHeaders: Map<String, String>,
             request: Any
         ): JsonObject = unsupportedNonStreaming()
@@ -49,6 +52,7 @@ class GeminiStreamInterruptionTest {
         override fun streamInteraction(
             url: String,
             apiKey: String?,
+            authorization: String?,
             extraHeaders: Map<String, String>,
             request: Any
         ): Call<ResponseBody> = unsupportedNonStreaming()
