@@ -168,8 +168,13 @@ jobs:
       # 只构建两个单架构包（已用 `:app:tasks --all` 核实过任务名）：
       # universal 把两套镜像都塞进去，体积翻倍且不再发布，不构建它。
       # --stacktrace：构建失败时输出完整调用栈，便于在 CI 定位 OOM/内存类根因。
+      # 两个 flavor 分成两次调用串行出包：in-process Kotlin 编译共享 daemon 堆（6G），
+      # 两个 compile{Armsolo,X86solo}ReleaseKotlin 并发时会 GC overhead limit exceeded
+      # （2026-12-10 v2.87.3 实测），单 flavor 一次约 3~4G 才稳。
       - name: Build single-arch Release APKs
-        run: ./gradlew :app:assembleArmsoloRelease :app:assembleX86soloRelease --stacktrace
+        run: |
+          ./gradlew :app:assembleArmsoloRelease --stacktrace
+          ./gradlew :app:assembleX86soloRelease --stacktrace
 
       # 只把两个单架构包拷进 dist（universal 把两套镜像都塞进去，体积翻倍，不再发布）：
       #   Aharou-arm64-v1.0.0-rc1.apk      (armsolo)
