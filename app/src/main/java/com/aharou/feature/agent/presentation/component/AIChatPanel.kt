@@ -559,9 +559,6 @@ fun AIChatPanel(
         }
     )
     val latestActiveProvider by rememberUpdatedState(activeProvider)
-    // 最近一次请求报告的输入 token，近似当前上下文规模；用于下方「长会话」提示。
-    // 绑当前会话 id：切到新会话必须归零，否则会继续拿上一个会话的规模弹「长会话」提示。
-    var lastInputTokens by remember(currentSessionId) { mutableStateOf(0) }
     LaunchedEffect(Unit) {
         // 流式响应期间每个 chunk 都会产生一个 llmCallEvent。以前每个事件都 force 跑一遍面板脚本，
         // 而脚本要起 proot 进程，一两秒一遍会把主线程拖到 ANR（实测 2026-09-30 23:56 触发过）。
@@ -569,7 +566,6 @@ fun AIChatPanel(
         val minGapMs = 4_000L
         var lastPanelRefreshAt = 0L
         viewModel.llmCallEvents.collect { callEvent ->
-            if (callEvent.inputTokens > 0) lastInputTokens = callEvent.inputTokens
             val provider = latestActiveProvider ?: return@collect
             if (provider.dashboardScriptPath.isBlank()) return@collect
             val now = System.currentTimeMillis()
@@ -1474,32 +1470,6 @@ fun AIChatPanel(
                         .padding(horizontal = 12.dp)
                         .padding(bottom = 6.dp),
                 )
-            }
-
-            // 长会话提示。上下文越大每轮越慢、越容易把主线程拖到 ANR
-            //（2026-09-30 实测：50 万 token 的会话触发过 ANR），所以到量就提醒开新会话。
-            // 40 万 token 是个保守线：明显早于 50 万的 ANR 实测值，又不至于一上来就弹。
-            if (lastInputTokens >= 400_000) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp)
-                        .padding(bottom = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = stringResource(
-                            R.string.chat_long_session_hint,
-                            lastInputTokens / 10_000,
-                        ),
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = { viewModel.newSession() }) {
-                        Text(stringResource(R.string.chat_long_session_new), fontSize = 12.sp)
-                    }
-                }
             }
 
             FileMentionMenu(
