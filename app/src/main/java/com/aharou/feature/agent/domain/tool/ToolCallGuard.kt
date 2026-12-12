@@ -5,6 +5,8 @@ import com.aharou.feature.agent.domain.memory.MemoryScope
 import com.aharou.feature.agent.domain.memory.MemoryType
 import com.aharou.feature.agent.domain.model.AgentContext
 import com.aharou.feature.agent.domain.model.AgentMode
+import com.aharou.feature.agent.domain.prompt.SessionMemoryMode
+import com.aharou.feature.agent.domain.prompt.SessionMemoryPolicy
 import com.aharou.feature.agent.domain.receipt.ToolCallReceiptRepository
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -34,6 +36,7 @@ import javax.inject.Singleton
 class ToolCallGuard @Inject constructor(
     private val memoryRepository: MemoryRepository,
     private val receiptRepository: ToolCallReceiptRepository,
+    private val memoryPolicy: SessionMemoryPolicy,
 ) {
     companion object {
         /** 同名同参连续失败到这个次数就不再执行，先让模型改策略。 */
@@ -168,6 +171,7 @@ class ToolCallGuard @Inject constructor(
      */
     private fun persistLesson(toolName: String, context: AgentContext?) {
         val projectRoot = context?.projectRoot?.takeIf { it.isNotBlank() } ?: return
+        if (memoryPolicy.effectiveMode(context.sessionId) != SessionMemoryMode.NORMAL) return
         val now = formatTime(System.currentTimeMillis())
         val existing = memoryRepository.loadContent(LESSON_NAME, projectRoot, MemoryScope.PROJECT)
         val count = (COUNT_REGEX.find(existing.orEmpty())?.groupValues?.get(1)?.toIntOrNull() ?: 0) + 1

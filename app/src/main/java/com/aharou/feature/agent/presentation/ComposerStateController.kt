@@ -90,47 +90,63 @@ class ComposerStateController @Inject constructor(
         }.toMap()
     )
 
-    private var draftSaveJob: Job? = null
+    private val draftSaveJobs = mutableMapOf<String, Job>()
 
     /** 当前会话的草稿；无会话时读哨兵键那份（见 [adoptPendingDraft]）。 */
     fun inputDraft(sessionIds: Flow<String?>, scope: CoroutineScope): StateFlow<String> = sessionIds
         .flatMapLatest { id -> _inputDrafts.map { it[id ?: PENDING_DRAFT_KEY].orEmpty() } }
         .stateIn(scope, SharingStarted.Eagerly, "")
 
+    @Synchronized
     fun updateDraft(sessionId: String?, text: String, scope: CoroutineScope) {
         val id = sessionId ?: PENDING_DRAFT_KEY
         _inputDrafts.value = if (text.isEmpty()) _inputDrafts.value - id else _inputDrafts.value + (id to text)
-        // 内存态保证输入跟手，磁盘写只在停下来后做一次。
-        draftSaveJob?.cancel()
-        draftSaveJob = scope.launch {
+        // 切换会话后的输入不能取消上一个会话尚未落盘的草稿。
+        draftSaveJobs.remove(id)?.cancel()
+        val job = scope.launch {
             delay(DRAFT_SAVE_DEBOUNCE_MS)
-            draftPrefs.edit().apply { if (text.isEmpty()) remove(id) else putString(id, text) }.apply()
+            val writer = coroutineContext[Job]
+            synchronized(this@ComposerStateController) {
+                if (draftSaveJobs[id] !== writer) return@launch
+                draftPrefs.edit().apply { if (text.isEmpty()) remove(id) else putString(id, text) }.apply()
+            }
         }
+        draftSaveJobs[id] = job
+        job.invokeOnCompletion { synchronized(this) { draftSaveJobs.remove(id, job) } }
     }
 
     fun draftOf(sessionId: String?): String = _inputDrafts.value[sessionId.orEmpty()].orEmpty()
 
     /** 清掉当前会话的草稿；[sessionId] 为 null（尚无会话）时只清哨兵键那份。 */
+    @Synchronized
     fun clearDraft(sessionId: String?) {
         val id = sessionId ?: PENDING_DRAFT_KEY
+        draftSaveJobs.remove(id)?.cancel()
+        draftSaveJobs.remove(PENDING_DRAFT_KEY)?.cancel()
         // 哨兵键一并清：发送后再有会话落定，不能把刚发出去的正文又当未归属草稿迁回来。
         _inputDrafts.value = _inputDrafts.value - id - PENDING_DRAFT_KEY
         draftPrefs.edit().remove(id).remove(PENDING_DRAFT_KEY).apply()
     }
 
     /** 删掉某个会话的草稿（会话被删时用），不动哨兵键。 */
+    @Synchronized
     fun dropDraft(sessionId: String) {
+        draftSaveJobs.remove(sessionId)?.cancel()
         _inputDrafts.value = _inputDrafts.value - sessionId
+        draftPrefs.edit().remove(sessionId).apply()
     }
 
     /**
      * 会话就绪前打的字先挂在哨兵键下（冷启动 / 未选工作区时当前会话为 null），会话一出现就并入它。
      * 不能直接丢弃：单一事实源改造后输入框只认这份草稿，丢掉就表现为「打字没反应」。
      */
+    @Synchronized
     fun adoptPendingDraft(sessionId: String) {
         val pending = _inputDrafts.value[PENDING_DRAFT_KEY]?.takeIf { it.isNotEmpty() } ?: return
+        draftSaveJobs.remove(PENDING_DRAFT_KEY)?.cancel()
         // 目标会话已有非空草稿时不覆盖（哨兵这份丢弃）；哨兵键两条分支都要清，否则下次会话落定会重复灌入。
         val keepTarget = !_inputDrafts.value[sessionId].isNullOrEmpty()
+        if (!keepTarget) draftSaveJobs.remove(sessionId)?.cancel()
         _inputDrafts.value = if (keepTarget) {
             _inputDrafts.value - PENDING_DRAFT_KEY
         } else {

@@ -24,9 +24,11 @@
 
 ## 2. 记忆
 
+会话的长期记忆模式由 `config` 字段 `chat.memory.<sessionId>.mode` 控制，仅当前会话在所属工作区内可读写，变更需用户确认。`ConfigSessionMemoryFields.kt` 读写本会话设置，`SessionMemoryPolicy.kt` 另行合并上级限制。正常 `NORMAL` 可读写；只读 `READ_ONLY` 读两个范围；独立 `INDEPENDENT` 不读写；仅全局 `GLOBAL_ONLY`、仅项目 `PROJECT_ONLY` 都是限定范围的只读模式。
+
 | 用户能做什么 | 界面入口（file:line） | Agent 有对应工具吗 | 工具名与入口（file:line） | 差距说明 |
 |---|---|---|---|---|
-| 查看记忆清单（全局/项目切换） | `component/MemorySection.kt:348`（列表）、作用域切换 `:467` | 有 | `memory` `action=list`（`AgentModule.kt:471`；`feature/agent/domain/tool/memory/MemoryTool.kt:96`、`:305`） | 无 |
+| 查看和筛选记忆 | `MemorySection.kt`、`MemorySettingsController.kt` | 部分 | `memory` 的 `list`、`search`、`read` | 界面在全局或项目内搜索名称、摘要、关键词和正文，可叠加全部、待确认或冲突筛选；工具没有同名筛选开关 |
 | 读取正文 | `MemorySection.kt:348`（点行进 `MemoryEditorPane` `:575`） | 有 | `memory` `action=read`（`MemoryTool.kt:438`） | 无；read 会回 `version` 供乐观锁 |
 | 保存（新建/覆盖） | `MemorySection.kt:624`、`:632` | 有 | `memory` `action=save`（`MemoryTool.kt:497`） | 无；覆盖必须带 `version` |
 | 局部编辑 | `MemorySection.kt:575`（同一编辑器改正文） | 有 | `memory` `action=edit`（`MemoryTool.kt:606`） | 无 |
@@ -39,10 +41,12 @@
 | 看上次同步结果 / 时间 | `MemorySyncSection.kt:53` | 有 | `config` 只读 `memory.sync.last_result` / `.last_sync_at`（`ConfigMemorySyncFields.kt:128`、`:143`） | 无 |
 | 回滚到归档 | `MemorySection.kt:392`（`restoreMemoryArchive` → `SettingsViewModel.kt:302`，可选具体归档） | 部分 | `memory` `action=undo`（`MemoryTool.kt:420`） | 只能回滚“最近一次归档”，不能像 UI 那样在归档列表里挑某一份 |
 | 记忆总开关 | `MemorySection.kt:264` | 有 | `config` `memory.enabled`（`core/config/ConfigBuiltins.kt:167`） | 无 |
-| 召回测试 | `MemorySection.kt:318`（`MemoryRecallTestSheet`） | 有 | `memory` `action=recall_test`（`MemoryTool.kt`） | 无；只读测试命中字段与常驻全文/摘要状态 |
+| 召回预览 | 无独立界面 | 有 | `memory` `action=recall_test`（`MemoryTool.kt`） | 按会话允许读取的范围只读预览候选，不能回放某次请求实际发送的清单 |
 | 使用统计/冷记忆清单 | 未找到独立界面（只在 `memory` 工具的 `stats` 里） | 有 | `memory` `action=stats` | 反向：agent 有、用户没有 |
 
 ## 3. 工作区 / 文件
+
+侧栏文件搜索按原文匹配，切换工作区会用原关键词重新查找，旧结果不能再打开。对应 `FileSearchViewModel.kt:46`、`ChatDrawer.kt:388` 和 `WorkspaceSearchEngine.kt:148`。Agent 的 `search` 工具仍使用 ripgrep 参数，按原文查找可传 `-F`。
 
 | 用户能做什么 | 界面入口（file:line） | Agent 有对应工具吗 | 工具名与入口（file:line） | 差距说明 |
 |---|---|---|---|---|
@@ -141,9 +145,13 @@
 
 ## 10. 会话
 
-侧栏「猜你想要」支持打开真实产物和发布公告、发回原会话、反馈和手动刷新。`config` 只提供推荐开关 `chat.suggestions.<sessionId>.enabled`，仅发起调用的会话在所属工作区内可读写，参见 `feature/agent/data/ConfigSessionSuggestionFields.kt`。
+聊天外观的「紧凑消息布局」由 `ChatAppearanceSheet.kt` 提供，`config` 可读写 `chat.compact_messages`，默认关闭。
 
-推荐只在已开启的会话成功结束一个回合且有实质新结果时自动更新。公告来源是当前工作区所用 GitHub 账号的星标列表：逐页读完整份列表，只查看公开仓库的发布公告。新加星标或换账号后，第一次检查只记录当前版本，不作为新公告推荐。
+侧栏「推荐」对应英文 **Recommended**，支持打开真实产物和发布公告、发回原会话、反馈和手动刷新。推荐开关 `chat.suggestions.<sessionId>.enabled` 通过 `config` 读写，仅限发起调用的会话及其所属工作区，参见 `ConfigSessionSuggestionFields.kt`。
+
+`SuggestionUseCase.kt` 在原有生成流程中按素材编号核对依据，原有推荐卡片内展示方案依据、2 至 4 个步骤和收益取舍。查看不执行，点击「按此方案继续」才发送这句指令、标题和编号步骤，不附依据或取舍。合并保留旧卡和反馈，无方案的卡仍按原方式追问。
+
+推荐只在已开启的会话成功结束一个回合且有实质新结果时自动更新，同一素材不重复生成。进入推荐页会另行核对星标发布，5 分钟内不重复，手动刷新可强制检查。公告来源是当前工作区所用 GitHub 账号的星标列表：逐页读完整份列表，只查看公开仓库的发布公告。新加星标或换账号后，第一次检查只记录当前版本，不作为新公告推荐。
 
 | 用户能做什么 | 界面入口（file:line） | Agent 有对应工具吗 | 工具名与入口（file:line） | 差距说明 |
 |---|---|---|---|---|
@@ -160,9 +168,9 @@
 
 | 用户能做什么 | 界面入口（file:line） | Agent 有对应工具吗 | 工具名与入口（file:line） | 差距说明 |
 |---|---|---|---|---|
-| 导出备份到本地文件 | `feature/backup/presentation/BackupSection.kt:357`（`exportLauncher`）、`BackupViewModel.kt:133` | 无 | 未找到 | **缺口**：导出要系统文件选择器 + 加密口令，agent 无法代做 |
-| 从备份导入/恢复 | `BackupSection.kt:380`（`viewModel.import`）、`BackupViewModel.kt:149` | 无 | 未找到 | **缺口** |
-| 改导出范围（8 个开关） | `BackupSection.kt:135-195` | 有 | `config` `backup.providers` / `.remote_connections` / `.chat_history` / `.mcp_servers` / `.permission_rules` / `.app_settings` / `.workspace_files` / `.memory_and_soul`（`feature/settings/data/ConfigBackupFields.kt:54-71`） | 无 |
+| 导出备份到本地文件 | `feature/backup/presentation/BackupSection.kt:124`、`BackupViewModel.kt:151` | 无 | 未找到 | 系统文件选择器指定目标，输出流成功关闭后才报告导出成功 |
+| 从备份导入/恢复 | `BackupSection.kt:416`、`BackupViewModel.kt:209` | 无 | 未找到 | 只处理供应商冲突时不按工作区过滤项目记忆；列出工作区时保留勾选范围 |
+| 改导出范围（9 个开关） | `BackupSection.kt:170-250` | 部分 | `config` `backup.providers` / `.remote_connections` / `.chat_history` / `.mcp_servers` / `.permission_rules` / `.app_settings` / `.workspace_files` / `.memory_and_soul`（`feature/settings/data/ConfigBackupFields.kt`） | 项目记忆在界面单独勾选，配置通道未提供对应开关 |
 | 网络备份目标增删改/测试连通 | `BackupSection.kt:336`（上传入口）、`BackupViewModel.kt:345`、`:355`、`:359` | 无 | 未找到 | **缺口** |
 | 上传到网络目标 / 从网络恢复 | `BackupSection.kt:336`、`:338`、`BackupViewModel.kt:374`、`:446` | 无 | 未找到 | **缺口** |
 

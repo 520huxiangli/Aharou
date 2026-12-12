@@ -9,6 +9,7 @@ import com.aharou.feature.agent.domain.inbox.InboxDirectory
 import com.aharou.feature.agent.domain.inbox.SharedInbox
 import com.aharou.feature.agent.domain.memory.MemoryRepository
 import com.aharou.feature.agent.domain.model.AgentContext
+import com.aharou.feature.agent.domain.model.AgentMessage
 import com.aharou.feature.agent.domain.model.WorkspaceRef
 import com.aharou.feature.agent.domain.rule.RuleRepository
 import com.aharou.feature.agent.domain.skill.SkillRepository
@@ -51,7 +52,8 @@ class SystemPromptProvider @Inject constructor(
     private val ruleRepository: RuleRepository,
     private val chatSessionDao: ChatSessionDao,
     private val sharedInbox: SharedInbox,
-    private val containerProfileResolver: com.aharou.feature.agent.domain.container.ContainerProfileResolver, private val projectIndex: ProjectIndex
+    private val containerProfileResolver: com.aharou.feature.agent.domain.container.ContainerProfileResolver, private val projectIndex: ProjectIndex,
+    private val memoryPolicy: SessionMemoryPolicy,
 ) {
     // 抽象独立的 Source
     interface PromptSource {
@@ -486,18 +488,21 @@ class SystemPromptProvider @Inject constructor(
         private val cachedByKey = ConcurrentHashMap<SourceCacheKey, CachedList>()
 
         /** 系统提示词里只留记忆纪律这段静态规则：清单随记忆写入而变，留在 system 会打断输入缓存。 */
-        override fun build(ctx: AgentContext): String? = memoryDiscipline()
+        override fun build(ctx: AgentContext): String? =
+            if (memoryMode(ctx.sessionId) == SessionMemoryMode.NORMAL) memoryDiscipline() else null
 
         /** 记忆清单正文：注入到当轮 user 消息前缀（见 [MemoryPrefixInjector]），不进 system。 */
-        fun listContent(ctx: AgentContext): String? {
+        fun listContent(ctx: AgentContext): CachedList? {
+            val mode = memoryMode(ctx.sessionId)
+            if (mode == SessionMemoryMode.INDEPENDENT) return null
             val key = SourceCacheKey(ctx.sessionId, ctx.projectRoot)
             val query = ctx.currentUserText
             val cached = cachedByKey[key]
-            if (cached != null && !memoryRepository.isTopicDrift(cached.query, query)) {
-                return cached.content.ifEmpty { null }
+            if (cached != null && cached.mode == mode && !memoryRepository.isTopicDrift(cached.query, query)) {
+                return cached
             }
             val memories = try {
-                memoryRepository.listMemoriesForPrompt(ctx.projectRoot, query)
+                memoryRepository.listMemoriesForPrompt(ctx.projectRoot, query, allowedScope = mode.allowedScope)
             } catch (e: Exception) {
                 FileLogger.w(TAG, "生成记忆清单失败，本轮不注入清单: ${e.message}", e)
                 return null
@@ -505,13 +510,14 @@ class SystemPromptProvider @Inject constructor(
             // 清单末尾附一行规模反馈：注入有 60 条硬上限，让模型知道看到的只是一部分抽样，
             // 其余要靠 memory(action=search) 取回。总数取不到时退化为只报清单内的条数。
             val totalInScope = try {
-                memoryRepository.countMemories(ctx.projectRoot)
+                memoryRepository.listMemories(ctx.projectRoot, mode.allowedScope).size
             } catch (e: Exception) { memories.size }
-            val content = MemoryPromptRenderer
-                .withScaleNotice(MemoryPromptRenderer.render(memories), memories.size, totalInScope)
-            cachedByKey[key] = CachedList(query, content)
+            val rendered = MemoryPromptRenderer.renderWithNames(memories)
+            val content = MemoryPromptRenderer.withScaleNotice(rendered.content, rendered.names.size, totalInScope)
+            val snapshot = CachedList(query, content, mode, rendered.names)
+            cachedByKey[key] = snapshot
             trimIfNeeded()
-            return content.ifEmpty { null }
+            return snapshot
         }
 
         /** 记忆纪律正文（静态规则，留在 system 里）。 */
@@ -535,7 +541,9 @@ class SystemPromptProvider @Inject constructor(
      *
      * 放外层而不是 [MemoryListSource] 里——那是 inner class，Kotlin 不允许在它内部再声明 class。
      */
-    private data class CachedList(val query: String, val content: String)
+    private data class CachedList(
+        val query: String, val content: String, val mode: SessionMemoryMode, val names: List<String>
+    )
 
     private val staticRuleSource = StaticRuleSource()
     private val subAgentBaseSource = SubAgentBaseSource()
@@ -586,7 +594,7 @@ class SystemPromptProvider @Inject constructor(
     /** 人格（SOUL.md）：外置文件、可由用户/Agent 直接修改；作为身份段注入。 */
     private inner class SoulSource : PromptSource {
         override fun build(ctx: AgentContext): String? =
-            com.aharou.core.soul.SystemPromptBuilder.identitySection(context)
+            if (!memoryMode(ctx.sessionId).readsGlobal) null else com.aharou.core.soul.SystemPromptBuilder.identitySection(context)
                 .takeIf { it.isNotBlank() }
     }
 
@@ -595,7 +603,7 @@ class SystemPromptProvider @Inject constructor(
     /** 记忆（核心档案 + 今日日志尾巴）：外置文件在 filesDir/aharou-global/memory（容器内可读写）。 */
     private inner class AharouMemorySource : PromptSource {
         override fun build(ctx: AgentContext): String? =
-            runCatching { aharouMemoryStore.buildPromptSection() }
+            if (!memoryMode(ctx.sessionId).readsGlobal) null else runCatching { aharouMemoryStore.buildPromptSection() }
                 .onFailure { FileLogger.w(TAG, "读取核心档案失败，本轮不注入 CORE/GLOBAL: ${it.message}", it) }
                 .getOrNull()
                 ?.takeIf { it.isNotBlank() }
@@ -896,7 +904,20 @@ class SystemPromptProvider @Inject constructor(
      * 不放进 system 是因为 Anthropic 的 cache_control 断点在 tools 末尾与最后一条文本块上：
      * 记忆每写一次 system 前缀就整段变化，断点之后全部重新计费；挂在 user 消息上只影响本轮增量。
      */
-    fun memoryPrefixBlock(agentContext: AgentContext): String? {
+    fun memoryPrefixBlock(agentContext: AgentContext): String? =
+        memorySnapshot(agentContext)?.content?.ifEmpty { null }
+
+    internal fun memoryMode(sessionId: String?) = memoryPolicy.effectiveMode(sessionId)
+
+    internal fun applyMemoryPrefix(ctx: AgentContext, messages: List<AgentMessage>): List<AgentMessage> {
+        val snapshot = memorySnapshot(ctx)
+        val result = MemoryPrefixInjector.inject(messages, snapshot?.content)
+        // 预览、没有用户消息或已有标记都不算本次套用，不能仅凭候选列表记账。
+        memoryPolicy.recordInjection(ctx.sessionId, if (result === messages) emptyList() else snapshot?.names.orEmpty())
+        return result
+    }
+
+    private fun memorySnapshot(agentContext: AgentContext): CachedList? {
         if (InjectionBlock.MEMORIES.key in promptFragmentCatalog.disabledBlocks()) return null
         if (agentContext.agentDefinition?.let { InjectPart.MEMORY !in it.inject } == true) return null
         return memoryListSource.listContent(agentContext)

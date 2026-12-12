@@ -233,10 +233,8 @@ fun CodeEditorScreen(
                     Toast.makeText(context, savedText, Toast.LENGTH_SHORT).show()
                     saveState.complete(request, latestActivePath, text)?.invoke()
                 }
-                is SaveResult.Conflict -> {
-                    saveState.failed(request)
-                    saveState.conflict = result
-                }
+                // 冲突仍可通过覆盖完成原请求，不能提前丢掉保存后的退出或切换动作。
+                is SaveResult.Conflict -> saveState.conflict = result
                 is SaveResult.Error -> {
                     saveState.failed(request)
                     Toast.makeText(context, result.detail ?: saveFailedText, Toast.LENGTH_LONG).show()
@@ -595,14 +593,19 @@ fun CodeEditorScreen(
         EditorSaveConflictDialog(
             diskContent = conflict.diskContent,
             localContent = conflict.request.content,
-            onOverwrite = { saveState.conflict = null; viewModel.saveForce(conflict.request) },
-            onUseDisk = {
-                saveState.conflict = null
-                session.forget(conflict.request.path)
-                if (conflict.request.path == activePath) saveState.discardSnapshot(activePath)
-                viewModel.reloadFromDisk(conflict.request.path)
+            onOverwrite = {
+                if (saveState.resolveConflict(conflict.request, overwrite = true)) {
+                    viewModel.saveForce(conflict.request)
+                }
             },
-            onDismiss = { saveState.conflict = null }
+            onUseDisk = {
+                if (saveState.resolveConflict(conflict.request, overwrite = false)) {
+                    session.forget(conflict.request.path)
+                    if (conflict.request.path == activePath) saveState.discardSnapshot(activePath)
+                    viewModel.reloadFromDisk(conflict.request.path)
+                }
+            },
+            onDismiss = { saveState.resolveConflict(conflict.request, overwrite = false) }
         )
     }
 

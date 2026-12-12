@@ -6,7 +6,6 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.aharou.core.net.AppProxy
 import com.aharou.feature.agent.domain.memory.Memory
-import com.aharou.feature.agent.domain.memory.MemoryArchiveInfo
 import com.aharou.feature.agent.domain.memory.MemoryCompactReport
 import com.aharou.feature.agent.domain.memory.MemoryOrganizeReport
 import com.aharou.feature.agent.domain.memory.MemoryScope
@@ -276,36 +275,34 @@ class SettingsViewModel @Inject constructor(
     // ── 记忆浏览与编辑（设置页「记忆」分区） ──
     // 状态与逻辑都在 MemorySettingsController，这里只转发，免得这个 ViewModel 继续膨胀。
 
-    val memoryScope: StateFlow<MemoryScope> get() = memorySettings.scope
-    val memoryEntries: StateFlow<List<Memory>> get() = memorySettings.entries
-    val memoryArchives: StateFlow<List<MemoryArchiveInfo>> get() = memorySettings.archives
+    internal val memoryPage get() = memorySettings.page
     val memoryActionError: StateFlow<MemoryActionError?> get() = memorySettings.actionError
     val compacting: StateFlow<Boolean> get() = memorySettings.compacting
     val compactResult: StateFlow<MemoryCompactReport?> get() = memorySettings.compactResult
     val distilling: StateFlow<Boolean> get() = memorySettings.distilling
     val distillResult: StateFlow<DistillOutcome?> get() = memorySettings.distillResult
-    val memoryRecallTesting: StateFlow<Boolean> get() = memorySettings.recallTesting
-    val memoryRecallReport: StateFlow<MemoryRecallReport?> get() = memorySettings.recallReport
 
     fun memoryProjectRoot(): String? = memorySettings.projectRoot()
 
-    fun setMemoryScope(scope: MemoryScope) = memorySettings.setScope(scope)
+    fun setMemoryScope(scope: MemoryScope) { viewModelScope.launch { memorySettings.setScope(scope) } }
 
-    fun refreshMemory() = memorySettings.refresh()
+    fun refreshMemory() { viewModelScope.launch { memorySettings.refresh() } }
 
     fun consumeMemoryActionError() = memorySettings.consumeActionError()
 
-    suspend fun saveMemoryEntry(
+    internal suspend fun saveMemoryEntry(
+        page: MemoryPage,
         name: String,
         description: String,
         content: String,
         type: MemoryType?,
-        pending: Boolean? = null
-    ): Boolean = memorySettings.save(name, description, content, type, pending)
+        pending: Boolean?,
+        original: Memory? = null,
+    ): Boolean = memorySettings.save(page, name, description, content, type, pending, original)
 
-    suspend fun deleteMemoryEntry(name: String): Boolean = memorySettings.delete(name)
+    internal suspend fun deleteMemoryEntry(page: MemoryPage, target: Memory) = memorySettings.delete(page, target)
 
-    suspend fun restoreMemoryArchive(fileName: String): Boolean = memorySettings.restore(fileName)
+    internal suspend fun restoreMemoryArchive(page: MemoryPage, fileName: String) = memorySettings.restore(page, fileName)
 
     fun compactMemory() {
         if (memorySettings.compacting.value) return
@@ -329,13 +326,6 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun consumeDistillResult() = memorySettings.consumeDistillResult()
-
-    fun testMemoryRecall(query: String) {
-        if (memorySettings.recallTesting.value) return
-        viewModelScope.launch { memorySettings.testRecall(query) }
-    }
-
-    fun clearMemoryRecallReport() = memorySettings.clearRecallReport()
 
     private companion object {
         /** Shizuku 静默安装的超时（大包 pm install 要几十秒）。 */

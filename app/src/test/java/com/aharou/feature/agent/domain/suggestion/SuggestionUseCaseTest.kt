@@ -1,12 +1,21 @@
 package com.aharou.feature.agent.domain.suggestion
 
+import com.aharou.feature.agent.domain.model.AgentMessage
+import com.aharou.feature.agent.domain.provider.AIProvider
+import com.aharou.feature.agent.domain.provider.AIResponse
+import com.aharou.feature.agent.domain.provider.OneShotProviderFactory
+import com.aharou.feature.vault.VaultRepository
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.slot
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -41,6 +50,93 @@ class SuggestionUseCaseTest {
         coEvery { repository.collect(any(), any()) } answers { material }
         every { repository.fallback(any()) } returns emptyList()
         coEvery { composer.compose(any(), any(), any()) } answers { SuggestionComposer.ComposeResult("", modelCards) }
+    }
+
+    @Test fun attachmentAloneStillUsesLocalFallbackWithoutCreatingProvider() = runTest {
+        val factory = mockk<OneShotProviderFactory>()
+        val files = listOf(card("open").copy(artifactPath = "reports/draft.md"))
+        val inputs = SuggestionRepository.Material(artifacts = files)
+        assertEquals(files, SuggestionComposer(factory, mockk()).compose(session, inputs, files).suggestions)
+        coVerify(exactly = 0) { factory.create(any()) }
+    }
+
+    @Test fun plansResolveOnlyRequestEvidenceAndNeverUseAttachmentBodiesOrDirectories() = runTest {
+        val factory = mockk<OneShotProviderFactory>()
+        val provider = mockk<AIProvider>()
+        val vault = mockk<VaultRepository>()
+        every { vault.redact(any()) } answers { firstArg<String>() }
+        every { vault.redact("masked.md") } returns "[masked]"
+        coEvery { factory.create(session) } returns provider
+        val messages = slot<List<AgentMessage>>()
+        val response = listOf("C1", "T1", "F1").joinToString(",") { id ->
+            """{"title":"review","prompt":"review $id","source":"invented","plan":{"evidenceId":"$id","evidence":"invented","steps":["inspect","compare"],"tradeoff":"extra time"}}"""
+        }
+        coEvery { provider.complete(any(), capture(messages), emptyList()) } returns AIResponse("""{"suggestions":[$response]}""")
+        val inputs = material.copy(
+            transcript = "用户：review\n/fixture/private/report.md",
+            reminderLines = listOf("check draft"),
+            artifacts = listOf("draft.md", "masked.md", "credentials.txt").map { name ->
+                card("hidden action").copy(artifactPath = "private/$name", body = "hidden body", title = "hidden title")
+            },
+        )
+        val result = SuggestionComposer(factory, vault).compose(session, inputs, emptyList())
+        coVerify(exactly = 1) { provider.complete(any(), any(), any()) }
+        val request = (messages.captured.single() as AgentMessage.UserMessage).content
+        val expected = listOf("[C1] 会话：用户：review", "[T1] 待办：check draft", "[F1] 会话附件：draft.md")
+        expected.forEach { assertTrue(request.contains(it)) }
+        listOf("private", "hidden", "masked.md", "credentials.txt").forEach { assertFalse(request.contains(it)) }
+        assertEquals(expected, result.suggestions.map { it.plan?.evidence })
+        assertEquals(listOf("会话", "待办", "会话附件"), result.suggestions.map { it.source })
+        assertEquals(listOf("inspect", "compare"), result.suggestions.first().plan?.steps)
+        assertEquals("extra time", result.suggestions.first().plan?.tradeoff)
+    }
+
+    @Test fun invalidPlansFallBackPerCardWithoutDiscardingValidSiblingsOrOldFormat() = runTest {
+        val factory = mockk<OneShotProviderFactory>()
+        val provider = mockk<AIProvider>()
+        coEvery { factory.create(session) } returns provider
+        val subject = SuggestionComposer(factory, mockk())
+        val valid = """{"evidenceId":"C1","steps":["one","two"],"tradeoff":"time"}"""
+        for (bad in listOf("false", "[]", valid.replace("C1", "C99"), valid.replace("\"two\"", "42"),
+            valid.replace("two", "one"), valid.replace("time", " "), valid.replace("evidenceId", "evidence"))) {
+            coEvery { provider.complete(any(), any(), any()) } returns AIResponse(
+                """{"suggestions":[{"title":"a","prompt":"a","plan":$bad},{"title":"b","prompt":"b"},{"title":"c","prompt":"c","plan":$valid}]}"""
+            )
+            val cards = subject.compose(session, material, emptyList()).suggestions
+            assertEquals(listOf("a", "b", "c"), cards.map { it.prompt })
+            assertEquals(listOf(false, false, true), cards.map { it.plan != null })
+        }
+    }
+
+    @Test(expected = CancellationException::class)
+    fun cancelledPlanRequestDoesNotProduceFallbackCards() = runTest {
+        val factory = mockk<OneShotProviderFactory>()
+        val provider = mockk<AIProvider>()
+        coEvery { factory.create(session) } returns provider
+        coEvery { provider.complete(any(), any(), any()) } throws CancellationException("cancelled")
+        SuggestionComposer(factory, mockk()).compose(session, material, listOf(card("fallback")))
+        Unit
+    }
+
+    @Test fun legacyCardUpgradesOnceWithoutLosingFeedbackOrResurrectingAfterDismissal() = runTest {
+        val legacy = Json.decodeFromString<Suggestion>(
+            """{"id":"legacy","title":"old","body":"text","prompt":"check draft","source":"test"}"""
+        )
+        assertEquals(null, legacy.plan)
+        modelCards = listOf(legacy)
+        val old = useCase.generate(session, root).suggestions.single()
+        useCase.feedback(session, root, old.id, -1)
+        val planned = legacy.copy(title = "new", prompt = "check   draft",
+            plan = SuggestionPlan("[C1] 会话：synthetic transcript", listOf("read", "check"), "time"))
+        modelCards = listOf(planned)
+        val updated = useCase.generate(session, root, force = true).suggestions.single()
+        assertEquals(planned.copy(id = old.id, feedback = -1, createdAt = old.createdAt), updated)
+        assertEquals(updated, Json.decodeFromString<Suggestion>(Json.encodeToString(updated)))
+        modelCards = listOf(legacy)
+        assertEquals(updated, useCase.generate(session, root, force = true).suggestions.single())
+        useCase.dismiss(session, root, old.id, emptyList())
+        modelCards = listOf(planned)
+        assertTrue(useCase.generate(session, root, force = true).suggestions.isEmpty())
     }
 
     @Test fun reopeningHistoryAndReplayingOlderOrIdenticalEventsSkipCollectionAndModel() = runTest {

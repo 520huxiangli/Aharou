@@ -2,6 +2,8 @@ package com.aharou.feature.agent.domain.suggestion
 
 import android.content.Context
 import com.aharou.core.memory.AharouMemoryStore
+import com.aharou.feature.agent.domain.prompt.SessionMemoryMode
+import com.aharou.feature.agent.domain.prompt.SessionMemoryPolicy
 import com.aharou.core.privacy.OutboundMasker
 import com.aharou.core.util.MediaRedactor
 import com.aharou.core.util.TextSanitizer
@@ -47,6 +49,7 @@ class SuggestionRepository @Inject constructor(
     private val mode: ExecutionModeHolder,
     private val vault: VaultRepository,
     private val memoryStore: AharouMemoryStore,
+    private val memoryPolicy: SessionMemoryPolicy,
 ) {
     data class Material(
         val memorySummary: String = "",
@@ -92,7 +95,10 @@ class SuggestionRepository @Inject constructor(
             .map { clean(it.subject, 160) }.filter { it.isNotBlank() }.distinct().take(4)
         val topic = (conversation.takeLast(4).map { it.second } + tasks).joinToString("\n")
         val local = mode.currentMode() == ExecutionMode.LOCAL_PROOT
-        val memories = if (memoryStore.isMemoryEnabled()) {
+        // 推荐只取项目偏好；仅全局和独立模式都不应从旧工具结果重建项目记忆。
+        val memoryMode = memoryPolicy.effectiveMode(sessionId)
+        val memories = if (memoryMode != SessionMemoryMode.INDEPENDENT &&
+            memoryMode != SessionMemoryMode.GLOBAL_ONLY && memoryStore.isMemoryEnabled()) {
             val preferences = if (local) projectPreferences(File(projectRoot), topic) else emptyList()
             (sessionMemories(rows) + preferences).map { clean(it, 240) }.filter { it.isNotBlank() }.distinct().take(4)
         } else emptyList()

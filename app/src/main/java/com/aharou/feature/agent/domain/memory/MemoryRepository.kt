@@ -23,12 +23,15 @@ class MemoryRepository @Inject constructor(
         ProjectMemorySource(projectRoot, executionModeHolder, containerInstaller, projectAicodeRoot)
 
     /** 扫描并聚合全局和项目级的 memory。同名 memory 项目级优先。 */
-    fun listMemories(projectRoot: String?, scope: MemoryScope? = null): List<Memory> {
-        if (scope != null) return listMemoriesInScope(scope, projectRoot)
-        return (listMemoriesInScope(MemoryScope.GLOBAL, projectRoot) +
-            listMemoriesInScope(MemoryScope.PROJECT, projectRoot))
-            .groupBy { it.name.lowercase() }
-            .map { it.value.last() }
+    fun listMemories(projectRoot: String?, scope: MemoryScope? = null): List<Memory> =
+        collectMemories(projectRoot, scope, includePending = true)
+
+    private fun collectMemories(projectRoot: String?, scope: MemoryScope?, includePending: Boolean): List<Memory> {
+        val memories = if (scope != null) listMemoriesInScope(scope, projectRoot) else
+            listMemoriesInScope(MemoryScope.GLOBAL, projectRoot) + listMemoriesInScope(MemoryScope.PROJECT, projectRoot)
+        // 项目里的待确认候选不能遮住全局同名的正式条目。
+        val eligible = if (includePending) memories else memories.filterNot { it.pending }
+        return if (scope != null) eligible else eligible.associateBy { it.name.lowercase() }.values.toList()
     }
 
     fun listMemoriesInScope(scope: MemoryScope, projectRoot: String?): List<Memory> =
@@ -65,10 +68,8 @@ class MemoryRepository @Inject constructor(
      *   单条命中数封顶，避免长描述凭字数压过精心填写的 keywords；
      * - 中文没有空格分词，一段 CJK 短语整串几乎不可能原样出现在用户句子里，故对 CJK 词额外
      *   拆成字符二元组（bigram）参与命中，让「代码调研」这类词在「帮我做代码调研」里也能命中；
-     * - 相关度全为 0（含 [query] 为空）时退化为按文件 mtime 倒序，与旧行为一致。
-     *
-     * 排序稳定：相关度 → mtime 倒序 → name 升序，三层都确定，保证同一 (projectRoot, query)
-     * 每次渲染顺序一致，不因目录扫描顺序抖动，避免无谓地打断 KV Cache。
+     * - 空查询供盘点使用；有查询时只有身份与核心档案可以零命中入围。
+     * 同分再比较取用次数、最近使用时间、修改时间和名称。
      */
     fun listMemoriesForPrompt(
         projectRoot: String?,
@@ -76,10 +77,11 @@ class MemoryRepository @Inject constructor(
         // 默认只取注入上限：超过上限的条目本来就不会进系统提示。
         // 「常驻预算盘点」这类统计要传大值，否则只能看到被截断后的那一截，
         // 数出来的 identity 条数会远小于实际（曾经只报出 7 条而实际 18 条）。
-        limit: Int = MAX_INJECTED_MEMORIES
+        limit: Int = MAX_INJECTED_MEMORIES,
+        allowedScope: MemoryScope? = null
     ): List<Memory> {
         val normalizedQuery = query?.trim()?.lowercase().orEmpty()
-        return listMemories(projectRoot)
+        return collectMemories(projectRoot, allowedScope, includePending = false)
             // 事件类（某次测试结果、某天的排查记录）只留档：它们不是跨会话仍成立的知识，
             // 留在清单里只会把真正该被记住的东西挤淡。需要时靠 memory(action=search/read) 取回。
             .filter { it.type.injected }
@@ -95,49 +97,36 @@ class MemoryRepository @Inject constructor(
             // 先算一次分再排序：写在 comparator 里会随比较次数反复重算、反复切词。
             // 打分依赖全库的词频统计（IDF），所以先把候选集整好、算一次文档频数，再逐条打分。
             .let { candidates ->
-                val frequencies = documentFrequencies(candidates)
-                candidates.map { memory ->
+                val frequencies = if (normalizedQuery.isEmpty()) emptyMap() else documentFrequencies(candidates)
+                candidates.mapNotNull { memory ->
+                    val relevance = relevanceScore(memory, normalizedQuery, candidates.size, frequencies)
+                    val pinned = memory.type == MemoryType.IDENTITY || isCoreArchiveName(memory.name)
+                    if (!pinned && normalizedQuery.isNotEmpty() && relevance == 0.0) return@mapNotNull null
                     val usageCount = memoryUsageStore.useCount(memory.scope.name, memory.name)
                     val lastUsed = memoryUsageStore.lastUsedAt(memory.scope.name, memory.name)
-                    PromptCandidate(memory, relevanceScore(memory, normalizedQuery, candidates.size, frequencies), usageCount, lastUsed)
+                    PromptCandidate(memory, pinned, relevance, usageCount, lastUsed)
                 }
             }
-            // 排序目标不是「写得好看」而是「真用得上的先占位」：先看这条过去被取用过没有，
-            // 用过的（≥2 次）整体优先，再在层内按相关度、次数、最近使用与修改时间排。
-            // 否则常驻预算会被「写的时候觉得重要」但从未被读过的条目占满，真正常用的反而被挤回索引。
             .sortedWith(
-                compareByVerifiedUsage()
+                compareByDescending<PromptCandidate> { it.pinned }
                     .thenByDescending { it.relevance }
                     .thenByDescending { it.usageCount }
                     .thenByDescending { it.lastUsedAt }
                     .thenByDescending { it.memory.file?.lastModified() ?: 0L }
                     .thenBy { it.memory.name.lowercase() }
             )
-            // 清单按类型配额：identity 先占名额，剩下的给其他类型。
-            // 否则 60 条会被「用过的事实」占满，红线一条都进不来（全库上千条时这一步才真正生效）。
-            .let { ranked ->
-                val identities = ranked.filter { it.memory.type == MemoryType.IDENTITY }.take(limit)
-                val others = ranked.filterNot { it.memory.type == MemoryType.IDENTITY }
-                identities + others.take((limit - identities.size).coerceAtLeast(0))
-            }
+            .take(limit)
             .map { it.memory }
     }
 
     /** 注入候选：一条记忆 + 它的相关度与使用证据（次数/最近一次）。 */
     private class PromptCandidate(
         val memory: Memory,
+        val pinned: Boolean,
         val relevance: Double,
         val usageCount: Int,
         val lastUsedAt: Long,
     )
-
-    /** 真正被取用过（≥2 次）的条目整体排在前面：一次可能是偶然，两次开始算「常用」。 */
-    private fun compareByVerifiedUsage(): Comparator<PromptCandidate> =
-        compareByDescending {
-            // identity 靠常驻生效、天生不走 read，用「读了几次」排序等于系统性把红线排到后面
-            //（2026-10-28 加使用证据时漏了这层）。它们与「真被用过」的条目同级，层内再比。
-            it.memory.type == MemoryType.IDENTITY || it.usageCount >= VERIFIED_USAGE_THRESHOLD
-        }
 
     /** 注入清单条数上限，供 stats 等只读展示引用，避免两处写死不一致。 */
     fun injectedMemoryLimit(): Int = MAX_INJECTED_MEMORIES
@@ -169,10 +158,6 @@ class MemoryRepository @Inject constructor(
         return System.currentTimeMillis() - maxOf(lastModified, lastUsed) > STALE_MEMORY_MILLIS
     }
 
-    /**
-     * 记忆与当前任务的相关度：对 keywords / name / description 做命中计数后加权求和。
-     * [query] 已 trim + lowercase；为空直接返回 0，调用方据此退化到 mtime 排序。
-     */
     /**
      * 记忆与当前任务的相关度。
      *
@@ -381,9 +366,6 @@ class MemoryRepository @Inject constructor(
 
         /** 自动降级标记落在用量存储的这个作用域下，与真实使用记录分开。 */
         private const val DEMOTED_SCOPE = "auto-demoted"
-
-        /** 视为「常用」的取用次数下限：一次可能是偶然，两次开始算真在用。 */
-        private const val VERIFIED_USAGE_THRESHOLD = 2
 
         /** 遗忘阈值（天）：超过这么久没改动的普通条目不再注入。 */
         const val STALE_MEMORY_DAYS = 180L

@@ -1,6 +1,18 @@
 package com.aharou.feature.settings.presentation.component
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.FilterChip
+import androidx.compose.runtime.referentialEqualityPolicy
+import com.aharou.feature.settings.presentation.MemoryFilter
+import com.aharou.feature.settings.presentation.hasConflict
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -55,7 +67,6 @@ import com.aharou.feature.settings.presentation.MemoryActionError
 import com.aharou.feature.settings.presentation.SettingsViewModel
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.ArrowLeft
-import compose.icons.feathericons.Search
 import compose.icons.feathericons.Star
 import compose.icons.feathericons.Trash2
 import compose.icons.feathericons.Users
@@ -78,9 +89,22 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
     val store = remember { AharouMemoryStore(context.applicationContext) }
     val trace = remember { MemoryTraceLog(context.applicationContext) }
 
-    val scope by viewModel.memoryScope.collectAsStateWithLifecycle()
-    val entries by viewModel.memoryEntries.collectAsStateWithLifecycle()
-    val archives by viewModel.memoryArchives.collectAsStateWithLifecycle()
+    val page by viewModel.memoryPage.collectAsStateWithLifecycle()
+    val scope = page.scope
+    val entries = page.entries
+    val archives = page.archives
+    val listState = rememberLazyListState()
+    var query by remember(scope, page.root) { mutableStateOf("") }
+    var filter by remember(scope, page.root) { mutableStateOf(MemoryFilter.ALL) }
+    var results by remember(page, query, filter) {
+        mutableStateOf<List<Memory>?>(null, referentialEqualityPolicy())
+    }
+    LaunchedEffect(page, query, filter) {
+        if (!page.loading && !page.failed) {
+            if (query.isNotBlank()) delay(180L)
+            results = page.search(query, filter)
+        }
+    }
     val compacting by viewModel.compacting.collectAsStateWithLifecycle()
     val compactResult by viewModel.compactResult.collectAsStateWithLifecycle()
     val autoOrganize by viewModel.memoryAutoOrganize.collectAsStateWithLifecycle()
@@ -88,15 +112,12 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
     val distilling by viewModel.distilling.collectAsStateWithLifecycle()
     val distillResult by viewModel.distillResult.collectAsStateWithLifecycle()
     val actionError by viewModel.memoryActionError.collectAsStateWithLifecycle()
-    val recallTesting by viewModel.memoryRecallTesting.collectAsStateWithLifecycle()
-    val recallReport by viewModel.memoryRecallReport.collectAsStateWithLifecycle()
 
     var enabled by remember { mutableStateOf(store.isMemoryEnabled()) }
-    var records by remember { mutableStateOf(trace.recent(TRACE_DISPLAY_LIMIT)) }
-    var editing by remember { mutableStateOf<Memory?>(null) }
-    var deleteTarget by remember { mutableStateOf<Memory?>(null) }
-    var showRecallTest by remember { mutableStateOf(false) }
-    var showProfile by remember { mutableStateOf(false) }
+    var records by remember { mutableStateOf(emptyList<MemoryTraceLog.Record>()) }
+    var editing by remember(scope, page.root) { mutableStateOf<Memory?>(null) }
+    var deleteTarget by remember(scope, page.root) { mutableStateOf<Memory?>(null) }
+    var showProfile by remember(scope, page.root) { mutableStateOf(false) }
     var writing by remember { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
 
@@ -106,9 +127,11 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
     LifecycleResumeEffect(Unit) {
         viewModel.refreshMemory()
         viewModel.reloadMemoryAutoOrganize()
-        records = trace.recent(TRACE_DISPLAY_LIMIT)
+        val readTrace = coroutineScope.launch {
+            records = withContext(Dispatchers.IO) { trace.recent(TRACE_DISPLAY_LIMIT) }
+        }
         enabled = store.isMemoryEnabled()
-        onPauseOrDispose { }
+        onPauseOrDispose { readTrace.cancel() }
     }
 
     LaunchedEffect(distillResult) {
@@ -139,6 +162,7 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
     LaunchedEffect(actionError) {
         val error = actionError ?: return@LaunchedEffect
         val messageRes = when (error) {
+            MemoryActionError.STALE -> R.string.mem_center_stale
             MemoryActionError.NO_WORKSPACE -> R.string.memory_error_no_workspace
             MemoryActionError.SAVE_FAILED -> R.string.memory_error_save_failed
             MemoryActionError.DELETE_FAILED -> R.string.memory_error_delete_failed
@@ -158,7 +182,7 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
                     writing = true
                     coroutineScope.launch {
                         try {
-                            if (viewModel.deleteMemoryEntry(target.name)) {
+                            if (viewModel.deleteMemoryEntry(page, target)) {
                                 deleteTarget = null
                                 editing = null
                             }
@@ -175,17 +199,6 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
     }
 
     val editingMemory = editing
-    if (showRecallTest) {
-        MemoryRecallTestSheet(
-            testing = recallTesting,
-            report = recallReport,
-            onRun = viewModel::testMemoryRecall,
-            onDismiss = {
-                showRecallTest = false
-                viewModel.clearMemoryRecallReport()
-            },
-        )
-    }
     if (showProfile) {
         MemoryProfileSheet(
             memories = entries,
@@ -200,6 +213,7 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
                 writing = true
                 try {
                     viewModel.saveMemoryEntry(
+                        page = page,
                         name = "profile-${System.currentTimeMillis()}",
                         description = text.lineSequence().firstOrNull().orEmpty()
                             .trim()
@@ -216,17 +230,20 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
         )
     }
     if (editingMemory != null) {
+        BackHandler { if (!writing) editing = null }
         MemoryEditorPane(
             memory = editingMemory,
-            writing = writing,
+            counterpart = page.counterpart(editingMemory),
+            writing = writing || page.loading,
             onBack = { if (!writing) editing = null },
             onSave = { description, content, confirm ->
                 writing = true
                 coroutineScope.launch {
                     try {
                         val saved = viewModel.saveMemoryEntry(
-                            editingMemory.name, description, content, editingMemory.type,
-                            pending = if (confirm) false else editingMemory.pending
+                            page, editingMemory.name, description, content, editingMemory.type,
+                            pending = if (confirm) false else editingMemory.pending,
+                            original = editingMemory,
                         )
                         if (saved) editing = null
                     } finally { writing = false }
@@ -237,18 +254,16 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
         return
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(bottom = Spacing.xl),
-    ) {
+    val visible = results.orEmpty()
+    LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+        item(key = "maintenance") { Column {
         SettingsGroupHeader(text = stringResource(R.string.memory_settings_title))
         SettingsGroup {
             SettingsRow(
                 icon = FeatherIcons.Users,
                 title = stringResource(R.string.memory_profile_title),
                 subtitle = stringResource(R.string.memory_profile_subtitle),
+                enabled = !page.loading && !page.failed,
                 onClick = { showProfile = true }
             )
         }
@@ -311,60 +326,73 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
                 },
                 onClick = { if (!distilling) viewModel.distillNow() },
             )
-            SettingsDivider()
-            SettingsRow(
-                icon = FeatherIcons.Search,
-                title = stringResource(R.string.memory_recall_title),
-                subtitle = stringResource(R.string.memory_recall_subtitle),
-                onClick = { showRecallTest = true },
-            )
         }
 
         MemorySyncSection()
 
+        } }
+        item(key = "filters") { Column {
         SettingsGroupHeader(text = stringResource(R.string.memory_entries_header))
-        // 跨设备冲突里本机这份仍在生效，但行里只有一个「待确认」标签，看不出还能不能照它执行。
-        val localConflicts = entries.count(::isLocalSideConflict)
-        if (localConflicts > 0) {
-            SettingsGroup {
-                Text(
-                    text = stringResource(R.string.memory_conflict_local_notice, localConflicts),
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = Spacing.lg, vertical = 12.dp),
-                )
-            }
-        }
         SettingsGroup {
             MemoryScopeSelector(
                 current = scope,
                 projectAvailable = projectAvailable,
                 onSelect = viewModel::setMemoryScope,
             )
-        }
-        if (entries.isEmpty()) {
-            SettingsGroup {
-                Text(
-                    text = stringResource(
-                        if (scope == MemoryScope.PROJECT) R.string.memory_entries_empty_project
-                        else R.string.memory_entries_empty
-                    ),
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = Spacing.lg, vertical = 16.dp),
+            Column(Modifier.padding(horizontal = Spacing.lg, vertical = Spacing.sm)) {
+                AppTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    label = stringResource(R.string.mem_center_search),
+                    singleLine = true,
+                    trailingIcon = {
+                        if (query.isNotEmpty()) TextButton(onClick = { query = "" }) {
+                            Text(stringResource(R.string.common_clear))
+                        }
+                    },
                 )
-            }
-        } else {
-            SettingsGroup {
-                entries.forEachIndexed { index, memory ->
-                    if (index > 0) SettingsDivider()
-                    MemoryEntryRow(memory = memory, onClick = { editing = memory })
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                ) {
+                    MemoryFilter.entries.forEach { option ->
+                        val label = when (option) {
+                            MemoryFilter.ALL -> stringResource(R.string.mem_center_all, entries.size)
+                            MemoryFilter.PENDING -> stringResource(R.string.mem_center_pending, page.pendingCount)
+                            MemoryFilter.CONFLICT -> stringResource(R.string.mem_center_conflict, page.conflictCount)
+                        }
+                        FilterChip(
+                            selected = filter == option,
+                            onClick = { filter = option },
+                            label = { Text(label) },
+                        )
+                    }
+                }
+                val notice = when {
+                    page.failed -> R.string.mem_center_failed
+                    page.loading || results == null -> R.string.mem_center_loading
+                    entries.isEmpty() -> if (scope == MemoryScope.PROJECT) R.string.memory_entries_empty_project
+                        else R.string.memory_entries_empty
+                    visible.isEmpty() -> R.string.mem_center_no_match
+                    else -> null
+                }
+                if (notice != null) Text(stringResource(notice), style = MaterialTheme.typography.bodySmall)
+                if (page.failed) TextButton(onClick = viewModel::refreshMemory) {
+                    Text(stringResource(R.string.mem_center_retry))
                 }
             }
         }
-
+        } }
+        itemsIndexed(visible, key = { index, memory -> "entry:$scope:$index:${memory.name}" }) { _, memory ->
+            SettingsGroup {
+                MemoryEntryRow(memory, page.modifiedAt(memory)) { editing = memory }
+            }
+        }
+        item(key = "history") { Column(Modifier.padding(bottom = Spacing.xl)) {
         SettingsGroupHeader(text = stringResource(R.string.memory_archive_header))
-        if (archives.isEmpty()) {
+        if (page.archiveFailed) {
+            TextButton(onClick = viewModel::refreshMemory) { Text(stringResource(R.string.mem_center_archive_retry)) }
+        } else if (archives.isEmpty() && !page.loading) {
             SettingsGroup {
                 Text(
                     text = stringResource(R.string.memory_archive_empty),
@@ -402,7 +430,7 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
                             writing = true
                             coroutineScope.launch {
                                 try {
-                                    viewModel.restoreMemoryArchive(info.fileName)
+                                    viewModel.restoreMemoryArchive(page, info.fileName)
                                 } finally { writing = false }
                             }
                         }) {
@@ -471,8 +499,8 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
                 }
             }
         }
+        } }
     }
-
 }
 
 /** 作用域切换：全局 / 项目。项目无工作区时置灰但仍展示，让用户知道有这么一档。 */
@@ -535,7 +563,7 @@ private fun MemoryScopeTab(
 
 /** 一条记忆：名字 + 摘要。分类只对「事件」标注——它不进注入清单，名字本身看不出这点。 */
 @Composable
-private fun MemoryEntryRow(memory: Memory, onClick: () -> Unit) {
+private fun MemoryEntryRow(memory: Memory, modified: Long, onClick: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -563,9 +591,9 @@ private fun MemoryEntryRow(memory: Memory, onClick: () -> Unit) {
                         modifier = Modifier.padding(start = Spacing.sm),
                     )
                 }
-                if (isLocalSideConflict(memory)) {
+                if (memory.hasConflict()) {
                     Text(
-                        text = stringResource(R.string.memory_entry_local_conflict),
+                        text = stringResource(R.string.mem_center_conflict_label),
                         fontSize = 10.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(start = Spacing.sm),
@@ -580,7 +608,6 @@ private fun MemoryEntryRow(memory: Memory, onClick: () -> Unit) {
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        val modified = memory.file?.lastModified() ?: 0L
         if (modified > 0L) {
             Text(
                 text = formatDate(modified),
@@ -595,6 +622,7 @@ private fun MemoryEntryRow(memory: Memory, onClick: () -> Unit) {
 @Composable
 private fun MemoryEditorPane(
     memory: Memory,
+    counterpart: Memory?,
     writing: Boolean,
     onBack: () -> Unit,
     onSave: (description: String, content: String, confirm: Boolean) -> Unit,
@@ -623,7 +651,25 @@ private fun MemoryEditorPane(
             )
         }
 
-        SettingsGroupHeader(text = memory.name)
+        if (memory.pending) {
+            SettingsGroupHeader(text = stringResource(R.string.mem_center_compare))
+            SettingsGroup {
+                Column(Modifier.padding(Spacing.lg), verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                    if (counterpart == null) {
+                        Text(stringResource(if (isLocalSideConflict(memory)) R.string.mem_center_remote
+                            else R.string.mem_center_unlinked))
+                    } else {
+                        Text(stringResource(R.string.mem_center_reference, counterpart.name),
+                            style = MaterialTheme.typography.titleSmall)
+                        Text(counterpart.description, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(counterpart.content)
+                    }
+                }
+            }
+        }
+        val scope = stringResource(if (memory.scope == MemoryScope.PROJECT) R.string.memory_scope_project
+            else R.string.memory_scope_global)
+        SettingsGroupHeader(text = stringResource(R.string.mem_center_correct, scope, memory.name))
         SettingsGroup {
             Column(modifier = Modifier.padding(horizontal = Spacing.lg, vertical = 12.dp)) {
                 AppTextField(

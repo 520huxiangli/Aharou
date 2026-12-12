@@ -118,7 +118,8 @@ data class FileSearchState(
     val loading: Boolean = false,
     val hits: List<WorkspaceSearchHit> = emptyList(),
     /** 命中数或候选文件数触到上限，结果不完整。 */
-    val truncated: Boolean = false
+    val truncated: Boolean = false,
+    val workspacePath: String = ""
 )
 
 /**

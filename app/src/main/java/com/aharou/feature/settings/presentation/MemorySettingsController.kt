@@ -8,13 +8,16 @@ import com.aharou.feature.agent.domain.memory.MemoryTopicOrganizer
 import com.aharou.feature.agent.domain.memory.MemoryCompactReport
 import com.aharou.feature.agent.domain.memory.MemoryCompactor
 import com.aharou.feature.agent.domain.memory.MemoryDistiller
-import com.aharou.feature.agent.domain.prompt.MemoryPromptRenderer
 import com.aharou.feature.agent.domain.memory.MemoryRepository
 import com.aharou.feature.agent.domain.memory.MemoryScope
 import com.aharou.feature.agent.domain.memory.MemoryType
 import com.aharou.feature.workspace.data.repository.WorkspaceRepository
 import javax.inject.Inject
 import javax.inject.Singleton
+import com.aharou.feature.agent.domain.memory.MemoryWriteResult
+import com.aharou.feature.agent.domain.memory.MemoryConflictSide
+import com.aharou.feature.agent.domain.memory.MemorySource
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -29,31 +32,63 @@ enum class DistillOutcome { WRITTEN, NOTHING }
  *
  * 给枚举而不是文案：界面文案在 strings.xml，这一层不硬编码中文。
  */
-enum class MemoryActionError { NO_WORKSPACE, SAVE_FAILED, DELETE_FAILED, RESTORE_FAILED }
+enum class MemoryActionError { NO_WORKSPACE, SAVE_FAILED, DELETE_FAILED, RESTORE_FAILED, STALE }
 
-/**
- * 检索测试里的一条记忆：它会不会被这句话召回，以及命中了摘要清单的哪个字段。
- *
- * 只标命中字段、不给分数：打分函数是记忆层的私有实现，取不到值；
- * 命中判定复用记忆层自己的切词（[MemoryRepository.termsOf]），口径与真实排序一致。
- */
-data class MemoryRecallHit(
-    val memory: Memory,
-    val hitKeywords: Boolean,
-    val hitName: Boolean,
-    val hitDescription: Boolean,
-    /** 这条会不会连正文一起进常驻段（只有 identity 才会，且受 900/3000 预算约束）。 */
-    val inlined: Boolean = false,
-) {
-    val matched: Boolean get() = hitKeywords || hitName || hitDescription
-}
+internal enum class MemoryFilter { ALL, PENDING, CONFLICT }
 
-/** 一次检索测试的结果；[items] 为空表示当前没有任何会注入的记忆。 */
-data class MemoryRecallReport(
-    val query: String,
-    val items: List<MemoryRecallHit>,
+internal fun Memory.conflictNames(): List<String> = if (!pending) emptyList() else keywords
+    .filter { it.startsWith("conflict:") }
+    .map { it.removePrefix("conflict:").trim() }
+    .filter { it.isNotBlank() }
+    .distinct()
+
+internal fun Memory.hasConflict(): Boolean = pending && (
+    MemoryConflictSide.fromDescription(description) != null || conflictNames().any { !it.equals(name, true) }
+)
+
+// 每轮加载独立快照，切换范围后即使同名也不能沿用旧条目的编辑、归档或检索结果。
+internal class MemoryPage(
+    val scope: MemoryScope,
+    val root: String?,
+    entries: List<Memory> = emptyList(),
+    val archives: List<MemoryArchiveInfo> = emptyList(),
+    val loading: Boolean = false,
+    val failed: Boolean = false,
+    val archiveFailed: Boolean = false,
 ) {
-    val hasHit: Boolean get() = items.any { it.matched }
+    val entries = entries.filter { it.scope == scope }
+    val pendingCount = this.entries.count { it.pending }
+    val conflictCount = this.entries.count { it.hasConflict() }
+    private val byName = this.entries.groupBy { it.name }
+    private val modified = this.entries.associate { it.name to (it.file?.lastModified() ?: 0L) }
+
+    fun modifiedAt(memory: Memory): Long = modified[memory.name] ?: 0L
+
+    fun resolve(hit: Memory): Memory? = if (hit.scope != scope) null else
+        byName[hit.name]?.singleOrNull()?.takeIf { it.version == hit.version }
+
+    fun counterpart(memory: Memory): Memory? {
+        if (memory.scope != scope || MemoryConflictSide.fromDescription(memory.description) != null) return null
+        val name = memory.conflictNames().singleOrNull() ?: return null
+        if (name.equals(memory.name, ignoreCase = true)) return null
+        return byName[name]?.singleOrNull()
+    }
+
+    suspend fun search(query: String, filter: MemoryFilter): List<Memory> = withContext(Dispatchers.Default) {
+        val term = query.trim()
+        if (term.isEmpty() && filter == MemoryFilter.ALL) return@withContext entries
+        entries.filter { memory ->
+            ensureActive()
+            val include = when (filter) {
+                MemoryFilter.ALL -> true
+                MemoryFilter.PENDING -> memory.pending
+                MemoryFilter.CONFLICT -> memory.hasConflict()
+            }
+            include && (term.isEmpty() || memory.name.contains(term, true) ||
+                memory.description.contains(term, true) || memory.keywords.any { it.contains(term, true) } ||
+                memory.content.contains(term, true))
+        }
+    }
 }
 
 /**
@@ -77,17 +112,8 @@ class MemorySettingsController @Inject constructor(
     private val _organizeReport = MutableStateFlow(autoCompactSettings.lastOrganizeReport)
     val organizeReport: StateFlow<MemoryOrganizeReport?> = _organizeReport.asStateFlow()
 
-    /** 当前浏览的作用域：全局 / 项目。 */
-    private val _scope = MutableStateFlow(MemoryScope.GLOBAL)
-    val scope: StateFlow<MemoryScope> = _scope.asStateFlow()
-
-    /** 当前作用域下的记忆条目；项目作用域无工作区时为空。 */
-    private val _entries = MutableStateFlow<List<Memory>>(emptyList())
-    val entries: StateFlow<List<Memory>> = _entries.asStateFlow()
-
-    /** 当前作用域的归档旧版本（覆盖 / 合并前留的底）。 */
-    private val _archives = MutableStateFlow<List<MemoryArchiveInfo>>(emptyList())
-    val archives: StateFlow<List<MemoryArchiveInfo>> = _archives.asStateFlow()
+    private val _page = MutableStateFlow(MemoryPage(MemoryScope.GLOBAL, null, loading = true))
+    internal val page = _page.asStateFlow()
 
     private val _actionError = MutableStateFlow<MemoryActionError?>(null)
     val actionError: StateFlow<MemoryActionError?> = _actionError.asStateFlow()
@@ -106,37 +132,39 @@ class MemorySettingsController @Inject constructor(
     private val _distillResult = MutableStateFlow<DistillOutcome?>(null)
     val distillResult: StateFlow<DistillOutcome?> = _distillResult.asStateFlow()
 
-    /** 检索测试是否在跑，以及上一次的结果（换新输入后整体替换）。 */
-    private val _recallTesting = MutableStateFlow(false)
-    val recallTesting: StateFlow<Boolean> = _recallTesting.asStateFlow()
-
-    private val _recallReport = MutableStateFlow<MemoryRecallReport?>(null)
-    val recallReport: StateFlow<MemoryRecallReport?> = _recallReport.asStateFlow()
 
     /** 项目记忆所属工作区；null 表示当前没有工作区，项目作用域此时不可浏览。 */
     fun projectRoot(): String? = workspaceRepository.currentPath().takeIf { it.isNotBlank() }
 
-    fun setScope(scope: MemoryScope) {
-        if (_scope.value == scope) return
-        _scope.value = scope
-        refresh()
+    suspend fun setScope(scope: MemoryScope) {
+        if (_page.value.scope != scope) refresh(scope)
     }
 
-    /** 重扫当前作用域的条目与归档：设置页每次回到前台、以及每次写操作之后都调。 */
-    fun refresh() {
-        val scope = _scope.value
-        val projectRoot = projectRoot()
-        _entries.value = if (scope == MemoryScope.PROJECT && projectRoot == null) {
-            emptyList()
-        } else {
-            runCatching {
-                // 按作用域严格取（同名不折叠）：另一个作用域的同名条目不该在这里冒出来。
-                memoryRepository.listMemories(projectRoot, scope)
-            }.getOrDefault(emptyList())
+    suspend fun refresh(scope: MemoryScope = _page.value.scope) {
+        val root = if (scope == MemoryScope.PROJECT) projectRoot() else null
+        val request = MemoryPage(scope, root, loading = true)
+        _page.value = request
+        val loaded = withContext(Dispatchers.IO) {
+            if (scope == MemoryScope.PROJECT && root == null) return@withContext MemoryPage(scope, root)
+            val entries = runCatching { memoryRepository.listMemories(root, scope) }
+            val archives = runCatching { memoryRepository.listArchive(scope, root) }
+            MemoryPage(scope, root, entries.getOrDefault(emptyList()), archives.getOrDefault(emptyList()),
+                failed = entries.isFailure, archiveFailed = archives.isFailure)
         }
-        _archives.value = runCatching {
-            memoryRepository.listArchive(scope, projectRoot)
-        }.getOrDefault(emptyList())
+        // 前一次慢读取不能把后一次切区覆盖掉。
+        _page.compareAndSet(request, loaded)
+    }
+
+    private fun current(page: MemoryPage): Boolean {
+        if (page.scope == MemoryScope.PROJECT && page.root == null) {
+            _actionError.value = MemoryActionError.NO_WORKSPACE
+            return false
+        }
+        if (page !== _page.value || (page.scope == MemoryScope.PROJECT && page.root != projectRoot())) {
+            _actionError.value = MemoryActionError.STALE
+            return false
+        }
+        return true
     }
 
     /** 界面提示完写失败后调用。 */
@@ -144,48 +172,50 @@ class MemorySettingsController @Inject constructor(
         _actionError.value = null
     }
 
-    suspend fun save(
+    internal suspend fun save(
+        page: MemoryPage,
         name: String,
         description: String,
         content: String,
         type: MemoryType?,
-        pending: Boolean? = null
+        pending: Boolean?,
+        original: Memory?,
     ): Boolean {
-        val scope = _scope.value
-        val projectRoot = projectRoot()
-        if (scope == MemoryScope.PROJECT && projectRoot == null) {
-            _actionError.value = MemoryActionError.NO_WORKSPACE
+        if (!current(page)) return false
+        if (original != null && (name != original.name || page.resolve(original) == null)) {
+            _actionError.value = MemoryActionError.STALE
             return false
         }
-        val saved = withContext(Dispatchers.IO) {
-            memoryRepository.saveMemory(name, description, content, scope, projectRoot, type, pending = pending)
+        val result = withContext(Dispatchers.IO) {
+            memoryRepository.writeMemory(
+                name, description, content, page.scope, page.root, type, pending = pending,
+                expectedVersion = if (original == null) MemorySource.VERSION_NEW else original.version.ifBlank { null },
+            )
         }
-        _actionError.value = if (saved) null else MemoryActionError.SAVE_FAILED
-        if (saved) refresh()
-        return saved
+        _actionError.value = when (result) {
+            MemoryWriteResult.Success -> null
+            is MemoryWriteResult.VersionConflict -> MemoryActionError.STALE
+            is MemoryWriteResult.Failure -> MemoryActionError.SAVE_FAILED
+        }
+        if (result == MemoryWriteResult.Success) refresh()
+        return result == MemoryWriteResult.Success
     }
 
-    suspend fun delete(name: String): Boolean {
-        val scope = _scope.value
-        val projectRoot = projectRoot()
-        if (scope == MemoryScope.PROJECT && projectRoot == null) {
-            _actionError.value = MemoryActionError.NO_WORKSPACE
+    internal suspend fun delete(page: MemoryPage, target: Memory): Boolean {
+        if (!current(page)) return false
+        if (page.resolve(target) == null) {
+            _actionError.value = MemoryActionError.STALE
             return false
         }
-        val deleted = withContext(Dispatchers.IO) { memoryRepository.deleteMemory(name, scope, projectRoot) }
+        val deleted = withContext(Dispatchers.IO) { memoryRepository.deleteMemory(target.name, page.scope, page.root) }
         _actionError.value = if (deleted) null else MemoryActionError.DELETE_FAILED
         if (deleted) refresh()
         return deleted
     }
 
-    suspend fun restore(fileName: String): Boolean {
-        val scope = _scope.value
-        val projectRoot = projectRoot()
-        if (scope == MemoryScope.PROJECT && projectRoot == null) {
-            _actionError.value = MemoryActionError.NO_WORKSPACE
-            return false
-        }
-        val restored = withContext(Dispatchers.IO) { memoryRepository.restoreArchive(fileName, scope, projectRoot) }
+    internal suspend fun restore(page: MemoryPage, fileName: String): Boolean {
+        if (!current(page)) return false
+        val restored = withContext(Dispatchers.IO) { memoryRepository.restoreArchive(fileName, page.scope, page.root) }
         _actionError.value = if (restored) null else MemoryActionError.RESTORE_FAILED
         if (restored) refresh()
         return restored
@@ -260,51 +290,4 @@ class MemorySettingsController @Inject constructor(
     fun consumeDistillResult() {
         _distillResult.value = null
     }
-
-    /**
-     * 检索测试：拿用户的一句话原样喂给注入清单（[MemoryRepository.listMemoriesForPrompt]），
-     * 看它会把哪几条排到前面、各靠哪个字段命中。
-     *
-     * 只读：不写文件、不记使用次数、不动排序缓存。数据源就是真实的注入路径，
-     * 不在这里另写一套检索，免得测出来的结果与线上不一致。
-     */
-    suspend fun testRecall(query: String) {
-        val trimmed = query.trim()
-        if (trimmed.isEmpty()) return
-        _recallTesting.value = true
-        val projectRoot = projectRoot()
-        val hits = withContext(Dispatchers.IO) {
-            runCatching {
-                val normalized = trimmed.lowercase()
-                // 常驻判定用完整候选算（不能被清单上限截断），与注入侧同一套预算口径。
-                val inlinedNames = MemoryPromptRenderer.inlineBudgetReport(
-                    memoryRepository.listMemoriesForPrompt(projectRoot, trimmed, limit = Int.MAX_VALUE)
-                ).inlined.toSet()
-                memoryRepository.listMemoriesForPrompt(projectRoot, trimmed)
-                    .take(RECALL_DISPLAY_LIMIT)
-                    .map { memory ->
-                        MemoryRecallHit(
-                            memory = memory,
-                            hitKeywords = memory.keywords.any { keyword ->
-                                memoryRepository.termsOf(keyword).any { it in normalized }
-                            },
-                            hitName = memoryRepository.termsOf(memory.name).any { it in normalized },
-                            hitDescription = memoryRepository.termsOf(memory.description)
-                                .any { it in normalized },
-                            inlined = memory.name in inlinedNames,
-                        )
-                    }
-            }.getOrDefault(emptyList())
-        }
-        _recallTesting.value = false
-        _recallReport.value = MemoryRecallReport(trimmed, hits)
-    }
-
-    /** 关掉弹层后清掉结果，下次打开从空开始。 */
-    fun clearRecallReport() {
-        _recallReport.value = null
-    }
 }
-
-/** 检索测试最多展示几条：与用户核对摘要的量级相称，再长就没人看了。 */
-private const val RECALL_DISPLAY_LIMIT = 10

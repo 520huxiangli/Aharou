@@ -1,6 +1,7 @@
 package com.aharou.feature.agent.data.repository
 
 import android.content.Context
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
@@ -11,7 +12,6 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.aharou.core.datastore.preferencesCorruptionHandler
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -42,7 +42,8 @@ data class ChatAppearance(
     /** 背景模糊半径（dp）；0 不模糊。API 31 以下系统不支持，渲染层会忽略。 */
     val backgroundBlurDp: Int = 0,
     /** 背景压暗程度 0..1：背景图偏亮时靠它把正文衬出来。 */
-    val backgroundDim: Float = 0f
+    val backgroundDim: Float = 0f,
+    val compactMessages: Boolean = false
 )
 
 @Singleton
@@ -57,6 +58,7 @@ class ChatAppearanceRepository @Inject constructor(
         val ASSISTANT_FOLLOWS = booleanPreferencesKey("bubble_assistant_follows_skin")
         val ASSISTANT_COLOR = longPreferencesKey("bubble_assistant_color")
         val ASSISTANT_ALPHA = floatPreferencesKey("bubble_assistant_alpha")
+        val COMPACT_MESSAGES = booleanPreferencesKey("compact_messages")
         val CORNER = intPreferencesKey("bubble_corner_dp")
         val BACKGROUND_IMAGE = stringPreferencesKey("background_image")
         val BACKGROUND_BLUR = intPreferencesKey("background_blur_dp")
@@ -66,7 +68,9 @@ class ChatAppearanceRepository @Inject constructor(
         const val NO_COLOR = -1L
     }
 
-    val settingsFlow: Flow<ChatAppearance> = context.chatAppearanceDataStore.data.map { prefs ->
+    val settingsFlow: Flow<ChatAppearance> = context.chatAppearanceDataStore.data.map { decode(it) }
+
+    private fun decode(prefs: Preferences): ChatAppearance =
         ChatAppearance(
             userBubbleFollowsSkin = prefs[USER_FOLLOWS] ?: true,
             userBubbleColor = prefs[USER_COLOR]?.takeIf { it != NO_COLOR },
@@ -78,14 +82,16 @@ class ChatAppearanceRepository @Inject constructor(
             bubbleCornerDp = prefs[CORNER] ?: 14,
             backgroundImagePath = prefs[BACKGROUND_IMAGE]?.takeIf { it.isNotBlank() },
             backgroundBlurDp = prefs[BACKGROUND_BLUR] ?: 0,
-            backgroundDim = prefs[BACKGROUND_DIM] ?: 0f
+            backgroundDim = prefs[BACKGROUND_DIM] ?: 0f,
+            compactMessages = prefs[COMPACT_MESSAGES] ?: false
         )
-    }
 
     /** 一次性写入整份设置：气泡项之间有联动，逐字段 setter 容易写出中间态。 */
     suspend fun update(transform: (ChatAppearance) -> ChatAppearance) {
-        val next = transform(settingsFlow.first())
         context.chatAppearanceDataStore.edit { prefs ->
+            // 读和改必须在同一事务内，否则并发修改不同字段也会互相覆盖。
+            val next = transform(decode(prefs))
+            prefs[COMPACT_MESSAGES] = next.compactMessages
             prefs[USER_FOLLOWS] = next.userBubbleFollowsSkin
             prefs[USER_COLOR] = next.userBubbleColor ?: NO_COLOR
             prefs[USER_ALPHA] = next.userBubbleAlpha

@@ -4,6 +4,8 @@ import com.aharou.core.memory.MemoryTraceLog
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.model.AgentMessage
 import com.aharou.feature.agent.domain.prompt.PromptFileResolver
+import com.aharou.feature.agent.domain.prompt.SessionMemoryMode
+import com.aharou.feature.agent.domain.prompt.SessionMemoryPolicy
 import com.aharou.core.privacy.OutboundMasker
 import com.aharou.feature.agent.domain.privacy.maskIfNeeded
 import com.aharou.feature.agent.domain.privacy.restoreIfNeeded
@@ -13,7 +15,6 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -38,7 +39,10 @@ class MemoryCurator @Inject constructor(
     private val memoryRepository: MemoryRepository,
     private val promptFileResolver: PromptFileResolver,
     private val memoryTrace: MemoryTraceLog,
+    private val sessionMemoryPolicy: SessionMemoryPolicy,
 ) {
+    private fun canWrite(sessionId: String) = sessionMemoryPolicy.effectiveMode(sessionId) == SessionMemoryMode.NORMAL
+
     /** 提示词文件名，与 [PromptFileResolver.resolve] 的路径约定一致。 */
     private fun prompt(): String = promptFileResolver.resolve("agent/memory-curator.md")
 
@@ -55,7 +59,7 @@ class MemoryCurator @Inject constructor(
         transcript: String,
         masker: OutboundMasker? = null,
     ): Int = runCatching {
-        if (transcript.isBlank()) return@runCatching 0
+        if (transcript.isBlank() || !canWrite(sessionId)) return@runCatching 0
         val systemPrompt = prompt().replace(LEADING_COMMENT, "").trim()
         if (systemPrompt.isEmpty()) return@runCatching 0
 
@@ -67,6 +71,7 @@ class MemoryCurator @Inject constructor(
         val candidates = parseCandidates(response.content.restoreIfNeeded(masker))
         var saved = 0
         for (c in candidates) {
+            if (!canWrite(sessionId)) break
             if (c.scope == MemoryScope.PROJECT && projectRoot.isNullOrBlank()) continue
             val effectiveScope = c.scope
             val existing = memoryRepository.findMemory(c.name, projectRoot, effectiveScope)
@@ -97,11 +102,13 @@ class MemoryCurator @Inject constructor(
                 content = c.content
             )
             val similar = similars.firstOrNull { !it.pending } ?: similars.firstOrNull()
-            if (similar?.pending == true) {
+            if (similar != null && (similar.pending || c.pending)) {
                 if (preserveConflict(c, similar, projectRoot, sessionId)) saved++
                 continue
             }
+            if (!canWrite(sessionId)) break
             val decision = judge(provider, c, similar, masker)
+            if (!canWrite(sessionId)) break
             if (decision == null) {
                 memoryTrace.record(
                     source = MemoryTraceLog.SOURCE_CURATOR,
@@ -142,6 +149,11 @@ class MemoryCurator @Inject constructor(
                     ArbiterAction.MERGE -> {
                         // 只允许改同一作用域里的条目：项目记忆不该改写全局记忆。
                         val merged = decision.mergedContent
+                        if (merged.trim() == similar.content.trim()) continue
+                        if (!similar.canAppendAutomatically(merged)) {
+                            if (preserveConflict(c, similar, projectRoot, sessionId)) saved++
+                            continue
+                        }
                         // 带上裁决时读到的版本：这期间用户手改或主模型改过它，就放弃本轮并入，
                         // 否则后台整理会把刚写进去的新内容整体盖掉——这正是乐观锁要拦的盲写。
                         val write = if (similar.scope == effectiveScope) {
@@ -195,6 +207,7 @@ class MemoryCurator @Inject constructor(
                 scope = effectiveScope,
                 projectRoot = projectRoot,
                 type = c.type,
+                pending = c.pending,
                 // 走「文件必须不存在」：判定与写入之间若是被人抢先建了同名条目，本轮就让位。
                 expectedVersion = MemorySource.VERSION_NEW
             ) == MemoryWriteResult.Success
@@ -202,7 +215,7 @@ class MemoryCurator @Inject constructor(
                 saved++
                 memoryTrace.record(
                     source = MemoryTraceLog.SOURCE_CURATOR,
-                    action = MemoryTraceLog.ACTION_NEW,
+                    action = if (c.pending) MemoryTraceLog.ACTION_CONFLICT else MemoryTraceLog.ACTION_NEW,
                     name = c.name,
                     scope = effectiveScope.name.lowercase(),
                     sessionId = sessionId
@@ -224,25 +237,13 @@ class MemoryCurator @Inject constructor(
         sessionId: String
     ): Boolean {
         if (candidate.scope != existing.scope) return false
-        val hash = MessageDigest.getInstance("SHA-256")
-            .digest(candidate.content.toByteArray(Charsets.UTF_8))
-            .take(6).joinToString("") { "%02x".format(it.toInt() and 0xff) }
-        val baseName = "${candidate.name}_pending_$hash"
-        var name = if (candidate.name.equals(existing.name, ignoreCase = true)) baseName else candidate.name
-        var suffix = 0
-        var sameContent: Memory? = null
-        while (true) {
-            val occupied = memoryRepository.findMemory(name, projectRoot, candidate.scope) ?: break
-            if (occupied.content.trim() == candidate.content.trim()) {
-                sameContent = occupied
-                break
-            }
-            name = "${baseName}_${++suffix}"
-        }
+        val name = memoryRepository.pendingName(candidate.name, candidate.content, existing, projectRoot)
+            ?: return false
         // 旧条目**保持原样**：它正在生效，不该因为新来的候选而当场失效。
         // 旧实现把双方都标 pending，结果是两条都不进上下文——那次改动等于把知识丢了，
         // 比「暂时分不清哪条对」还糟。
         // 冲突关系放 keywords，不写进 description：描述会被永久污染，裁决完也洗不掉。
+        if (!canWrite(sessionId)) return false
         val ok = memoryRepository.writeMemory(
             name = name,
             description = candidate.description,
@@ -252,8 +253,7 @@ class MemoryCurator @Inject constructor(
             type = candidate.type,
             pending = true,
             keywords = listOf("conflict:${existing.name}"),
-            // 同名同内容只是补标记（幂等改写）；否则是新建，按「文件必须不存在」写。
-            expectedVersion = sameContent?.version ?: MemorySource.VERSION_NEW
+            expectedVersion = MemorySource.VERSION_NEW
         ) == MemoryWriteResult.Success
         if (ok) {
             memoryTrace.record(
@@ -360,6 +360,7 @@ class MemoryCurator @Inject constructor(
                         description = description.take(200),
                         content = body.take(2000),
                         scope = if (isProject) MemoryScope.PROJECT else MemoryScope.GLOBAL,
+                        pending = obj["pending"]?.jsonPrimitive?.contentOrNull.equals("true", ignoreCase = true),
                         type = type
                     )
                 }.getOrNull()
@@ -374,6 +375,7 @@ class MemoryCurator @Inject constructor(
         val description: String,
         val content: String,
         val scope: MemoryScope,
+        val pending: Boolean,
         /** 抽取器声明的分类；null 时交给 MemoryParser 启发式推断。 */
         val type: MemoryType? = null
     )

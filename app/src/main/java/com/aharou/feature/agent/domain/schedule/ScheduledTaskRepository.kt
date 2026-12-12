@@ -13,8 +13,7 @@ import kotlinx.coroutines.flow.Flow
 /**
  * 定时任务的读写入口（设置页与调度层共用）。
  *
- * 两条不变量在这里收口：周期不得低于 WorkManager 的下限；停用再启用时把下次运行时间推到
- * 「从现在起一个周期」，否则一启用就会因为 nextRunAt 早已过期而被当成错过。
+ * 周期不得低于 WorkManager 的下限；停用期间错过的执行不补跑，每日任务仍按指定时刻调度。
  */
 @Singleton
 class ScheduledTaskRepository @Inject constructor(
@@ -167,7 +166,11 @@ class ScheduledTaskRepository @Inject constructor(
             dao.upsertPreservingPending(
                 task.copy(
                     enabled = true,
-                    nextRunAt = ScheduledTaskScheduler.nextRunAfter(now, task.intervalMinutes),
+                    nextRunAt = if (task.scheduleType == ScheduledTaskEntity.TYPE_DAILY) {
+                        ScheduledTaskScheduler.nextDailyOccurrence(task.dailyMinuteOfDay, now)
+                    } else {
+                        ScheduledTaskScheduler.nextRunAfter(now, task.intervalMinutes)
+                    },
                     updatedAt = now
                 ),
                 preserveNextRunAt = false,

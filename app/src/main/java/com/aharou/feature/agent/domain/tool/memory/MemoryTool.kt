@@ -18,6 +18,8 @@ import com.aharou.feature.agent.domain.memory.MemorySyncSettings
 import com.aharou.feature.agent.domain.memory.MemoryType
 import com.aharou.feature.agent.domain.memory.MemoryWriteResult
 import com.aharou.feature.agent.domain.model.AgentContext
+import com.aharou.feature.agent.domain.prompt.SessionMemoryMode
+import com.aharou.feature.agent.domain.prompt.SessionMemoryPolicy
 import com.aharou.feature.agent.domain.prompt.MemoryPromptRenderer
 import com.aharou.feature.agent.domain.tool.AbstractContextualTool
 import com.aharou.feature.agent.domain.tool.ParameterType
@@ -49,6 +51,7 @@ class MemoryTool @Inject constructor(
     // 用 Lazy 断环：MemoryCompactor / MemoryDistiller 依赖 AgentWorkflow，而工作流依赖 ToolRegistry -> 本工具。
     private val memoryCompactor: dagger.Lazy<MemoryCompactor>,
     private val memoryDistiller: dagger.Lazy<MemoryDistiller>,
+    private val memoryPolicy: SessionMemoryPolicy,
 ) : AbstractContextualTool() {
     private companion object {
         const val TAG = "MemoryTool"
@@ -209,13 +212,19 @@ class MemoryTool @Inject constructor(
             return ToolResult.Error("scope 仅支持 global 或 project", "INVALID_SCOPE")
         }
         val requestedScope = scopeStr?.let { if (it == "global") MemoryScope.GLOBAL else MemoryScope.PROJECT }
+        val mode = memoryPolicy.effectiveMode(context.sessionId)
+        val hasContent = !(args["content"] as? JsonPrimitive)?.contentOrNull.isNullOrEmpty()
+        if (!mode.permits(action, requestedScope, hasContent)) {
+            return ToolResult.Error("SESSION_MEMORY_MODE: ${mode.name}", "SESSION_MEMORY_MODE")
+        }
+        val readScope = mode.allowedScope ?: requestedScope
         val scope = requestedScope ?: MemoryScope.PROJECT
 
         return try {
             when (action) {
-                "list" -> handleList(context.projectRoot, requestedScope)
-                "search" -> handleSearch(args, context.projectRoot, requestedScope)
-                "read" -> handleRead(memoryName, requestedScope, context.projectRoot)
+                "list" -> handleList(context.projectRoot, readScope)
+                "search" -> handleSearch(args, context.projectRoot, readScope)
+                "read" -> handleRead(memoryName, readScope, context.projectRoot, mode == SessionMemoryMode.NORMAL)
                 "save" -> handleSave(args, memoryName, scope, context.projectRoot, context.sessionId)
                 "edit" -> handleEdit(args, memoryName, scope, context.projectRoot, context.sessionId)
                 "delete" -> handleDelete(memoryName, scope, context.projectRoot, context.sessionId)
@@ -224,11 +233,11 @@ class MemoryTool @Inject constructor(
                 "mindstream" -> handleMindstream(args)
                 "core" -> handleCore(args)
                 "sync" -> handleSync()
-                "stats" -> handleStats(context.projectRoot, requestedScope)
+                "stats" -> handleStats(context.projectRoot, readScope, mode.allowedScope)
                 "undo" -> handleUndo(memoryName, scope, context.projectRoot)
                 "compact" -> handleCompact(context.projectRoot, requestedScope)
                 "distill" -> handleDistill()
-                "recall_test" -> handleRecallTest(args, context.projectRoot)
+                "recall_test" -> handleRecallTest(args, context.projectRoot, mode.allowedScope)
                 else -> ToolResult.Error("不支持的操作: $action", "UNSUPPORTED_ACTION")
             }
         } catch (e: Exception) {
@@ -350,7 +359,6 @@ class MemoryTool @Inject constructor(
             // 一次不中就减词重试，不要直接向模型报「没有」——用户用的词往往比记忆里的长。
             val relaxed = relaxedQueryOf(query)
             if (relaxed.isNotBlank()) {
-                FileLogger.i(TAG, "放宽检索：$query → $relaxed")
                 matched = memoryRepository.searchMemories(relaxed, candidates, limit)
             }
         }
@@ -383,7 +391,7 @@ class MemoryTool @Inject constructor(
      * 计数由 [MemoryUsageStore] 在 read 成功时累积（不写回记忆文件，避免刷 mtime 影响遗忘判定）；
      * 这里只做汇总，供归档决策参考。search 命中不计数——索引命中不等于真用过。
      */
-    private fun handleStats(projectRoot: String?, scope: MemoryScope?): ToolResult {
+    private fun handleStats(projectRoot: String?, scope: MemoryScope?, allowedScope: MemoryScope?): ToolResult {
         val memories = memoryRepository.listMemories(projectRoot, scope)
         if (memories.isEmpty()) return ToolResult.Success(JsonPrimitive("当前没有任何记忆。"))
         val staleCutoff = System.currentTimeMillis() - STALE_DAYS * 24L * 60L * 60L * 1_000L
@@ -403,8 +411,8 @@ class MemoryTool @Inject constructor(
                 neverUsed.take(30).forEach { append("\n- ${it.name}（${it.scope.name.lowercase()}/${it.type.key}）") }
                 if (neverUsed.size > 30) append("\n…其余 ${neverUsed.size - 30} 条未列出")
             }
-            append(inlineBudgetSection(projectRoot))
-            append(injectListSection(projectRoot))
+            append(inlineBudgetSection(projectRoot, allowedScope))
+            append(injectListSection(projectRoot, allowedScope))
         }
         return ToolResult.Success(JsonPrimitive(text))
     }
@@ -414,16 +422,16 @@ class MemoryTool @Inject constructor(
      *
      * 预算判定不在这里重写：候选取注入侧同一份（[MemoryRepository.listMemoriesForPrompt]），
      * 切分逻辑与两个上限常量全部复用 [MemoryPromptRenderer.inlineBudgetReport]，两边口径锁在一处。
-     * 注入侧总是全局 + 项目一起排序、共用一份预算，所以这里不受 scope 参数影响。
+     * 统计的 scope 不改变注入预算，但会话限定的作用域必须在排序前生效。
      */
     /**
      * 本轮注入清单：全库几百条里只有前 N 条进了提示词，但以前只列「被挤出的」，看不到「入选的是谁」，
      * 排查「某条为什么没生效」只能靠反推。
      */
-    private fun injectListSection(projectRoot: String?): String {
-        val injected = memoryRepository.listMemoriesForPrompt(projectRoot)
+    private fun injectListSection(projectRoot: String?, allowedScope: MemoryScope?): String {
+        val injected = memoryRepository.listMemoriesForPrompt(projectRoot, allowedScope = allowedScope)
         if (injected.isEmpty()) return ""
-        val total = memoryRepository.listMemories(projectRoot).size
+        val total = memoryRepository.listMemories(projectRoot, allowedScope).size
         val globalCount = injected.count { it.scope == MemoryScope.GLOBAL }
         val byType = injected.groupingBy { it.type.key }.eachCount()
             .entries.joinToString("、") { "${it.key} ${it.value}" }
@@ -435,10 +443,10 @@ class MemoryTool @Inject constructor(
         }
     }
 
-    private fun inlineBudgetSection(projectRoot: String?): String {
+    private fun inlineBudgetSection(projectRoot: String?, allowedScope: MemoryScope?): String {
         val report = MemoryPromptRenderer.inlineBudgetReport(
             // 统计要看全部候选，不能被注入上限截断：截断后口径会变成「前 60 条里有多少 identity」。
-            memoryRepository.listMemoriesForPrompt(projectRoot, limit = Int.MAX_VALUE)
+            memoryRepository.listMemoriesForPrompt(projectRoot, limit = Int.MAX_VALUE, allowedScope = allowedScope)
         )
         return buildString {
             append("\n\n常驻正文预算（identity 类，全局与项目共用一份：单条上限 ${report.singleEntryLimit} 字符、")
@@ -522,7 +530,7 @@ class MemoryTool @Inject constructor(
         ))
     }
 
-    private fun handleRecallTest(args: Map<String, JsonElement>, projectRoot: String?): ToolResult {
+    private fun handleRecallTest(args: Map<String, JsonElement>, projectRoot: String?, allowedScope: MemoryScope?): ToolResult {
         val query = (args["query"] ?: args["name"])?.jsonPrimitive?.contentOrNull?.trim()
         if (query.isNullOrEmpty()) return ToolResult.Error("recall_test 操作需要 query 参数", "MISSING_QUERY")
         val limit = (args["limit"] as? JsonPrimitive)?.intOrNull ?: 10
@@ -530,13 +538,16 @@ class MemoryTool @Inject constructor(
             return ToolResult.Error("limit 必须为 1–50 的整数", "INVALID_LIMIT")
         }
         val normalized = query.lowercase()
-        val inlinedNames = MemoryPromptRenderer.inlineBudgetReport(
-            memoryRepository.listMemoriesForPrompt(projectRoot, query, limit = Int.MAX_VALUE)
-        ).inlined.toSet()
-        val items = memoryRepository.listMemoriesForPrompt(projectRoot, query).take(limit)
+        val candidates = memoryRepository.listMemoriesForPrompt(projectRoot, query, allowedScope = allowedScope)
+        val items = candidates.take(limit)
         if (items.isEmpty()) {
+            val available = memoryRepository.listMemoriesForPrompt(projectRoot, limit = 1, allowedScope = allowedScope)
+            if (available.isNotEmpty()) {
+                return ToolResult.Success(JsonPrimitive("没有匹配「$query」的记忆。可先用 action=list 看全部名称。"))
+            }
             return ToolResult.Success(JsonPrimitive("召回测试「$query」：当前没有任何可注入的记忆条目。"))
         }
+        val inlinedNames = MemoryPromptRenderer.inlineBudgetReport(candidates).inlined.toSet()
         val lines = items.mapIndexed { index, memory ->
             val hitFields = buildList {
                 if (memory.keywords.any { kw -> memoryRepository.termsOf(kw).any { it in normalized } }) add("关键词")
@@ -550,11 +561,11 @@ class MemoryTool @Inject constructor(
         return ToolResult.Success(JsonPrimitive("召回测试「$query」（展示前 ${items.size} 条，只读未计数）：\n$lines"))
     }
 
-    private fun handleRead(name: String?, scope: MemoryScope?, projectRoot: String?): ToolResult {
+    private fun handleRead(name: String?, scope: MemoryScope?, projectRoot: String?, recordUsage: Boolean): ToolResult {
         if (name.isNullOrEmpty()) return ToolResult.Error("read 操作需要 name 参数", "MISSING_NAME")
         val memory = memoryRepository.findMemory(name, projectRoot, scope)
             ?: return ToolResult.Error("未找到记忆「$name」", "MEMORY_NOT_FOUND")
-        memoryRepository.recordUsage(memory.name, memory.scope, projectRoot)
+        if (recordUsage) memoryRepository.recordUsage(memory.name, memory.scope, projectRoot)
         val notice = if (memory.pending) "待确认：此条记忆存在冲突，未经用户确认不得作为已确认约定或自动裁决。\n\n" else ""
         return ToolResult.Success(JsonPrimitive(notice + versionHeader(memory.version) + memory.content))
     }

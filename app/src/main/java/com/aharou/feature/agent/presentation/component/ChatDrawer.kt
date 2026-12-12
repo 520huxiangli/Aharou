@@ -385,11 +385,16 @@ fun ChatDrawerContent(
                 )
                 1 -> if (fileSearchQuery.isNotBlank()) {
                     // 命中行点击：先把要定位的行号交给打开动作，再走与文件树同一条打开链路。
+                    val displayed = fileSearchState.takeIf {
+                        it.query == fileSearchQuery && it.workspacePath == currentWorkspacePath
+                    } ?: FileSearchState(query = fileSearchQuery, loading = true)
                     FileSearchResults(
-                        state = fileSearchState,
+                        state = displayed,
                         onOpenHit = { hit ->
-                            DrawerSearchOpenRequest.request(hit.path, hit.line)
-                            onOpenFile(hit.path)
+                            if (fileSearchViewModel.isCurrent(displayed)) {
+                                DrawerSearchOpenRequest.request(hit.path, hit.line)
+                                onOpenFile(hit.path)
+                            }
                         }
                     )
                 } else FileBrowserTab(
@@ -551,7 +556,10 @@ private fun SessionListTab(
             readAt = readAt
         )
     } else {
-        ChatSearchResults(state = searchState, onOpenHit = onOpenSearchHit)
+        // 输入和结果分别收集，取消旧查询期间不能让旧命中继续响应点击。
+        val current = searchState.takeIf { it.query == searchQuery }
+            ?: ChatSearchState(query = searchQuery, loading = true)
+        ChatSearchResults(state = current, onOpenHit = onOpenSearchHit)
     }
 }
 

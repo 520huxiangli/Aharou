@@ -2,16 +2,13 @@ package com.aharou.feature.agent.domain.suggestion
 
 import kotlinx.serialization.Serializable
 
-/**
- * 「猜你想要」的一条建议卡片。豆包的形态是「标题 + 一句描述 + 一个可点按钮」，
- * 点下去就直接把 [prompt] 作为一条用户消息发进当前对话。
- */
+/** 普通卡沿用 [prompt]；方案卡的继续内容由展示给用户的标题、正文和 [plan] 组成。 */
 @Serializable
 data class Suggestion(
     val id: String,
     val title: String,
     val body: String,
-    /** 点按钮后发送的完整文本。 */
+    /** 普通卡的发送文本，也是非附件卡的去重依据。 */
     val prompt: String,
     /** 按钮文案，按每条建议定制（如「帮我整理升级要点」）；空则用默认文案。 */
     val button: String = "",
@@ -21,6 +18,14 @@ data class Suggestion(
     val feedback: Int = 0,
     val artifactPath: String? = null,
     val sourceUrl: String? = null,
+    val plan: SuggestionPlan? = null,
+)
+
+@Serializable
+data class SuggestionPlan(
+    val evidence: String,
+    val steps: List<String>,
+    val tradeoff: String,
 )
 
 @Serializable

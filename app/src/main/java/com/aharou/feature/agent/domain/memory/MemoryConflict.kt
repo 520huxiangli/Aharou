@@ -1,5 +1,7 @@
 package com.aharou.feature.agent.domain.memory
 
+import java.security.MessageDigest
+
 /**
  * 跨设备同步冲突里「这一份属于哪一边」。
  *
@@ -37,3 +39,35 @@ internal enum class MemoryConflictSide(val counterpart: String) {
 /** 本机仍在生效的冲突；[Memory.pending] 一起判，调用点不必各写一次。 */
 internal fun isLocalSideConflict(memory: Memory): Boolean =
     memory.pending && MemoryConflictSide.fromDescription(memory.description) == MemoryConflictSide.LOCAL
+
+// 版本相同只能说明没有并发编辑，不能证明模型没有删改旧约定。
+internal fun Memory.canAppendAutomatically(merged: String): Boolean {
+    val original = content.trim()
+    return !pending && !avoid && !isCoreArchiveName(name) && version.isNotBlank() &&
+        original.isNotEmpty() && merged.trim().startsWith("$original\n")
+}
+
+/** 重放时同内容可能已被人工确认，不能再用旧候选给它补 pending 或替换关键词。 */
+internal fun MemoryRepository.pendingName(
+    name: String,
+    content: String,
+    target: Memory,
+    projectRoot: String?
+): String? {
+    if (target.content.trim() == content.trim()) return null
+    if (!target.name.equals(name, ignoreCase = true)) {
+        val occupied = findMemory(name, projectRoot, target.scope) ?: return name
+        if (occupied.content.trim() == content.trim()) return null
+    }
+    val hash = MessageDigest.getInstance("SHA-256")
+        .digest(content.toByteArray(Charsets.UTF_8))
+        .take(6).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    val base = "${name}_pending_$hash"
+    var candidate = base
+    var suffix = 0
+    while (true) {
+        val occupied = findMemory(candidate, projectRoot, target.scope) ?: return candidate
+        if (occupied.content.trim() == content.trim()) return null
+        candidate = "${base}_${++suffix}"
+    }
+}

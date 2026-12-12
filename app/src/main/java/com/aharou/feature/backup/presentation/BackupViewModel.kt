@@ -146,14 +146,15 @@ class BackupViewModel @Inject constructor(
             val startedAt = System.currentTimeMillis()
             val pw = password.toCharArray().takeIf { it.isNotEmpty() }
             try {
-                backupManager.export(pw, options, output)
+                // 部分文档提供方在关闭流时才提交文件，关闭失败也属于导出失败。
+                withContext(Dispatchers.IO) {
+                    output.use { backupManager.export(pw, options, it) }
+                }
                 _state.value = BackupState.ExportDone
                 recordRun(BackupRunKind.BACKUP, startedAt)
             } catch (e: Exception) {
                 _state.value = BackupState.Error(describeExportError(e))
                 recordRun(BackupRunKind.BACKUP, startedAt, error = e)
-            } finally {
-                runCatching { output.close() }
             }
         }
     }
@@ -204,17 +205,19 @@ class BackupViewModel @Inject constructor(
     /** 确认后按所选工作区与冲突处置方式恢复，复用预览阶段已解密校验的产物。 */
     fun confirmImportSelection(selected: Set<String>, providerConflict: ProviderConflictStrategy) {
         val current = _state.value as? BackupState.WorkspaceSelection ?: return
+        // 仅处理供应商冲突时没有工作区可选，不能把未提供选择当成排除所有项目记忆。
+        val selection = selected.takeIf { current.workspaces.isNotEmpty() }
         _state.value = BackupState.Working
         viewModelScope.launch {
             val uri = current.uri
             if (uri != null) {
-                restoreFromUri(uri, selected, providerConflict)
+                restoreFromUri(uri, selection, providerConflict)
             } else {
                 val staged = preparedImport
                 if (staged == null) {
                     _state.value = BackupState.Error(context.getString(R.string.backup_read_failed))
                 } else {
-                    restoreFromStaged(staged, selected, providerConflict)
+                    restoreFromStaged(staged, selection, providerConflict)
                 }
             }
         }

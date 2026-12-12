@@ -18,7 +18,15 @@ In remote SSH mode an extra line appears below the title bar: the SSH connection
 
 ## Sidebar
 
-Tap the menu button at the top-left, or swipe right from the left edge of the screen. At the top there are two tabs: "Sessions" and "Files".
+Tap the menu button at the top-left, or swipe right from the left edge of the screen. The three tabs are **Sessions**, **Files** and **Recommended**.
+
+### Recommended
+
+When recommendations are enabled, a successful turn with a substantial new result can generate cards in the background. You don't need to open the sidebar. The same material won't trigger another automatic generation. Existing cards and feedback are kept.
+
+A recommendation card can include a **suggested plan** with an excerpt from the source, two to four steps, and the benefits and trade-offs. Viewing it does not start work. Only **Continue with this plan** sends that instruction, the title and the numbered steps back to the original chat. It leaves out the source excerpt, trade-offs, draft and unsent attachments. Older cards without plans still support their original follow-up actions.
+
+You can open delivered files and release notes directly. Release checks use the connected GitHub account's starred public repositories and only track stable releases. A newly starred repository or a new account starts with a baseline, not a notification. If there were no releases, the first stable release will appear later. Failed checks leave the baseline intact. Opening **Recommended** checks for releases at most once every five minutes. Pull down or tap refresh to check sooner.
 
 ### Sessions Tab
 

@@ -171,12 +171,25 @@ internal fun GuessYouLikeTab(
 
         items(visibleCount, key = { "suggestion:${state.suggestions[it].id}" }) { index ->
             val suggestion = state.suggestions[index]
+            val plan = suggestion.plan
+            val card = if (plan == null) suggestion else {
+                val action = stringResource(R.string.guess_plan_continue)
+                val steps = plan.steps.mapIndexed { i, step -> "${i + 1}. $step" }
+                val evidence = stringResource(R.string.guess_plan_evidence, plan.evidence)
+                val tradeoff = stringResource(R.string.guess_plan_tradeoff, plan.tradeoff)
+                suggestion.copy(
+                    body = (listOf(suggestion.body, evidence) + steps + tradeoff)
+                        .filter { it.isNotBlank() }.joinToString("\n\n"),
+                    button = action,
+                    prompt = (listOf(action, suggestion.title) + steps).joinToString("\n")
+                )
+            }
             SuggestionCard(
-                suggestion = suggestion,
+                suggestion = card,
                 now = now,
                 projectRoot = projectRoot,
-                canSend = !state.sessionId.isNullOrBlank() && suggestion.prompt.isNotBlank(),
-                onSend = { onSend(suggestion.prompt) },
+                canSend = matchesOwner && !state.sessionId.isNullOrBlank() && card.prompt.isNotBlank(),
+                onSend = { onSend(card.prompt) },
                 onOpenArtifact = onOpenArtifact,
                 onDismissRequest = { dismissTarget = suggestion },
                 onFeedback = { value -> viewModel.feedback(suggestion.id, value) },

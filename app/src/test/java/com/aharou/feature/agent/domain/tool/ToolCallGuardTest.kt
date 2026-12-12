@@ -19,7 +19,7 @@ import org.junit.Test
 
 class ToolCallGuardTest {
     private val receipts = mockk<ToolCallReceiptRepository>(relaxed = true)
-    private val guard = ToolCallGuard(mockk<MemoryRepository>(relaxed = true), receipts)
+    private val guard = ToolCallGuard(mockk<MemoryRepository>(relaxed = true), receipts, mockk(relaxed = true))
     private val context = AgentContext(currentFile = null, selectedCode = null, projectRoot = "", language = null, sessionId = "session")
 
     private fun failing(error: Throwable) = object : AgentTool() {

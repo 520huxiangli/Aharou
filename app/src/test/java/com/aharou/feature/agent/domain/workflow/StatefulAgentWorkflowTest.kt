@@ -10,6 +10,8 @@ import com.aharou.feature.agent.domain.model.AgentImage
 import com.aharou.feature.agent.domain.model.AgentMessage
 import com.aharou.feature.agent.domain.model.AgentMode
 import com.aharou.feature.agent.domain.permission.ToolPermissionPolicyEngine
+import com.aharou.feature.agent.domain.prompt.MemoryPrefixInjector
+import com.aharou.feature.agent.domain.prompt.SessionMemoryMode
 import com.aharou.feature.agent.domain.prompt.SystemPromptProvider
 import com.aharou.feature.agent.domain.receipt.ToolCallReceiptRepository
 import com.aharou.feature.agent.domain.provider.AIProvider
@@ -160,9 +162,10 @@ class StatefulAgentWorkflowTest {
         every { provider.providerId } returns "provider"
         every { provider.model } returns "model"
         every { provider.completeStream(any(), any(), any(), any()) } returns chunks
+        every { prompts.memoryMode(any()) } returns SessionMemoryMode.NORMAL
         every { prompts.build(any(), any()) } returns "system"
         // 记忆清单改装在当轮 user 前缀里；默认不注入，让各用例断言的消息数组保持原样。
-        every { prompts.memoryPrefixBlock(any()) } returns null
+        every { prompts.applyMemoryPrefix(any(), any()) } answers { secondArg<List<AgentMessage>>() }
         // 卡死提示改为文件驱动后，workflow 首次用到时会 resolvePrompt；不打桩会抛 MockKException。
         every { prompts.resolvePrompt(any()) } returns "（测试）你在重复同一个动作"
         coEvery { metadata.resolve(any(), any(), any()) } returns ModelMetadata("model", contextTokens = 100_000, supportsVision = true)
@@ -784,7 +787,9 @@ class StatefulAgentWorkflowTest {
         var maskedTokenMem = ""
         // 第 1 轮：用户发了 secretA，记忆前缀里带了 secretMem；断言发往模型的文本均已掩码
         prepare(flow {})
-        every { prompts.memoryPrefixBlock(any()) } returns "记忆密钥 $secretMem"
+        every { prompts.applyMemoryPrefix(any(), any()) } answers {
+            MemoryPrefixInjector.inject(secondArg<List<AgentMessage>>(), "记忆密钥 $secretMem")
+        }
         every { provider.completeStream(any(), any(), any(), any()) } answers {
             val sent = arg<List<AgentMessage>>(1)
             val userContent = (sent.last() as AgentMessage.UserMessage).content
@@ -802,7 +807,7 @@ class StatefulAgentWorkflowTest {
 
         // 第 2 轮：历史被清空（模拟早期含 secretA 的消息已被压缩/裁剪移出窗口），
         // 模型流式交错返回被切半的占位符（正文与思考同时切在半截），断言流式 Delta 与最终快照全部还原且不串包。
-        every { prompts.memoryPrefixBlock(any()) } returns null
+        every { prompts.applyMemoryPrefix(any(), any()) } answers { secondArg<List<AgentMessage>>() }
         val textDeltas = mutableListOf<String>()
         val reasoningDeltas = mutableListOf<String>()
         var secondSnapshot: AgentEvent.AssistantText? = null

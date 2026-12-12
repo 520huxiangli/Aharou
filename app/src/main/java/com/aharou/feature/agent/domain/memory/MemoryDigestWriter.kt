@@ -1,6 +1,8 @@
 package com.aharou.feature.agent.domain.memory
 
 import com.aharou.core.util.FileLogger
+import com.aharou.feature.agent.domain.prompt.SessionMemoryMode
+import com.aharou.feature.agent.domain.prompt.SessionMemoryPolicy
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -20,7 +22,8 @@ import javax.inject.Singleton
  */
 @Singleton
 class MemoryDigestWriter @Inject constructor(
-    private val memoryRepository: MemoryRepository
+    private val memoryRepository: MemoryRepository,
+    private val sessionMemoryPolicy: SessionMemoryPolicy,
 ) {
 
     companion object {
@@ -40,7 +43,7 @@ class MemoryDigestWriter @Inject constructor(
      * 把一份压缩摘要写成 digest 记忆。
      *
      * @param summary 压缩产出的 handoff summary 正文（原样留档，不再二次加工）
-     * @param sessionId 会话 id：只用来给文件名加一段可回溯的标识，不参与任何逻辑判定
+     * @param sessionId 用于复核会话记忆模式及生成文件名
      * @param scope 记忆作用域，默认 GLOBAL——会话压缩属于某段对话，不绑定工作区；
      *   传 PROJECT 时必须给 [projectRoot]，否则没有可写的目录（与项目记忆保存同一口径）
      * @param projectRoot 当前工作区根路径，`scope=PROJECT` 时必填
@@ -64,6 +67,7 @@ class MemoryDigestWriter @Inject constructor(
             val name = if (attempt == 0) base else "$base-${attempt + 1}"
             // 用「要求文件不存在」的版本语义抢名字：两次压缩撞在同一秒时后一次拿到冲突、换序号重试，
             // 而不是覆盖前一次——摘要一旦被顶掉就没有第二份可回滚。
+            if (sessionMemoryPolicy.effectiveMode(sessionId) != SessionMemoryMode.NORMAL) return null
             val result = memoryRepository.writeMemory(
                 name = name,
                 description = describe(content),

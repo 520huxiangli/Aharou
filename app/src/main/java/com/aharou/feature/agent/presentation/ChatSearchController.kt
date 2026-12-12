@@ -6,14 +6,13 @@ import dagger.hilt.android.scopes.ViewModelScoped
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
@@ -26,7 +25,7 @@ import kotlinx.coroutines.withContext
  * 从 [AIAgentViewModel] 搬出来是因为那个文件顶在行数基线上（零余量）。真正切会话、抬分页上限的
  * 动作仍留在 ViewModel，这里只管搜索数据本身。
  */
-@OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
+@OptIn(ExperimentalCoroutinesApi::class)
 @ViewModelScoped
 class ChatSearchController @Inject constructor(
     private val messagePersistenceUseCase: MessagePersistenceUseCase,
@@ -45,12 +44,10 @@ class ChatSearchController @Inject constructor(
     val pendingScroll: StateFlow<Pair<String, String>?> = _pendingScroll.asStateFlow()
 
     /**
-     * 搜索状态：工作区与关键词变化时防抖后查询，命中映射为带片段的 UI 模型。
-     * 查询走 IO 调度器，避免 LIKE 全表扫描卡住主线程。
+     * 只延迟新查询，不能在 flatMapLatest 前防抖，否则等待期间旧查询仍会扫描归档并返回结果。
      */
     fun state(workspace: Flow<String>, scope: CoroutineScope): StateFlow<ChatSearchState> =
         combine(workspace, _query) { ws, q -> ws to q }
-            .debounce(DEBOUNCE_MS)
             .flatMapLatest { (ws, query) ->
                 val keyword = query.trim()
                 if (ws.isBlank() || keyword.isEmpty()) {
@@ -58,6 +55,7 @@ class ChatSearchController @Inject constructor(
                 } else {
                     flow {
                         emit(ChatSearchState(query = query, loading = true))
+                        delay(DEBOUNCE_MS)
                         val hits = withContext(Dispatchers.IO) {
                             messagePersistenceUseCase.searchInWorkspace(ws, keyword, SEARCH_LIMIT).map { m ->
                                 ChatSearchHit(

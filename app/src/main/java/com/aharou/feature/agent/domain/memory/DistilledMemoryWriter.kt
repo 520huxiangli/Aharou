@@ -1,6 +1,7 @@
 package com.aharou.feature.agent.domain.memory
 
 import com.aharou.core.memory.AharouMemoryStore
+import com.aharou.core.memory.MemoryTraceLog
 import com.aharou.core.util.FileLogger
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -16,6 +17,7 @@ import javax.inject.Singleton
 class DistilledMemoryWriter @Inject constructor(
     private val memoryRepository: MemoryRepository,
     private val memoryStore: AharouMemoryStore,
+    private val memoryTrace: MemoryTraceLog,
 ) {
 
     companion object {
@@ -44,7 +46,13 @@ class DistilledMemoryWriter @Inject constructor(
                     limit = 1,
                     scope = MemoryScope.GLOBAL,
                 ).firstOrNull()
-            val targetName = target?.name ?: entry.name
+            // 蒸馏的增量更新只针对上一轮正式要点。相似不等于允许替换人工条目。
+            val conflict = target != null && (entry.pending || target.pending ||
+                !target.name.startsWith(DistilledEntryParser.NAME_PREFIX) || target.avoid)
+            val targetName = if (conflict && target != null) {
+                memoryRepository.pendingName(entry.name, entry.content, target, projectRoot) ?: continue
+            } else target?.name ?: entry.name
+            val pending = conflict || entry.pending
             val result = memoryRepository.writeMemory(
                 name = targetName,
                 description = entry.description,
@@ -52,12 +60,25 @@ class DistilledMemoryWriter @Inject constructor(
                 scope = MemoryScope.GLOBAL,
                 projectRoot = projectRoot,
                 type = entry.type,
-                pending = entry.pending,
-                keywords = entry.keywords,
-                expectedVersion = target?.version ?: MemorySource.VERSION_NEW,
+                pending = pending,
+                keywords = if (conflict && target != null) {
+                    (entry.keywords + "conflict:${target.name}").distinct()
+                } else entry.keywords,
+                expectedVersion = if (conflict || target == null) MemorySource.VERSION_NEW else target.version,
             )
             if (result == MemoryWriteResult.Success) {
                 written++
+                memoryTrace.record(
+                    source = MemoryTraceLog.SOURCE_DISTILLER,
+                    action = when {
+                        pending -> MemoryTraceLog.ACTION_CONFLICT
+                        target != null -> MemoryTraceLog.ACTION_MERGE
+                        else -> MemoryTraceLog.ACTION_NEW
+                    },
+                    name = targetName,
+                    scope = MemoryScope.GLOBAL.name.lowercase(),
+                    detail = target?.let { "${it.name}@${it.version}" }
+                )
             } else {
                 FileLogger.w(TAG, "蒸馏条目「$targetName」未写入：${result.failureSummary()}")
             }
@@ -74,7 +95,7 @@ class DistilledMemoryWriter @Inject constructor(
     fun previousEntriesText(maxChars: Int): String? {
         val entries = memoryRepository
             .listMemories(projectRoot = null, scope = MemoryScope.GLOBAL)
-            .filter { it.name.startsWith(DistilledEntryParser.NAME_PREFIX) }
+            .filter { !it.pending && it.name.startsWith(DistilledEntryParser.NAME_PREFIX) }
         if (entries.isEmpty()) return null
         val text = entries.joinToString("\n") { entry ->
             val keywords = if (entry.keywords.isEmpty()) "" else "{关键词: ${entry.keywords.joinToString("，")}}"
@@ -90,9 +111,15 @@ class DistilledMemoryWriter @Inject constructor(
             file.isFile && file.extension == "md" && file.name.startsWith(DistilledEntryParser.NAME_PREFIX)
         }?.sortedByDescending { it.lastModified() } ?: return
         if (files.size <= MAX_ENTRIES) return
-        files.drop(MAX_ENTRIES).forEach { file ->
+        val confirmed = memoryRepository.listMemories(null, MemoryScope.GLOBAL)
+            .filterNot { it.pending }.mapTo(hashSetOf()) { it.file?.name }
+        files.filter { it.name in confirmed }.drop(MAX_ENTRIES).forEach { file ->
             runCatching {
-                memoryRepository.deleteMemory(file.nameWithoutExtension, MemoryScope.GLOBAL, null)
+                synchronized(MemoryFileStorage.lock) {
+                    if (MemoryParser.parse(file, MemoryScope.GLOBAL)?.pending == false) {
+                        memoryRepository.deleteMemory(file.nameWithoutExtension, MemoryScope.GLOBAL, null)
+                    }
+                }
             }.onFailure { FileLogger.w(TAG, "裁剪蒸馏条目失败: ${file.name}", it) }
         }
     }

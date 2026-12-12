@@ -19,6 +19,31 @@ class EditorSaveStateTest {
     }
 
     @Test
+    fun overwrite_leavesOnlyOnceAfterMatchingSuccess() {
+        val state = EditorSaveState()
+        var exits = 0
+        state.track(request, PendingLeave(0) { exits++ })
+        state.conflict = SaveResult.Conflict(request, "disk")
+        assertFalse(state.resolveConflict(request.copy(id = 2), overwrite = true))
+        assertTrue(state.resolveConflict(request, overwrite = true))
+        assertNull(state.conflict)
+        assertEquals(0, exits)
+        state.complete(request, request.path, request.content)?.invoke()
+        state.complete(request, request.path, request.content)?.invoke()
+        assertEquals(1, exits)
+    }
+
+    @Test
+    fun dismissOrUseDisk_cancelsLeaveAndRejectsLateOverwrite() {
+        val state = EditorSaveState()
+        state.track(request, PendingLeave(0) { error("unexpected leave") })
+        state.conflict = SaveResult.Conflict(request, "disk")
+        assertTrue(state.resolveConflict(request, overwrite = false))
+        assertFalse(state.resolveConflict(request, overwrite = true))
+        assertNull(state.complete(request, request.path, request.content))
+    }
+
+    @Test
     fun completion_afterFurtherTyping_doesNotLeave() {
         val state = EditorSaveState()
         var left = false

@@ -92,7 +92,9 @@ import com.aharou.core.theme.Spacing
 import com.aharou.core.ui.ImageViewerHost
 import com.aharou.core.ui.LocalInlineTagRegistry
 import com.aharou.core.ui.LocalImageViewer
+import com.aharou.core.ui.WindowWidthClass
 import com.aharou.core.ui.readableContentMaxWidth
+import com.aharou.core.ui.windowWidthClassOf
 import com.aharou.core.util.FileLogger
 import com.aharou.core.util.MemoryTrimmer
 import com.aharou.core.ui.rememberImageViewerState
@@ -1253,6 +1255,14 @@ fun AIChatPanel(
                 .fillMaxSize()
         ) {
             val floatingLayerMaxHeight = maxHeight
+            val compactMessages = LocalChatAppearance.current.compactMessages
+            // 分屏时按消息列的实际宽度判断，大字下优先给正文让出空间。
+            val textWidth = maxWidth.value / LocalDensity.current.fontScale
+            val messageInset = when {
+                compactMessages -> Spacing.sm
+                windowWidthClassOf(textWidth.toInt()) == WindowWidthClass.COMPACT -> Spacing.md
+                else -> Spacing.lg
+            }
             // 内容层：消息列表延伸到屏幕底部，输入框悬浮其上，滚动时卡片可滑入输入框后面
             Column(modifier = Modifier.fillMaxSize()) {
             Box(modifier = Modifier.weight(1f)) {
@@ -1295,8 +1305,8 @@ fun AIChatPanel(
                                 }
                             },
                         contentPadding = PaddingValues(
-                            start = Spacing.lg, end = Spacing.lg,
-                            top = Spacing.md,
+                            start = messageInset, end = messageInset,
+                            top = if (compactMessages) Spacing.sm else Spacing.md,
                             bottom = with(LocalDensity.current) { inputBarReservePx.toDp() }
                         )
                     ) {

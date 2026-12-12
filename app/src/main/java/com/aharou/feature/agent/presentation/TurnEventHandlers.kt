@@ -6,6 +6,8 @@ import com.aharou.feature.agent.data.local.dao.AgentMessageDao
 import com.aharou.feature.agent.data.local.entity.AgentMessageEntity
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.presentation.notification.AgentCompletedNotifier
+import com.aharou.feature.agent.domain.prompt.SessionMemoryMode
+import com.aharou.feature.agent.domain.prompt.SessionMemoryPolicy
 import com.aharou.feature.agent.domain.runtime.AgentRuntimeStatus
 import com.aharou.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aharou.feature.agent.domain.session.SessionUseCase
@@ -43,6 +45,7 @@ class TurnEventHandlers @Inject constructor(
     private val messagePersistenceUseCase: MessagePersistenceUseCase,
     private val sessionUseCase: SessionUseCase,
     private val suggestions: SuggestionUseCase,
+    private val memoryPolicy: SessionMemoryPolicy,
 ) {
 
     private companion object {
@@ -167,7 +170,9 @@ class TurnEventHandlers @Inject constructor(
         // 引擎级记忆兜底：主模型当轮没调 memory 工具时，后台用轻量模型抽取沉淀。
         // 静默失败、不进对话流；同一会话 10 分钟内不重复跑。
         val now = System.currentTimeMillis()
-        if (now - (lastCurateAt[sessionId] ?: 0L) >= MEMORY_CURATE_INTERVAL_MS) {
+        if (memoryPolicy.effectiveMode(sessionId) != SessionMemoryMode.NORMAL) {
+            toolTraceBySession.remove(sessionId)
+        } else if (now - (lastCurateAt[sessionId] ?: 0L) >= MEMORY_CURATE_INTERVAL_MS) {
             appScope.launch {
                 // 本轮对话文本：用户请求 + 工具轨迹 + 流式回答快照。
                 // 工具轨迹不能少：一轮活里最值得沉淀的结论大多在工具输出里。
@@ -207,6 +212,11 @@ class TurnEventHandlers @Inject constructor(
     }
 
     private fun appendToolTrace(sessionId: String, toolName: String, result: String) {
+        // 未完成或被取消的轮次也不能把受限轨迹带进下一轮整理。
+        if (memoryPolicy.effectiveMode(sessionId) != SessionMemoryMode.NORMAL) {
+            toolTraceBySession.remove(sessionId)
+            return
+        }
         val buffer = toolTraceBySession.getOrPut(sessionId) { StringBuilder() }
         synchronized(buffer) {
             if (buffer.length >= TOOL_TRACE_MAX_CHARS) return

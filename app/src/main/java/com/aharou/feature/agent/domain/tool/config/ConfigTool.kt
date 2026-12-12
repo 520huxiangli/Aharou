@@ -18,6 +18,7 @@ import com.aharou.core.config.confirm.ConfirmOutcome
 import com.aharou.core.config.confirm.PendingConfigChange
 import com.aharou.core.config.confirm.PendingConfigChangeItem
 import com.aharou.core.util.FileLogger
+import com.aharou.feature.agent.data.ConfigSessionMemoryFields
 import com.aharou.feature.agent.data.ConfigSessionSuggestionFields
 import com.aharou.feature.agent.domain.model.AgentContext
 import com.aharou.feature.agent.domain.model.AgentMode
@@ -50,6 +51,7 @@ class ConfigTool @Inject constructor(
     @param:ApplicationContext private val context: Context,
     private val modelTest: ConfigModelTestAction,
     private val sessionSuggestions: ConfigSessionSuggestionFields,
+    private val sessionMemory: ConfigSessionMemoryFields,
 ) : AgentTool() {
 
     private companion object {
@@ -116,8 +118,13 @@ class ConfigTool @Inject constructor(
         val path = (args["path"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
         return try {
             val registry = ConfigRegistry.get()
-            val scopedPath = path == sessionSuggestions.basePath || path.startsWith("${sessionSuggestions.basePath}.")
-            val sessionFields = if (action == "list" || scopedPath) sessionSuggestions.forCaller(caller) else emptyList()
+            val memoryPath = path == sessionMemory.basePath || path.startsWith("${sessionMemory.basePath}.")
+            val suggestionPath = path == sessionSuggestions.basePath || path.startsWith("${sessionSuggestions.basePath}.")
+            val scopedPath = memoryPath || suggestionPath
+            val sessionFields = buildList {
+                if (action == "list" || suggestionPath) addAll(sessionSuggestions.forCaller(caller))
+                if (action == "list" || memoryPath) addAll(sessionMemory.forCaller(caller))
+            }
             val sessionField = sessionFields.firstOrNull { it.path == path }
             if (scopedPath && (sessionField?.path != path || action !in setOf("get", "set", "reveal"))) {
                 return ToolResult.Error("该字段仅可在所属会话中读写；请用 list 查看当前可用字段", "UNKNOWN_PATH")
@@ -185,10 +192,11 @@ class ConfigTool @Inject constructor(
     private fun listFields(registry: ConfigRegistry, sessionFields: List<ConfigField>): ToolResult {
         val sb = StringBuilder("可用配置字段：\n")
         for (topic in registry.topics()) {
-            if (topic == sessionSuggestions.basePath) {
-                if (sessionFields.isNotEmpty()) {
+            if (topic == sessionSuggestions.basePath || topic == sessionMemory.basePath) {
+                val visible = sessionFields.filter { it.path.startsWith("$topic.") }
+                if (visible.isNotEmpty()) {
                     sb.append("· $topic\n")
-                    sessionFields.forEach { sb.append("  - ${it.path}（${it.displayName}）\n") }
+                    visible.forEach { sb.append("  - ${it.path}（${it.displayName}）\n") }
                 }
                 continue
             }
@@ -376,6 +384,7 @@ class ConfigTool @Inject constructor(
         val change = PendingConfigChange(
             items = listOf(item),
             caption = "Aharou 想修改自己的设置",
+            alwaysConfirm = path.startsWith("${sessionMemory.basePath}."),
         )
         return when (val outcome = ConfigConfirmationGate.requestConfirmation(change, autoMode)) {
             is ConfirmOutcome.Approved -> {

@@ -120,6 +120,14 @@ internal class EditorSaveState {
         return action
     }
 
+    fun resolveConflict(request: EditorSaveRequest, overwrite: Boolean): Boolean {
+        if (conflict?.request != request) return false
+        conflict = null
+        // 覆盖沿用原保存请求，退出动作要等写入成功且内容仍匹配时才能执行。
+        if (!overwrite) failed(request)
+        return true
+    }
+
     fun failed(request: EditorSaveRequest) {
         if (leaveRequest == request) clearLeave()
     }

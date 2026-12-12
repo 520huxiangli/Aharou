@@ -39,7 +39,7 @@ import com.aharou.feature.agent.domain.checkpoint.CheckpointManager
 import com.aharou.feature.agent.domain.permission.PermissionChoice
 import com.aharou.feature.agent.domain.permission.ToolPermissionPolicyEngine
 import com.aharou.feature.agent.domain.receipt.ToolCallReceiptRepository
-import com.aharou.feature.agent.domain.prompt.MemoryPrefixInjector
+import com.aharou.feature.agent.domain.prompt.SessionMemoryMode
 import com.aharou.feature.agent.domain.prompt.SystemPromptProvider
 import com.aharou.feature.agent.domain.provider.AIProvider
 import com.aharou.feature.agent.domain.provider.AIResponse
@@ -409,11 +409,11 @@ class StatefulAgentWorkflow @Inject constructor(
                 )
             )
         )
-
         val ownedProviders = java.util.Collections.synchronizedSet(LinkedHashSet<AIProvider>())
         try {
             val promptStartedNs = System.nanoTime()
             FileLogger.memoryCheckpoint(TAG, "prompt.start", details = "operation=$promptStartedNs")
+            val initialMode = withContext(Dispatchers.IO) { promptProvider.memoryMode(currentContext.sessionId) }
             val systemPrompt = withContext(Dispatchers.IO) { promptProvider.build(currentContext) }
             FileLogger.memoryCheckpoint(TAG, "prompt.ready", elapsedMs = (System.nanoTime() - promptStartedNs) / 1_000_000,
                 details = "operation=$promptStartedNs promptChars=${systemPrompt.length}")
@@ -465,7 +465,8 @@ class StatefulAgentWorkflow @Inject constructor(
                                 initialState = state,
                                 currentContext = currentContext,
                                 currentTools = currentTools,
-                                systemPrompt = systemPrompt,
+                                systemPrompt = if (initialMode == promptProvider.memoryMode(currentContext.sessionId)) systemPrompt
+                                    else withContext(Dispatchers.IO) { promptProvider.build(currentContext, consumeInbox = false) },
                                 aiProvider = aiProvider,
                                 ownedProviders = ownedProviders,
                                 inputBudget = inputBudget,
@@ -676,10 +677,9 @@ class StatefulAgentWorkflow @Inject constructor(
 
         try {
             // 先注入记忆前缀块再统一走 maskedForOutbound，保证记忆片段里的敏感串也进入会话映射表。
-            val messagesToSend = MemoryPrefixInjector.inject(
-                foldStoredToolResults(sendProjection),
-                withContext(Dispatchers.IO) { promptProvider.memoryPrefixBlock(currentContext) }
-            ).let { list -> if (outboundMasker == null) list else list.maskedForOutbound(outboundMasker) }
+            val messagesToSend = withContext(Dispatchers.IO) {
+                promptProvider.applyMemoryPrefix(currentContext, foldStoredToolResults(sendProjection))
+            }.let { list -> if (outboundMasker == null) list else list.maskedForOutbound(outboundMasker) }
             var samplingLoopCut = false
             var userInterruptCut = false
             callId = telemetry.llmRequest(providerInUse.providerId, providerInUse.model, messagesToSend.size, promptTools.size, predictedInput)
@@ -1309,14 +1309,14 @@ class StatefulAgentWorkflow @Inject constructor(
     }.getOrNull()
 
     override suspend fun curateMemory(sessionId: String, projectRoot: String?, transcript: String): Int {
-        if (transcript.isBlank()) return 0
+        if (transcript.isBlank() || promptProvider.memoryMode(sessionId) != SessionMemoryMode.NORMAL) return 0
         var provider: AIProvider? = null
         return try {
             val resolved = resolveCompactionFallbackProvider(sessionId) ?: getEffectiveProvider(sessionId)
             provider = resolved
             val saved = memoryCurator.curate(resolved, sessionId, projectRoot, transcript, outboundMaskerOrNull(generalSettingsRepository.privacyMaskingEnabled()))
             if (saved > 0) promptProvider.invalidateMemoryCache(sessionId, projectRoot)
-            memoryCompactor.get().compactIfDue(projectRoot, MemoryScope.PROJECT)
+            if (promptProvider.memoryMode(sessionId) == SessionMemoryMode.NORMAL) memoryCompactor.get().compactIfDue(projectRoot, MemoryScope.PROJECT)
             saved
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e

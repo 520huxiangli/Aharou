@@ -5,11 +5,12 @@ import com.aharou.core.util.shellQuote
 import com.aharou.feature.agent.domain.container.CommandEngine
 import com.aharou.feature.workspace.data.repository.WorkspaceRepository
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import javax.inject.Inject
@@ -105,7 +106,8 @@ class WorkspaceSearchEngine @Inject constructor(
     suspend fun search(rawQuery: String): WorkspaceSearchResult {
         val query = rawQuery.trim()
         if (query.isEmpty()) return WorkspaceSearchResult(emptyList(), false, ENGINE_NONE)
-        return searchWithRipgrep(query) ?: searchByWalking(query)
+        // 命令返回后的 JSON 解析和文件名匹配也不能占用输入框所在的主线程。
+        return withContext(Dispatchers.Default) { searchWithRipgrep(query) } ?: searchByWalking(query)
     }
 
     /**
@@ -143,7 +145,7 @@ class WorkspaceSearchEngine @Inject constructor(
         val projectPath = workspaceRepository.currentPath().takeIf { it.isNotBlank() } ?: return null
 
         val contentResult = commandEngine.runCommandSyncIfReady(
-            command = "rg --json --no-config --hidden --ignore-case --crlf " +
+            command = "rg --json --no-config --hidden --ignore-case --fixed-strings --crlf " +
                 "--max-filesize 2M --max-count $MAX_HITS_PER_FILE --max-columns 400 -- " +
                 "${shellQuote(query)} . | head -n $MAX_JSON_LINES",
             projectPath = projectPath,
@@ -155,7 +157,9 @@ class WorkspaceSearchEngine @Inject constructor(
         }
 
         val hits = mutableListOf<WorkspaceSearchHit>()
-        parseRgJsonMatches(contentResult.output, hits)
+        currentCoroutineContext().ensureActive()
+        parseRgJsonMatches(contentResult.output, query, hits)
+        currentCoroutineContext().ensureActive()
 
         val names = commandEngine.runCommandSyncIfReady(
             command = "rg --files --no-config --hidden . | head -n $MAX_LISTED_FILES",
@@ -182,7 +186,7 @@ class WorkspaceSearchEngine @Inject constructor(
      * 解析 `rg --json` 事件流：只取 `type=match`（`begin`/`end`/`context`/`summary` 忽略）。
      * 事件里 path 是相对当前目录的路径，行号与整行文本、首个命中区间都在 data 下。
      */
-    private fun parseRgJsonMatches(output: String, out: MutableList<WorkspaceSearchHit>) {
+    private fun parseRgJsonMatches(output: String, query: String, out: MutableList<WorkspaceSearchHit>) {
         for (line in output.lineSequence()) {
             if (out.size >= MAX_HITS) return
             if (!line.contains("\"type\":\"match\"")) continue
@@ -192,15 +196,15 @@ class WorkspaceSearchEngine @Inject constructor(
                 ?: continue
             val lineNumber = data["line_number"]?.jsonPrimitive?.intOrNull ?: continue
             val text = data["lines"]?.jsonObject?.get("text")?.jsonPrimitive?.contentOrNull.orEmpty()
-            val subMatch = data["submatches"]?.jsonArray?.firstOrNull()?.jsonObject
-            val start = subMatch?.get("start")?.jsonPrimitive?.intOrNull ?: 0
-            val end = subMatch?.get("end")?.jsonPrimitive?.intOrNull ?: start
+            // rg 的偏移是 UTF-8 字节数，编辑器与遍历搜索使用 Kotlin 字符串下标。
+            val start = text.indexOf(query, ignoreCase = true)
+            if (start < 0) continue
             out += hit(
                 relative = relative,
                 line = lineNumber,
                 text = text.trimEnd('\n', '\r'),
                 column = start + 1,
-                length = (end - start).coerceAtLeast(0)
+                length = query.length
             )
         }
     }
@@ -212,16 +216,20 @@ class WorkspaceSearchEngine @Inject constructor(
             fileAccess.listFilesRecursive(WorkspacePathMapper.CONTAINER_ROOT, FALLBACK_MAX_DEPTH)
                 .filterNot { rel -> rel.split('/').any { it == ".git" } }
         }.getOrElse { error ->
+            ensureActive()
             FileLogger.w(TAG, "遍历工作区失败", error)
             emptyList()
         }
 
+        ensureActive()
         val hits = mutableListOf<WorkspaceSearchHit>()
         hits += matchFileNames(files, query, MAX_HITS)
 
         var scanned = 0
         var truncated = files.size > FALLBACK_SCAN_FILES
         for (relative in files) {
+            // 单个文件读取失败可以跳过，但取消搜索后不应再访问下一个文件。
+            ensureActive()
             if (hits.size >= MAX_HITS || scanned >= FALLBACK_SCAN_FILES) {
                 truncated = true
                 break
@@ -231,8 +239,10 @@ class WorkspaceSearchEngine @Inject constructor(
             val path = "${WorkspacePathMapper.CONTAINER_ROOT}/$relative"
             val size = runCatching { fileAccess.fileSize(path) }.getOrDefault(0L)
             if (size <= 0L || size > FALLBACK_MAX_FILE_BYTES) continue
+            ensureActive()
             scanned++
             val lines = runCatching { fileAccess.readLines(path) }.getOrNull() ?: continue
+            ensureActive()
             var inFile = 0
             var lineNumber = 0
             for (text in lines) {

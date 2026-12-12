@@ -32,6 +32,7 @@ import javax.inject.Singleton
 class ConfigChatFields @Inject constructor(
     private val repository: ChatAppearanceRepository,
     private val sessionSuggestions: ConfigSessionSuggestionFields,
+    private val sessionMemory: ConfigSessionMemoryFields,
 ) {
 
     fun registerInto(registry: ConfigRegistry) {
@@ -121,8 +122,15 @@ class ConfigChatFields @Inject constructor(
             ),
         )
 
+        registry.register(DataStoreBoolField(
+            path = "chat.compact_messages", displayName = "紧凑消息布局",
+            description = "缩小消息留白，保留字号和完整内容。",
+            flow = repository.settingsFlow.map { it.compactMessages },
+            setter = { enabled -> repository.update { it.copy(compactMessages = enabled) } },
+        ))
         registerBackground(registry)
         registry.register(sessionSuggestions)
+        registry.register(sessionMemory)
     }
 
     /**

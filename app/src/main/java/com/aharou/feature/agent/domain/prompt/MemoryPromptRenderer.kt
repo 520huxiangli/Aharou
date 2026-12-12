@@ -62,7 +62,11 @@ internal object MemoryPromptRenderer {
     private const val LOCAL_CONFLICT_LABEL =
         "（待确认：与另一台设备的同名记忆冲突、尚未裁决。本机这份仍在生效，裁决前按它执行；正文可用 memory(action=read) 取）"
 
-    fun render(memories: List<Memory>): String {
+    fun render(memories: List<Memory>): String = renderWithNames(memories).content
+
+    internal data class Rendered(val content: String, val names: List<String>)
+
+    internal fun renderWithNames(memories: List<Memory>): Rendered {
         // 超长条目的名字集合：只用来给索引行加「正文较长未内联」提示。
         val longBodies = memories.filter(::shouldInline)
             .filter { inlineBody(it).length > MAX_INLINE_ENTRY_CHARS }
@@ -72,10 +76,12 @@ internal object MemoryPromptRenderer {
         val inlinedNames = plan.inlined.mapTo(HashSet()) { it.name.lowercase() }
         val rest = memories.filterNot { it.name.lowercase() in inlinedNames }
 
-        return listOf(
+        val included = plan.inlined.toMutableList()
+        val content = listOf(
             if (inlineText.isEmpty()) "" else "$INLINE_HEADER\n\n$inlineText",
-            renderIndex(rest, longBodies)
+            renderIndex(rest, longBodies, included)
         ).filter { it.isNotEmpty() }.joinToString("\n\n")
+        return Rendered(content, included.map { "${it.scope.name.lowercase()}:${SecretMasker.mask(TextSanitizer.sanitize(it.name))}" })
     }
 
     /**
@@ -228,10 +234,13 @@ internal object MemoryPromptRenderer {
         return if (line.length <= 60) line else line.take(60) + "…"
     }
 
-    private fun renderIndex(memories: List<Memory>, longBodies: Set<String>): String {
+    private fun renderIndex(memories: List<Memory>, longBodies: Set<String>, included: MutableList<Memory>): String {
         if (memories.isEmpty()) return ""
         val full = renderSelected(memories, longBodies)
-        if (full.length <= MAX_INDEX_CHARS) return full
+        if (full.length <= MAX_INDEX_CHARS) {
+            included.addAll(memories)
+            return full
+        }
 
         val selected = mutableSetOf<Int>()
         val candidates = memories.indices.sortedBy { if (isCore(memories[it])) 0 else 1 }
@@ -241,7 +250,9 @@ internal object MemoryPromptRenderer {
             val content = renderSelected(memories.filterIndexed { i, _ -> i in selected }, longBodies)
             if (content.length > indexBudget) selected.remove(index)
         }
-        val content = renderSelected(memories.filterIndexed { i, _ -> i in selected }, longBodies)
+        val kept = memories.filterIndexed { i, _ -> i in selected }
+        included.addAll(kept)
+        val content = renderSelected(kept, longBodies)
         return if (content.isEmpty()) OMISSION_NOTICE else "$content\n\n$OMISSION_NOTICE"
     }
 

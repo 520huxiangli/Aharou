@@ -9,6 +9,7 @@ import com.aharou.feature.agent.data.local.entity.ScheduledTaskEntity
 import com.aharou.feature.agent.domain.schedule.trigger.GeofenceTriggerManager
 import com.aharou.feature.agent.domain.schedule.trigger.McpResourceSubscriptionManager
 import io.mockk.mockk
+import java.util.Calendar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -56,6 +57,22 @@ class ScheduledTaskPendingTest {
         dao.upsert(task())
         assertEquals(1, dao.claim("task", 100L, Long.MAX_VALUE, 200L))
         assertEquals(1, dao.markPendingRun("task", prompt, 200L, disableOnce = true))
+    }
+
+    @Test
+    fun reenableAtDailyDeadlineSchedulesSameTimeTomorrow() = runBlocking {
+        val clock = Calendar.getInstance().apply {
+            clear()
+            set(2026, Calendar.JANUARY, 12, 8, 0)
+        }
+        val now = clock.timeInMillis
+        dao.upsert(task().copy(
+            scheduleType = ScheduledTaskEntity.TYPE_DAILY, dailyMinuteOfDay = 480,
+            enabled = false, nextRunAt = now, onceAtMillis = 0L
+        ))
+        repo().setEnabled("task", true, now)
+        clock.add(Calendar.DAY_OF_YEAR, 1)
+        assertEquals(clock.timeInMillis, dao.getById("task")!!.nextRunAt)
     }
 
     @Test

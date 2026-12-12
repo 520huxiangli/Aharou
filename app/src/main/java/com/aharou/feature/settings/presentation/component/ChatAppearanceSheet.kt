@@ -89,6 +89,7 @@ internal fun ChatAppearanceSheet(
     var assistantLightness by remember { mutableFloatStateOf(initialAssistant.third) }
     var assistantAlpha by remember { mutableFloatStateOf(current.assistantBubbleAlpha) }
 
+    var compactMessages by remember(current.compactMessages) { mutableStateOf(current.compactMessages) }
     var cornerDp by remember { mutableFloatStateOf(current.bubbleCornerDp.toFloat()) }
 
     val context = LocalContext.current
@@ -133,11 +134,17 @@ internal fun ChatAppearanceSheet(
                 userColor = userColor.copy(alpha = userAlpha),
                 assistantEnabled = assistantEnabled,
                 assistantColor = assistantColor.copy(alpha = assistantAlpha),
-                cornerDp = corner
+                cornerDp = corner,
+                compact = compactMessages
+            )
+            AppearanceSwitchRow(
+                label = stringResource(R.string.chat_compact_messages),
+                checked = compactMessages,
+                onCheckedChange = { compactMessages = it }
             )
 
             SectionTitle(stringResource(R.string.chat_appearance_user))
-            FollowSkinRow(
+            AppearanceSwitchRow(
                 checked = userFollows,
                 onCheckedChange = { userFollows = it }
             )
@@ -166,7 +173,7 @@ internal fun ChatAppearanceSheet(
                 AppSwitch(checked = assistantEnabled, onCheckedChange = { assistantEnabled = it })
             }
             if (assistantEnabled) {
-                FollowSkinRow(
+                AppearanceSwitchRow(
                     checked = assistantFollows,
                     onCheckedChange = { assistantFollows = it }
                 )
@@ -234,7 +241,8 @@ internal fun ChatAppearanceSheet(
                 }
                 TextButton(onClick = {
                     onSave(
-                        ChatAppearance(
+                        current.copy(
+                            compactMessages = compactMessages,
                             userBubbleFollowsSkin = userFollows,
                             userBubbleColor = userColor.toArgb().toLong() and 0xFFFFFFFFL,
                             userBubbleAlpha = userAlpha,
@@ -269,10 +277,14 @@ private fun SectionTitle(text: String) {
 }
 
 @Composable
-private fun FollowSkinRow(checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+private fun AppearanceSwitchRow(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    label: String = stringResource(R.string.chat_appearance_follow_skin)
+) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(
-            text = stringResource(R.string.chat_appearance_follow_skin),
+            text = label,
             style = MaterialTheme.typography.bodyMedium,
             modifier = Modifier.weight(1f)
         )
@@ -300,8 +312,11 @@ private fun BubblePreview(
     userColor: Color,
     assistantEnabled: Boolean,
     assistantColor: Color,
-    cornerDp: Int
+    cornerDp: Int,
+    compact: Boolean
 ) {
+    val horizontal = if (compact) Spacing.sm else Spacing.md
+    val vertical = if (compact) Spacing.xs else Spacing.sm
     val shape = RoundedCornerShape(cornerDp.dp)
     Column(
         modifier = Modifier
@@ -309,14 +324,14 @@ private fun BubblePreview(
             .clip(RoundedCornerShape(16.dp))
             .background(MaterialTheme.colorScheme.surface)
             .padding(Spacing.md),
-        verticalArrangement = Arrangement.spacedBy(Spacing.sm)
+        verticalArrangement = Arrangement.spacedBy(vertical)
     ) {
         if (assistantEnabled) {
             Box(
                 modifier = Modifier
                     .clip(shape)
                     .background(assistantColor)
-                    .padding(horizontal = Spacing.md, vertical = Spacing.sm)
+                    .padding(horizontal = horizontal, vertical = vertical)
             ) {
                 PreviewBar(contentColor = assistantColor)
             }
@@ -329,7 +344,7 @@ private fun BubblePreview(
                 modifier = Modifier
                     .clip(shape)
                     .background(userColor)
-                    .padding(horizontal = Spacing.md, vertical = Spacing.sm)
+                    .padding(horizontal = horizontal, vertical = vertical)
             ) {
                 PreviewBar(contentColor = userColor)
             }

@@ -20,8 +20,8 @@ class ConfigSessionSuggestionFields @Inject constructor(
     private val suggestions: Lazy<SuggestionUseCase>,
 ) : ConfigCollection {
     override val basePath = "chat.suggestions"
-    override val displayName = "猜你想要"
-    override val description = "按会话设置猜你想要；不影响其他会话。"
+    override val displayName = "推荐"
+    override val description = "按会话设置推荐开关，不影响其他会话。"
     override val addable = false
     override val removable = false
 
@@ -42,7 +42,7 @@ class ConfigSessionSuggestionFields @Inject constructor(
 
     private fun field(id: String, workspace: String): ConfigField = DataStoreBoolField(
         path = "$basePath.$id.enabled",
-        displayName = "当前会话的猜你想要",
+        displayName = "当前会话的推荐",
         description = description,
         flow = suggestions.get().observe(id, workspace).map { it.enabled },
         setter = { enabled -> suggestions.get().setEnabled(id, workspace, enabled) },

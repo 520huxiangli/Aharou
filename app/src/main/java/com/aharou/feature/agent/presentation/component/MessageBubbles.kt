@@ -6,6 +6,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,7 +19,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.LocalTextSelectionColors
@@ -49,7 +50,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalTextToolbar
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -62,12 +62,10 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.aharou.R
 import com.aharou.core.theme.Brand
 import com.aharou.core.theme.Spacing
 import com.aharou.core.theme.semanticColors
-import com.aharou.core.ui.ContentWidth
 import com.aharou.feature.agent.presentation.AgentUIMessage
 import com.aharou.feature.agent.presentation.hasVisibleContent
 import com.aharou.feature.agent.presentation.MessageRole
@@ -301,14 +299,9 @@ internal fun AgentMessageItem(
     if (message.role == MessageRole.ASSISTANT && !hasContent && !hasReasoning && !hasAttachments) return
 
     val isUser = message.role == MessageRole.USER
-    // 分块消息：块间只留一个段落间距，视觉上仍是连续的一段正文（DSH 扁平文档流下不再有描边接缝）。
-    val chunked = contentSlice != null
-    val screenWidthDp = LocalConfiguration.current.screenWidthDp
-    // 用户气泡随文字撑开，最大撑到与 AI 气泡同宽（消息列宽 - 列表两侧 padding）。
-    // 大屏下消息列已限宽居中，气泡上限跟着收窄，不能再拿整个屏宽算。
-    val maxUserBubbleWidth = remember(screenWidthDp) {
-        minOf(screenWidthDp.dp, ContentWidth.readable) - Spacing.lg * 2
-    }
+    val compact = LocalChatAppearance.current.compactMessages
+    val bubbleInset = if (compact) Spacing.sm else Spacing.md
+    val messageGap = if (compact) Spacing.xs else Spacing.sm
     var copied by remember { mutableStateOf(false) }
     val clipboard = LocalClipboard.current
     val copyScope = rememberCoroutineScope()
@@ -343,7 +336,7 @@ internal fun AgentMessageItem(
             // LazyColumn 不再统一 spacedBy：末块（或非分块消息）自带与下一条 item 的间距，
             // 相邻分块之间零间距无缝衔接，整段长回复在外观上仍是连续的一整段。
             // 扁平文档流下正文之间没有气泡边框兜底，紧凑排布分清「轮次」。
-            .padding(bottom = if (isChunkFooter) Spacing.sm else 0.dp),
+            .padding(bottom = if (isChunkFooter) messageGap else 0.dp),
         verticalArrangement = Arrangement.spacedBy(Spacing.xs)
     ) {
         if (showSoulHeader && isChunkHeader && message.role == MessageRole.ASSISTANT) {
@@ -417,8 +410,7 @@ internal fun AgentMessageItem(
                             // 用户消息：右对齐浅色药丸 + 深色文字（不再整块主题色反白）。
                             Surface(
                                 shape = RoundedCornerShape(chatBubbleCorner()),
-                                color = chatUserBubbleColor(),
-                                modifier = Modifier.widthIn(max = maxUserBubbleWidth)
+                                color = chatUserBubbleColor()
                             ) {
                                 SelectableMessageContainer {
                                     CompositionLocalProvider(
@@ -436,16 +428,19 @@ internal fun AgentMessageItem(
                                         Text(
                                             text = userText,
                                             color = chatUserBubbleTextColor(),
-                                            style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 20.sp),
-                                            modifier = Modifier.padding(horizontal = Spacing.md, vertical = Spacing.sm)
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            modifier = Modifier.padding(horizontal = bubbleInset, vertical = messageGap)
                                         )
                                     }
                                 }
                             }
                         } else if (chatAssistantBubbleEnabled()) {
-                            // 打开「助手气泡」后，助手正文也套一层药丸，与用户消息对称。
+                            // 分片是同一个气泡，只有真正的首尾需要圆角和上下留白。
+                            val corner = chatBubbleCorner()
+                            val top = if (isChunkHeader) corner else 0.dp
+                            val bottom = if (isChunkFooter) corner else 0.dp
                             Surface(
-                                shape = RoundedCornerShape(chatBubbleCorner()),
+                                shape = RoundedCornerShape(topStart = top, topEnd = top, bottomStart = bottom, bottomEnd = bottom),
                                 color = chatAssistantBubbleColor(),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -460,8 +455,9 @@ internal fun AgentMessageItem(
                                             text = contentSlice ?: message.content,
                                             color = chatAssistantBubbleTextColor(),
                                             modifier = Modifier.padding(
-                                                horizontal = Spacing.md,
-                                                vertical = Spacing.sm
+                                                start = bubbleInset, end = bubbleInset,
+                                                top = if (isChunkHeader) messageGap else 0.dp,
+                                                bottom = if (isChunkFooter) messageGap else 0.dp
                                             ),
                                             cache = markdownCache,
                                         )
@@ -489,7 +485,7 @@ internal fun AgentMessageItem(
                         }
                     }
                 }
-                if ((isUser || message.role == MessageRole.ASSISTANT) && hasAttachments) {
+                if (isChunkFooter && (isUser || message.role == MessageRole.ASSISTANT) && hasAttachments) {
                     MessageAttachmentList(attachments = message.attachments)
                 }
                 // 气泡下方的元信息行（工具消息不显示）：用户消息每条都常驻「时间 + 复制/回退/更多」，
@@ -514,7 +510,10 @@ internal fun AgentMessageItem(
                 if ((hasContent || hasAttachments) && message.role != MessageRole.TOOL && isChunkFooter &&
                     (actionsVisible || hasMeta)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState(), reverseScrolling = true),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         val iconTint = MaterialTheme.colorScheme.onSurfaceVariant
                         // 排过内容才补间隔，否则本行首个元素会被凭空缩进一格
                         var emitted = false
@@ -646,7 +645,7 @@ private fun MessageVariantSwitcher(
     onSelect: (Int) -> Unit,
     onDelete: (() -> Unit)?
 ) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
         MessageActionIconButton(
             icon = FeatherIcons.ChevronLeft,
             contentDescription = stringResource(R.string.chat_variant_previous),
