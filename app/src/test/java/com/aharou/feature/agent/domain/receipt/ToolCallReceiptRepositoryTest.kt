@@ -89,6 +89,14 @@ class ToolCallReceiptRepositoryTest {
         assertFalse(masked.contains("opaqueFixtureCredential1234"))
     }
 
+    @Test fun sensitiveTargetMasksPatchBody() {
+        val preview = ReceiptPrivacy.arguments("editFile", mapOf(
+            "path" to JsonPrimitive(".env"), "patch" to JsonPrimitive("@@\n-old\n+fixture-only")
+        ))
+        assertFalse(preview.contains("fixture-only"))
+        assertTrue(preview.contains("[REDACTED]"))
+    }
+
     @Test fun sensitiveValuesAreMaskedButOrdinaryPathRemains() = runTest {
         val records = Records()
         val repo = ToolCallReceiptRepository(records)

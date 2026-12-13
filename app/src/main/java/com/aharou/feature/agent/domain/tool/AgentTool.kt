@@ -136,7 +136,8 @@ data class ToolParameter(
      * function-calling 的 items 字段）。例如元素是对象时传
      * `{"type":"object","properties":{...},"required":[...]}`。为空则不输出 items。
      */
-    val itemsSchema: Map<String, Any>? = null
+    val itemsSchema: Map<String, Any>? = null,
+    val allowEmptyArray: Boolean = false
 )
 
 enum class ParameterType {
@@ -219,6 +220,7 @@ abstract class AgentTool {
     abstract val name: String
     abstract val description: String
     abstract val parameters: Map<String, ToolParameter>
+    open fun argumentError(args: Map<String, JsonElement>): String? = null
     open val permissionPolicy: ToolPermissionPolicy = ToolPermissionPolicy.AUTO_APPROVE
     open val capabilities: Set<ToolCapability> = emptySet()
 

@@ -65,7 +65,7 @@ private fun List<PendingUploadAttachment>.toAttachmentText(context: Context): St
     }
 }
 
-internal fun appendAttachmentsToRequest(
+private fun appendAttachmentsToRequest(
     context: Context,
     request: String,
     attachments: List<PendingUploadAttachment>
@@ -140,10 +140,32 @@ private fun PendingUploadAttachment.toAgentAttachment(): AgentAttachment =
 internal fun List<PendingUploadAttachment>.toAgentAttachments(): List<AgentAttachment> =
     map { it.toAgentAttachment() }
 
-private fun PendingUploadAttachment.toAgentImage(): AgentImage? = image
+internal class AttachmentRequest(
+    val modelRequest: String,
+    val images: List<AgentImage>,
+    val attachments: List<AgentAttachment>
+)
 
-internal fun List<PendingUploadAttachment>.toAgentImages(): List<AgentImage> =
-    mapNotNull { it.toAgentImage() }
+// 图片副本不携带可供模型读文件的路径。排队后模型可能改变，由发送层决定传图还是本机 OCR。
+internal fun prepareAttachmentRequest(
+    context: Context,
+    text: String,
+    pending: List<PendingUploadAttachment>,
+    records: List<AgentAttachment> = pending.toAgentAttachments()
+): AttachmentRequest = AttachmentRequest(
+    appendAttachmentsToRequest(context, text, pending), pending.mapNotNull { it.image }, records
+)
+
+internal suspend fun restoreAttachmentRequest(
+    context: Context,
+    text: String,
+    attachmentsJson: String?
+): AttachmentRequest = withContext(Dispatchers.IO) {
+    val records = decodeAttachmentJson(attachmentsJson)
+    // 本地副本失效时仍保留原来的路径与图片标记，不能把附件永久改成普通文件。
+    val pending = records.map { it.toPendingAttachment() }
+    prepareAttachmentRequest(context, text, pending, records)
+}
 
 internal fun maxAttachmentMessage(context: Context, max: Int): String =
     context.getString(R.string.chat_attachment_max, max)

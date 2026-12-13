@@ -2,7 +2,7 @@
 
 本仓库的 AI 协作规则（Claude Code、AiCode 等 AI 编程助手均读取本文件），优先级高于默认通用规则。
 
-本文件只放**每次任务都要遵守**的条款；专题规则按目录拆在 `rules.d/`，由提示词侧按文件名顺序接在本文件后面一并注入，与写在这里等价。
+本文件和 `rules.d/*.md` 顶层片段常驻。命中专题时，操作前用 `readFile` 读取对应入口指向的 `rules.d/details/` 细则并遵守。子目录不自动注入，不用 `loadRule` 读取。
 
 ## 规则文件索引
 
@@ -46,7 +46,7 @@
 
 ## 基本约定
 
-- Android 应用：Kotlin + Compose + Hilt + Coroutines/Flow，模块 `:app` / `:terminal-emulator` / `:terminal-view` / `:benchmark`。中间两个是 Termux 终端组件（包名 `com.termux.terminal` / `com.termux.view`），改终端功能优先动 `feature/terminal/`；`:benchmark` 是 Macrobenchmark，只在真机上用 `./gradlew :benchmark:connectedCheck` 生成 `app/src/main/baseline-prof.txt`，日常不碰。
+- Android 应用：Kotlin + Compose + Hilt + Coroutines/Flow，模块 `:app` / `:core-pure` / `:terminal-emulator` / `:terminal-view` / `:benchmark`。两个 terminal 模块是 Termux 终端组件（包名 `com.termux.terminal` / `com.termux.view`），改终端功能优先动 `feature/terminal/`；`:benchmark` 是 Macrobenchmark，只在真机上用 `./gradlew :benchmark:connectedCheck` 生成 `app/src/main/baseline-prof.txt`，日常不碰。
 - **优先使用项目自定义组件（硬规则）**：
   - **输入框**：优先使用 `core/ui/AppTextField.kt`（及其配套配色 `appTextFieldColors()`、弹窗专用 `dialogTextFieldColors()`），禁止在业务页面无故裸写带有长下划线的原生 `TextField`，禁止在各模块私自重复包装 OutlinedTextField。
   - **开关**：一律使用 `core/ui/AppSwitch.kt`，禁止使用原生 M3 `Switch`。

@@ -97,6 +97,7 @@ class ReadFileTool @Inject constructor(
     override val capabilities = setOf(ToolCapability.READ_WORKSPACE)
     override val parameters = mapOf(
         "path" to ToolParameter("path", ParameterType.STRING, "文件路径：~/workspace/... 为项目文件；其它绝对路径（如 /etc/...、/root/...）为容器系统文件。", required = true),
+        "ranges" to ToolParameter("ranges", ParameterType.STRING, "同文件多段行号，如 3-9,24,60-72。按行号排序合并，不能与 start_line/end_line 同传。", required = false),
         "start_line" to ToolParameter("start_line", ParameterType.INTEGER, "开始行号（从 1 计）。", required = false),
         "end_line" to ToolParameter("end_line", ParameterType.INTEGER, "结束行号；与 start_line 的跨度最多 2000 行，超出按 2000 行截断。", required = false)
     )
@@ -142,6 +143,16 @@ class ReadFileTool @Inject constructor(
                 return ToolResult.Error("文件不存在: $path", "FILE_NOT_FOUND")
             }
 
+            if ("ranges" in args) {
+                val raw = (args["ranges"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                val ranges = raw?.let(::parseReadRanges)
+                if (ranges == null || "start_line" in args || "end_line" in args) {
+                    return ToolResult.Error("ranges: 3-9,24,60-72; start_line/end_line excluded", "INVALID_ARGS")
+                }
+                return runFileOpWithTimeout {
+                    readRanges(access.readLines(path), ranges, MAX_LINES, MAX_BYTES)
+                } ?: ToolResult.Error("readFile: $path", "TIMEOUT")
+            }
             val startLine = args["start_line"]?.jsonPrimitive?.intOrNull?.coerceAtLeast(1) ?: 1
             val requestedEnd = args["end_line"]?.jsonPrimitive?.intOrNull
             // 行窗口上界：显式 end_line 与 start_line+MAX_LINES 取较小值，缺省则按 MAX_LINES 上限。

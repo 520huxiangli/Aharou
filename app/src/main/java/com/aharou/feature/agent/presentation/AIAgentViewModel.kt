@@ -97,7 +97,7 @@ import com.aharou.feature.agent.domain.command.SlashCommandRegistry.ResolvedComm
 import com.aharou.feature.agent.domain.skill.Skill
 import com.aharou.feature.agent.presentation.AgentAttachment
 import com.aharou.feature.agent.presentation.component.PendingUploadAttachment
-import com.aharou.feature.agent.presentation.component.decodeAttachmentJson
+import com.aharou.feature.agent.presentation.component.restoreAttachmentRequest
 import com.aharou.feature.agent.presentation.component.PastedText
 import com.aharou.feature.agent.presentation.component.RewindOption
 import com.aharou.feature.agent.presentation.component.SubAgentCardState
@@ -2169,12 +2169,15 @@ class AIAgentViewModel @Inject constructor(
             )
             return@launch
         }
+        val prepared = restoreAttachmentRequest(context, userMessage.content, userMessage.attachmentsJson)
         messagePersistenceUseCase.deleteMessagesFromTimestamp(sessionId, userMessage.timestamp)
         agentMessageDao.repairSingletonVariantGroups(sessionId)
         executeAgentRequestStream(
             request = userMessage.content,
             projectRoot = workspaceOf(sessionId),
-            inputAttachments = decodeAttachmentJson(userMessage.attachmentsJson),
+            modelRequest = prepared.modelRequest,
+            inputImages = prepared.images,
+            inputAttachments = prepared.attachments,
             targetSessionId = sessionId
         )
     }
@@ -2206,6 +2209,7 @@ class AIAgentViewModel @Inject constructor(
 
         cancelRunningTurn(sessionId)
 
+        val prepared = restoreAttachmentRequest(context, userMessage.content, userMessage.attachmentsJson)
         val groupId = target.variantGroupId ?: target.id
         val turnIds = all.filter { it.timestamp > userMessage.timestamp }.map { it.id }
         val existingIndices = all.filter { it.variantGroupId == groupId }
@@ -2229,7 +2233,9 @@ class AIAgentViewModel @Inject constructor(
         executeAgentRequestStream(
             request = userMessage.content,
             projectRoot = workspaceOf(sessionId),
-            inputAttachments = decodeAttachmentJson(userMessage.attachmentsJson),
+            modelRequest = prepared.modelRequest,
+            inputImages = prepared.images,
+            inputAttachments = prepared.attachments,
             targetSessionId = sessionId
         ).join()
 

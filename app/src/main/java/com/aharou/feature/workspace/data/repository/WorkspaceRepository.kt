@@ -2,8 +2,8 @@ package com.aharou.feature.workspace.data.repository
 
 import android.content.Context
 import android.net.Uri
-import android.os.Build
-import android.os.Environment
+import android.content.Intent
+import com.aharou.feature.workspace.domain.SafTreeFileAccess
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -73,6 +73,15 @@ class WorkspaceRepository @Inject constructor(
      * 旧快照，后写的把先写的记录直接覆盖掉，表现为「刚加的工作区不见了」。
      */
     private val externalMutex = Mutex()
+    private val grantFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+    @Volatile private var trees: Map<String, String> = emptyMap()
+
+    internal fun usesTree(path: String): Boolean = isLocal() && path in trees
+
+    internal fun treeAccess(path: String): SafTreeFileAccess? {
+        val grant = trees[path] ?: return null
+        return SafTreeFileAccess(context, path, Uri.parse(grant), pathHomeResolver.home()) { trees[path] == grant }
+    }
 
     /** 操作失败时给 UI 的提示文案（目录不可写/无法解析/删除失败等），消费后置 null。 */
     private val _addError = MutableStateFlow<String?>(null)
@@ -300,7 +309,14 @@ class WorkspaceRepository @Inject constructor(
             ?.map { Workspace(name = it.name, path = it.absolutePath) }
             ?: emptyList()
         // 外部本地工作区：失联（目录被移动/删除）时保留记录并标记不可用，目录恢复后自动重新可用
-        val external = mapExternalWorkspaces(readExternalWorkspaces()) { File(it).isDirectory }
+        val external = externalMutex.withLock {
+            val records = readExternalWorkspaces()
+            trees = records.filter { it.viaTree }.associate { it.path to it.uri }
+            mapExternalWorkspaces(records) { path ->
+                if (path in trees) runCatching { treeAccess(path)?.available() == true }.getOrDefault(false)
+                else File(path).isDirectory
+            }
+        }
         return internal + external
     }
 
@@ -468,77 +484,45 @@ class WorkspaceRepository @Inject constructor(
      * @return 注册成功的 [Workspace]；校验失败返回 null（同时通过 [addError] 给出提示文案）。
      */
     suspend fun addExternalWorkspace(uri: Uri): Workspace? = withContext(Dispatchers.IO) {
-        // Android 11+ 起共享存储被 scoped storage 隔离，本应用对所选目录的直读直写靠
-        // 「所有文件访问」授权；未授权时后续 File 操作只会拿到 EACCES，先给出可操作的提示。
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
-            _addError.value = context.getString(R.string.workspace_external_need_all_files)
-            FileLogger.w(TAG, "添加本地工作区失败：未授予所有文件访问")
-            return@withContext null
-        }
-        val uriFlags = android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
-            android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-        val path = UriPathResolver.toFilePath(context, uri)
-        if (path == null) {
+        if (!isLocal()) return@withContext null
+        val path = runCatching { UriPathResolver.toFilePath(context, uri)?.trimEnd('/') }.getOrNull()
+        if (uri.scheme != "content" || path.isNullOrBlank() || ':' in path) {
             _addError.value = context.getString(R.string.workspace_external_unresolvable)
-            FileLogger.w(TAG, "添加本地工作区失败：无法解析 uri")
-            releaseUriGrant(uri, uriFlags)
             return@withContext null
         }
-        // 实际读写走 java.io.File 直读真实路径（Android 11+ 靠「所有文件访问」授权）；SAF grant 仅记录目录选择授权，不是文件后端。
-        if (path.contains(':')) {
-            _addError.value = context.getString(R.string.workspace_external_unsupported_path)
-            FileLogger.w(TAG, "添加本地工作区失败：路径包含不支持的冒号 $path")
-            releaseUriGrant(uri, uriFlags)
-            return@withContext null
-        }
-        val dir = File(path)
-        val existing = readExternalWorkspaces()
-        if (existing.any { it.path == path }) {
-            _addError.value = context.getString(R.string.workspace_external_exists)
-            FileLogger.w(TAG, "添加本地工作区失败：目录已是工作区 $path")
-            return@withContext null
-        }
-        if (!dir.isDirectory) {
-            _addError.value = context.getString(R.string.workspace_external_invalid)
-            FileLogger.w(TAG, "添加本地工作区失败：不是目录 $path")
-            releaseUriGrant(uri, uriFlags)
-            return@withContext null
-        }
-        val writable = runCatching {
-            val probe = File.createTempFile(".aharou_write_probe_", ".tmp", dir)
+        val accepted = externalMutex.withLock {
+            val records = readExternalWorkspaces()
+            val previous = records.firstOrNull { it.path == path }
+            val resolver = context.contentResolver
+            val hadGrant = resolver.persistedUriPermissions.any { it.uri == uri }
+            val dir = File(path)
+            val direct = previous?.viaTree != true && dir.isDirectory && dir.canRead() && dir.canWrite() &&
+                (android.os.Build.VERSION.SDK_INT < 30 || android.os.Environment.isExternalStorageManager()) &&
+                !path.contains("/Android/data/") && !path.contains("/Android/obb/")
+            var saved = false
             try {
-                probe.writeText("ok")
-                if (!probe.delete()) error("probe delete failed")
+                runCatching { resolver.takePersistableUriPermission(uri, grantFlags) }
+                if (!direct && !SafTreeFileAccess(context, path, uri, pathHomeResolver.home()) { true }.available()) {
+                    _addError.value = context.getString(R.string.workspace_external_unwritable)
+                    return@withLock false
+                }
+                val names = (_workspaces.value.map { it.name } + records.map { it.name }).toSet()
+                val name = previous?.name ?: uniqueName(sanitize(dir.name).ifBlank { DEFAULT_WORKSPACE }, names)
+                val record = ExternalWorkspaceRecord(name, path, uri.toString(), viaTree = !direct)
+                val updated = if (previous == null) records + record else records.map { if (it == previous) record else it }
+                writeExternalWorkspaces(updated)
+                saved = true
+                if (previous != null && previous.uri != record.uri && updated.none { it.uri == previous.uri }) {
+                    releaseUriGrant(Uri.parse(previous.uri), grantFlags)
+                }
                 true
-            } catch (e: Exception) {
-                runCatching { probe.delete() }
-                throw e
+            } finally {
+                if (!saved && !hadGrant && records.none { it.uri == uri.toString() }) releaseUriGrant(uri, grantFlags)
             }
-        }.getOrDefault(false)
-        if (!writable) {
-            _addError.value = context.getString(R.string.workspace_external_unwritable)
-            FileLogger.w(TAG, "添加本地工作区失败：目录不可写 $path")
-            releaseUriGrant(uri, uriFlags)
-            return@withContext null
         }
-        val name = externalMutex.withLock {
-            val latest = readExternalWorkspaces()
-            if (latest.any { it.path == path }) return@withLock null
-            val allNames = (_workspaces.value.map { it.name } + latest.map { it.name }).toSet()
-            val baseName = sanitize(dir.name).ifBlank { DEFAULT_WORKSPACE }
-            val candidate = uniqueName(baseName, allNames)
-            writeExternalWorkspaces(latest + ExternalWorkspaceRecord(candidate, path, uri.toString()))
-            candidate
-        } ?: run {
-            _addError.value = context.getString(R.string.workspace_external_exists)
-            FileLogger.w(TAG, "添加本地工作区失败：目录已是工作区 $path")
-            releaseUriGrant(uri, uriFlags)
-            return@withContext null
-        }
+        if (!accepted) return@withContext null
         refreshWorkspaces()
-        val created = _workspaces.value.firstOrNull { it.path == path }
-        FileLogger.i(TAG, "添加本地工作区: $name ($path)")
-        created
+        _workspaces.value.firstOrNull { it.path == path && it.available && it.type == WorkspaceType.EXTERNAL_LOCAL }
     }
 
     private fun releaseUriGrant(uri: Uri, flags: Int) {
@@ -549,28 +533,23 @@ class WorkspaceRepository @Inject constructor(
      *  其会话记录是否一并删除由「偏好设置」中的开关决定。
      *  若删的是当前工作区，则自动切到剩余的第一个。 */
     suspend fun deleteWorkspace(name: String) = withContext(Dispatchers.IO) {
-        val target = _workspaces.value.firstOrNull { it.name == name }
-        if (isLocal() && target?.type == WorkspaceType.EXTERNAL_LOCAL) {
+        val target = _workspaces.value.firstOrNull { it.name == name } ?: return@withContext
+        if (isLocal() == (target.type == WorkspaceType.REMOTE)) return@withContext
+        if (target.type == WorkspaceType.EXTERNAL_LOCAL) {
             val removed = externalMutex.withLock {
                 val records = readExternalWorkspaces()
-                val hit = records.firstOrNull { it.name == name }
-                if (hit != null) writeExternalWorkspaces(records.filterNot { it.name == name })
-                hit
+                val hit = records.firstOrNull { it.name == name && it.path == target.path } ?: return@withLock false
+                val remaining = records - hit
+                writeExternalWorkspaces(remaining)
+                if (remaining.none { it.uri == hit.uri }) releaseUriGrant(Uri.parse(hit.uri), grantFlags)
+                true
             }
-            removed?.let { record ->
-                runCatching {
-                    context.contentResolver.releasePersistableUriPermission(
-                        Uri.parse(record.uri),
-                        android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                            android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                    )
-                }
-            }
+            if (!removed) return@withContext
             if (generalSettingsRepository.deleteExternalWorkspaceSessions()) {
                 sessionUseCase.deleteSessionsByWorkspace(target.path)
             }
             FileLogger.i(TAG, "移除外部工作区关联: $name")
-        } else if (isLocal()) {
+        } else if (target.type == WorkspaceType.INTERNAL) {
             val dir = File(projectsRoot, name)
             // deleteRecursively 碰到只读文件会返回 false 而目录原封不动。不检查的话，
             // 下次启动扫描 projects/ 又把它列成工作区，看着像「删了又回来」。
@@ -720,7 +699,8 @@ class WorkspaceRepository @Inject constructor(
     internal data class ExternalWorkspaceRecord(
         val name: String,
         val path: String,
-        val uri: String
+        val uri: String,
+        val viaTree: Boolean = false
     )
 
     private suspend fun readExternalWorkspaces(): List<ExternalWorkspaceRecord> {
@@ -734,6 +714,7 @@ class WorkspaceRepository @Inject constructor(
 
     private suspend fun writeExternalWorkspaces(list: List<ExternalWorkspaceRecord>) {
         context.workspaceDataStore.edit { it[externalWorkspacesKey] = json.encodeToString(list) }
+        trees = list.filter { it.viaTree }.associate { it.path to it.uri }
     }
 
     /** 当前工作区的路径，供 projectRoot / 命令执行目录使用。
@@ -753,8 +734,8 @@ class WorkspaceRepository @Inject constructor(
     /** 目录里除 App 自己的元数据（.aicode / .aharou）之外是否没有任何条目。
      * 远程模式一律当作非空，沿用「克隆到新工作区」的旧行为（本地才有 File 可查）。 */
     fun isDirEmpty(path: String): Boolean {
-        if (!isLocal()) return false
-        val entries = File(path).listFiles() ?: return true
+        if (!isLocal() || usesTree(path)) return false
+        val entries = File(path).listFiles() ?: return false
         return entries.none { it.name != ".aicode" && it.name != ".aharou" }
     }
 

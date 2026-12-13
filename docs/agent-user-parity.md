@@ -54,7 +54,7 @@
 | 新建工作区 | `WorkspacePicker.kt:179` | 无 | 未找到 | **缺口** |
 | 重命名工作区 | `WorkspacePicker.kt:186` | 无 | 未找到 | **缺口** |
 | 删除工作区 | `WorkspacePicker.kt:184` | 无 | 未找到 | **缺口** |
-| 添加外部目录作为工作区 | `WorkspacePicker.kt:151`（系统目录选择器） | 无 | 未找到 | **缺口**，且需系统 SAF 选择器，agent 原理上办不到，只能由用户点 |
+| 添加外部目录作为工作区 | `WorkspacePicker.kt` 系统目录选择器 | 授权后可访问 | `list`、`readFile`、`writeFile`、`editFile` 等经 `DelegatingFileAccess` 访问授权目录 | 选择目录与持久授权需用户操作；仅有 SAF 授权时不等于容器命令可直读该目录 |
 | 新建文件 / 文件夹 | `feature/agent/presentation/component/ChatDrawer.kt:1004`、`:1009` → `FileBrowseController.kt:294`、`:307` | 有 | `writeFile`（`AgentModule.kt:453`）、`Bash`（`:456`） | 无；`writeFile` 的 `overwrite=false` 对应“新建”语义 |
 | 重命名文件 | `ChatDrawer.kt:1014`、`:1050` → `FileBrowseController.kt:320` → `MainActivity.kt:807-811` | 部分 | 无专用 rename；只能 `Bash` `mv`（`ExecuteCommandTool`） | 无原子重命名工具，文件名校验/冲突处理要自己写命令 |
 | 删除文件 | `ChatDrawer.kt:1018`、`:1075` → `FileBrowseController.kt:332`；沙盒浏览器 `feature/sandbox/FileBrowserScreen.kt:363` | 部分 | 无专用 delete；只能 `Bash` `rm` | 同上；且 `rm` 走 shell，绕开了 UI 的删除确认 |

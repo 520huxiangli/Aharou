@@ -11,8 +11,8 @@ import com.aharou.feature.agent.domain.runner.AgentTurnRunner
 import com.aharou.feature.agent.domain.workflow.AgentEvent
 import com.aharou.feature.agent.domain.model.AgentImage
 import com.aharou.feature.agent.presentation.component.PendingUploadAttachment
+import com.aharou.feature.agent.presentation.component.prepareAttachmentRequest
 import com.aharou.feature.agent.presentation.component.toolProgressLabel
-import com.aharou.feature.agent.presentation.component.toAgentAttachments
 import com.aharou.feature.settings.data.repository.AssistantOverlaySettingsRepository
 import com.aharou.feature.voice.assistant.AssistantContextHolder
 import com.aharou.feature.voice.assistant.ScreenContext
@@ -138,16 +138,16 @@ class AssistantOverlayViewModel @Inject constructor(
                 append(composeScreenSection(screen))
             }
         }.trim()
-
+        val prepared = prepareAttachmentRequest(context, request.ifBlank { userText }, listOfNotNull(attachment))
         agentTurnRunner.run(
             AgentTurnRequest(
                 sessionId = sessionId,
                 // 落库的是用户看到的那一句；屏幕内容只进模型请求，不写进聊天记录。
                 text = userText,
-                modelRequest = request.ifBlank { userText },
+                modelRequest = prepared.modelRequest,
                 projectRoot = root,
-                inputImages = attachment?.image?.let { listOf(it) }.orEmpty(),
-                inputAttachments = attachment?.let { listOf(it).toAgentAttachments() }.orEmpty(),
+                inputImages = prepared.images,
+                inputAttachments = prepared.attachments,
             )
         ).collect { event -> onEvent(event) }
 

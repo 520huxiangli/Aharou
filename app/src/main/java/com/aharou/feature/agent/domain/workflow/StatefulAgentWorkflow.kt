@@ -58,7 +58,6 @@ import com.aharou.feature.agent.domain.tool.ToolRegistry
 import com.aharou.feature.agent.domain.tool.ToolResult
 import com.aharou.feature.agent.domain.tool.ToolOutputStore
 import com.aharou.feature.agent.domain.tool.ToolStreamEvent
-import com.aharou.feature.agent.domain.tool.foldStoredToolResults
 import com.aharou.feature.agent.domain.tool.modelToolResultText
 import com.aharou.feature.agent.domain.tool.toTransportString
 import com.aharou.feature.agent.presentation.AgentAttachment
@@ -429,14 +428,7 @@ class StatefulAgentWorkflow @Inject constructor(
             }
             val historyStartedNs = System.nanoTime()
             FileLogger.memoryCheckpoint(TAG, "history.start", details = "operation=$historyStartedNs")
-            val lastAssistantIndex = currentContext.history.indexOfLast { it is AgentMessage.AssistantMessage && it.inputTokens > 0 }
-            val llmBudget = LlmCallBudgetState(
-                baselineEstimate = withContext(Dispatchers.Default) { ContextTokenEstimator.estimate(systemPrompt,
-                    currentContext.history.take(lastAssistantIndex.coerceAtLeast(0)), requestTools(currentTools, currentContext.projectRoot)) },
-                baselineUsage = if (currentContext.lastInputTokens > 0 && lastAssistantIndex >= 0) {
-                    (currentContext.history[lastAssistantIndex] as AgentMessage.AssistantMessage).inputTokens
-                } else 0
-            )
+            val llmBudget = LlmCallBudgetState()
             telemetry.historyReady(systemPrompt.length, currentTools.size, currentContext.history.size)
             FileLogger.memoryCheckpoint(TAG, "history.ready", elapsedMs = (System.nanoTime() - historyStartedNs) / 1_000_000,
                 details = "operation=$historyStartedNs messages=${currentContext.history.size} tools=${currentTools.size}")
@@ -522,16 +514,6 @@ class StatefulAgentWorkflow @Inject constructor(
         }
     }
 
-    /**
-     * 同一轮任务内跨多次 LLM 调用保持的预算基线与「本轮只试一次」标记。
-     */
-    private class LlmCallBudgetState(
-        var baselineEstimate: Int,
-        var baselineUsage: Int,
-        var compactionAttemptFailed: Boolean = false,
-        var overflowRecoveryAttempted: Boolean = false
-    )
-
     /** 会话是否收到了「用户打断」：peek 到就打勾并 ack 掉（一次性消费），主循环与收流两处共用。 */
     /** 随请求发送的工具（延迟加载的 MCP 工具要 tool_search 展开过）；压缩与预算估算共用此口径。 */
     private fun requestTools(tools: List<AgentTool>, workspacePath: String? = null) =
@@ -567,33 +549,35 @@ class StatefulAgentWorkflow @Inject constructor(
         val compactionProvider = resolveCompactionFallbackProvider(currentContext.sessionId)
             ?.also { ownedProviders.add(it) } ?: providerInUse
         val reuseMainPrefix = compactionProvider.providerId == providerInUse.providerId && compactionProvider.model == providerInUse.model  // 前缀缓存只同 provider 同 model 内生效，配了独立压缩模型就不复用主前缀
-        var compactedMessages = state.messages
         val supportsVision = activeModelSupportsVision(currentContext.sessionId)
         val ocrEnabled = !supportsVision && generalSettingsRepository.ocrForTextOnlyModels()
-        val trimRounds = generalSettingsRepository.contextTrimRounds()
-        var sendProjection = keepNewestImages(sanitizeImagesForModel(state.messages, supportsVision, ocrEnabled, ocrEngine)).trimToRecentRounds(trimRounds)
+        val projector = RequestProjector(
+            requestSystemPrompt, promptTools, supportsVision, ocrEnabled, ocrEngine, generalSettingsRepository.contextTrimRounds()
+        )
+        val memory = withContext(Dispatchers.IO) { promptProvider.requestMemory(currentContext) }
+        budget.initialize(currentContext, projector, memory)
+        var projection = projector.project(state.messages, memory)
         if (!budget.compactionAttemptFailed) {
             telemetry.compactionStart()
-            val estimate = withContext(Dispatchers.Default) { ContextTokenEstimator.estimate(systemPrompt, sendProjection, promptTools) }
-            val predictedInput = ContextTokenEstimator.calibrated(estimate, budget.baselineEstimate, budget.baselineUsage)
+            val estimate = projection.breakdown.total
             val compaction = contextCompactor.compactIfNeeded(state.messages, compactionProvider, currentContext.sessionId,
                 windowProvider = aiProvider, systemPrompt = if (reuseMainPrefix) requestSystemPrompt else "", tools = if (reuseMainPrefix) promptTools else emptyList(),
                 currentInputTokens = ContextTokenEstimator.forCompactionTrigger(estimate, budget.baselineEstimate, budget.baselineUsage)) { event ->
                 if (event is AgentEvent.CompactionFailed) budget.compactionAttemptFailed = true
                 emit(event)
             }
-            compactedMessages = compaction.messages
-            telemetry.compactionEnd(compaction.compacted, compactedMessages.size)
+            telemetry.compactionEnd(compaction.compacted, compaction.messages.size)
+            if (compaction.messages !== state.messages) {
+                val latestMemory = withContext(Dispatchers.IO) { promptProvider.requestMemory(currentContext) }
+                projection = projector.project(compaction.messages, latestMemory)
+            }
             if (compaction.compacted) {
                 state = state.copy(messages = compaction.messages)
                 budget.baselineUsage = 0
                 budget.baselineEstimate = 0
             }
         }
-        if (compactedMessages !== initialState.messages) {
-            sendProjection = keepNewestImages(sanitizeImagesForModel(compactedMessages, supportsVision, ocrEnabled, ocrEngine)).trimToRecentRounds(trimRounds)
-        }
-        val requestBreakdown = withContext(Dispatchers.Default) { ContextTokenEstimator.breakdown(systemPrompt, sendProjection, promptTools) }
+        val requestBreakdown = projection.breakdown
         val requestEstimate = requestBreakdown.total
         val predictedInput = ContextTokenEstimator.calibrated(requestEstimate, budget.baselineEstimate, budget.baselineUsage)
         emit(AgentEvent.ContextUsage(predictedInput, inputBudget, true, requestBreakdown))
@@ -676,10 +660,8 @@ class StatefulAgentWorkflow @Inject constructor(
         var callId = -1
 
         try {
-            // 先注入记忆前缀块再统一走 maskedForOutbound，保证记忆片段里的敏感串也进入会话映射表。
-            val messagesToSend = withContext(Dispatchers.IO) {
-                promptProvider.applyMemoryPrefix(currentContext, foldStoredToolResults(sendProjection))
-            }.let { list -> if (outboundMasker == null) list else list.maskedForOutbound(outboundMasker) }
+            // 记忆前缀在投影中，和消息正文一起脱敏。
+            val messagesToSend = outboundMasker?.let { projection.messages.maskedForOutbound(it) } ?: projection.messages
             var samplingLoopCut = false
             var userInterruptCut = false
             callId = telemetry.llmRequest(providerInUse.providerId, providerInUse.model, messagesToSend.size, promptTools.size, predictedInput)
@@ -690,6 +672,7 @@ class StatefulAgentWorkflow @Inject constructor(
                 val remaining = (contextWindow - predictedInput).coerceAtLeast(1)
                 providerInUse.maxOutputTokens = minOf(ModelContextPolicy.outputReserveTokens(modelMetadata), remaining)
             }
+            promptProvider.recordMemoryInjection(currentContext, projection.injectedNames)
             providerInUse.completeStream(requestSystemPrompt, messagesToSend, promptTools, currentContext.reasoningEffort, fastMode = currentContext.fastMode)
                 .takeWhile { !samplingLoopCut && !userInterruptCut }
                 .collect { chunk ->

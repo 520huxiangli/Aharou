@@ -64,17 +64,19 @@ internal object ToolArgumentPrecheck {
     private fun validate(call: ToolCall, tool: AgentTool): String? {
         val blankAllowed = BLANK_ALLOWED[call.name].orEmpty()
         val missing = tool.parameters.values
-            .filter { parameter -> parameter.required && isMissing(call.arguments[parameter.name], parameter.name in blankAllowed) }
-        if (missing.isEmpty()) return null
+            .filter { p ->
+                p.required && isMissing(call.arguments[p.name], p.name in blankAllowed, p.allowEmptyArray)
+            }
+        if (missing.isEmpty()) return tool.argumentError(call.arguments)
         val names = missing.joinToString("、") { it.name }
         val scope = if (blankAllowed.isEmpty()) "" else "（${blankAllowed.joinToString("、")} 允许空串）"
         return "参数预检未通过：「${call.name}」缺少必填参数 $names$scope。本条调用未执行，也未请求授权；补齐参数后重发即可。"
     }
 
-    private fun isMissing(value: JsonElement?, blankAllowed: Boolean): Boolean = when (value) {
+    private fun isMissing(value: JsonElement?, blankAllowed: Boolean, allowEmptyArray: Boolean): Boolean = when (value) {
         null -> true
         is JsonNull -> true
-        is JsonArray -> value.isEmpty()
+        is JsonArray -> value.isEmpty() && !allowEmptyArray
         is JsonPrimitive -> value.isString && value.content.isBlank() && !blankAllowed
         else -> false
     }

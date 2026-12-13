@@ -32,12 +32,12 @@ import com.aharou.feature.settings.data.repository.ExecutionMode
 import com.aharou.feature.settings.data.repository.ExecutionModeHolder
 import com.aharou.feature.workspace.domain.FileAccessProvider
 import com.aharou.feature.workspace.domain.PathHomeResolver
+import com.aharou.feature.workspace.domain.sha256Fingerprint
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
-import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import javax.inject.Inject
@@ -117,19 +117,24 @@ class EditFileTool @Inject constructor(
             ParameterType.ARRAY,
             "要应用的编辑列表，按顺序依次生效，每个编辑在前一个的结果上匹配。" +
                 "单处修改也用只含一个元素的数组。每个元素：{old_string, new_string, replace_all?}。",
-            required = true,
+            required = false,
             itemsSchema = editItemSchema
+        ),
+        "patch" to ToolParameter(
+            "patch", ParameterType.STRING,
+            "与 edits 二选一。单文件整行补丁，每段以 @@ 独占一行，原文行前加 -，新行前加 +，上下文行前加空格。每段原文需唯一，不写行号。",
+            required = false
         )
     )
 
     /** 解析后的单个编辑。 */
-    private data class Edit(val oldString: String, val newString: String, val replaceAll: Boolean)
+    internal data class Edit(val oldString: String, val newString: String, val replaceAll: Boolean, val wholeLines: Boolean = false)
 
     /** 单个编辑应用后的差异，用于 UI 渲染与喂回模型。 */
-    private data class Hunk(val startLine: Int, val added: Int, val removed: Int, val diff: String)
+    internal data class Hunk(val startLine: Int, val added: Int, val removed: Int, val diff: String)
 
     /** 顺序应用一批编辑的结果：成功携带新内容与 hunks，失败携带错误码与提示。 */
-    private sealed interface EditApplication {
+    internal sealed interface EditApplication {
         data class Success(val content: String, val hunks: List<Hunk>, val replacements: Int) : EditApplication
         data class Failure(val code: String, val message: String) : EditApplication
     }
@@ -138,24 +143,26 @@ class EditFileTool @Inject constructor(
      * 在内存的 [content] 上顺序应用 [edits]（纯函数，不碰磁盘）：任一编辑匹配失败即整体失败
      * （找不到 / 多处匹配且未开 replace_all），与执行路径全有或全无的语义一致。
      */
-    private fun applyEdits(content: String, edits: List<Edit>): EditApplication {
+    internal fun applyEdits(content: String, edits: List<Edit>): EditApplication {
         var current = content
         val hunks = ArrayList<Hunk>(edits.size)
         var totalReplacements = 0
         edits.forEachIndexed { i, e ->
             // readFile 输出的换行已归一为 LF，而磁盘原文可能是 CRLF：匹配只兼容换行差异，其余逐字相等。
-            val matches = findLineEndingTolerant(current, e.oldString.replace("\r\n", "\n"))
+            val matches = findLineEndingTolerant(current, e.oldString.replace("\r\n", "\n"), e.wholeLines)
             val occurrences = matches.size
             if (occurrences == 0) {
                 return EditApplication.Failure(
                     "NO_MATCH",
-                    "第 ${i + 1} 个编辑未在文件中找到 old_string，请确认内容（含缩进）与当前文件完全一致；换行差异（LF/CRLF）已自动兼容"
+                    "第 ${i + 1} 个编辑未在文件中找到 old_string，请确认内容（含缩进）与当前文件完全一致；换行差异（LF/CRLF）已自动兼容" +
+                        editLineHint(current, e.oldString)
                 )
             }
             if (occurrences > 1 && !e.replaceAll) {
                 return EditApplication.Failure(
                     "MULTIPLE_MATCHES",
-                    "第 ${i + 1} 个编辑的 old_string 在文件中匹配到 $occurrences 处，请提供更长的唯一上下文，或对该编辑设置 replace_all=true"
+                    "第 ${i + 1} 个编辑的 old_string 在文件中匹配到 $occurrences 处，请提供更长的唯一上下文" +
+                        editMatchLines(current, matches)
                 )
             }
 
@@ -179,7 +186,9 @@ class EditFileTool @Inject constructor(
                 // 匹配之外的区域按原样拼接，绝不被整体改写换行。
                 val lineEnding = firstLineEnding(current, start, endExclusive) ?: fileLineEnding
                 sb.append(normalizedNew.replace("\n", lineEnding))
-                cursor = endExclusive
+                cursor = if (e.wholeLines && e.newString.isEmpty() && endExclusive < current.length) {
+                    endExclusive + if (current[endExclusive] == '\r') 2 else 1
+                } else endExclusive
             }
             sb.append(current, cursor, current.length)
             current = sb.toString()
@@ -224,7 +233,7 @@ class EditFileTool @Inject constructor(
         argsPreview: String
     ): PendingToolPermission {
         val path = args["path"]?.jsonPrimitive?.contentOrNull ?: "未知文件"
-        val editCount = (args["edits"] as? JsonArray)?.size ?: 1
+        val editCount = parseEdits(args)?.size ?: 0
         return PendingToolPermission(
             id = callId,
             toolName = name,
@@ -287,13 +296,7 @@ class EditFileTool @Inject constructor(
 
         return fileLock.withLock(key) {
             checkVersion(access, path, key, sessionId)?.let { return@withLock it }
-            val result = block()
-            // 写成功后把新版本登记下来，使同一会话的连续编辑不被自己判为冲突。用 runCatching 包住：
-            // 写已经落盘，登记失败不能反过来把成功报成失败（最坏后果只是该文件退化成"未登记"的放行语义）。
-            if (result is ToolResult.Success) {
-                recordVersion(access, path, key, sessionId)
-            }
-            result
+            block()
         }
     }
 
@@ -325,21 +328,24 @@ class EditFileTool @Inject constructor(
         return ToolResult.Error(staleFileMessage(key, writer, currentLines), STALE_FILE_CODE)
     }
 
-    /** 写成功后登记新指纹（供本会话后续编辑做基线）。登记失败只记日志，不改变写入结果。 */
+    /** 复用写后登记的读盘。若期间有外部修改，不能把对方的内容记为本次写入。 */
     private suspend fun recordVersion(
         access: FileAccessProvider,
         path: String,
         key: String,
-        sessionId: String?
-    ) {
-        runCatching { runFileOpWithTimeout { access.fingerprint(path) } }
-            .onFailure { FileLogger.w(TAG, "edit_file 写后登记版本失败: $key", it) }
-            .getOrNull()
-            ?.let {
-                versions.record(sessionId, key, it)
-                versions.recordWriter(key, sessionId?.takeIf { id -> id.isNotBlank() } ?: "未知会话")
+        sessionId: String?,
+        content: String
+    ): String = runCatching {
+        runFileOpWithTimeout {
+            val actual = access.fingerprint(path) ?: return@runFileOpWithTimeout "unavailable"
+            if (actual != sha256Fingerprint(content.toByteArray(Charsets.UTF_8))) {
+                return@runFileOpWithTimeout "mismatch"
             }
-    }
+            versions.record(sessionId, key, actual)
+            versions.recordWriter(key, sessionId?.takeIf { it.isNotBlank() } ?: "未知会话")
+            "verified"
+        } ?: "unavailable"
+    }.onFailure { FileLogger.w(TAG, "edit_file 写后登记版本失败: $key", it) }.getOrDefault("unavailable")
 
     /** 已推给父会话的「会话+路径」，避免子代理反复重试同一处时刷屏。 */
     private val deniedNotified = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -362,7 +368,7 @@ class EditFileTool @Inject constructor(
         )
     }
 
-    /** 真正的编辑逻辑：不涉及锁与版本，纯粹按 [args] 完成一次「读-改-写」。 */
+    /** 在同一文件锁内完成读写和版本登记。 */
     private suspend fun performEdit(
         access: FileAccessProvider,
         path: String,
@@ -379,7 +385,7 @@ class EditFileTool @Inject constructor(
             }
 
             val edits = parseEdits(args)
-                ?: return ToolResult.Error("edits 参数缺失或为空：请在 edits 数组里给出至少一个 {old_string,new_string} 编辑", "MISSING_EDITS")
+                ?: return ToolResult.Error("请提供有效的 patch 或非空 edits，不能同时传入。每项必须显式提供 old_string 和 new_string。", "MISSING_EDITS")
 
             // 逐个校验编辑本身的合法性（空 old_string / 无变化），避免无意义改动。
             edits.forEachIndexed { i, e ->
@@ -432,6 +438,7 @@ class EditFileTool @Inject constructor(
                 )
             }
 
+            val verification = recordVersion(access, path, access.toDisplayPath(path), sessionId, content)
             val addedTotal = hunks.sumOf { it.added }
             val removedTotal = hunks.sumOf { it.removed }
             val hunksJson = JsonArray(hunks.map { h ->
@@ -448,6 +455,7 @@ class EditFileTool @Inject constructor(
             ToolResult.Success(
                 JsonObject(mapOf(
                     "status" to JsonPrimitive("edited"),
+                    "write_verification" to JsonPrimitive(verification),
                     "path" to JsonPrimitive(access.toDisplayPath(path)),
                     "edits_count" to JsonPrimitive(edits.size),
                     "replacements" to JsonPrimitive(totalReplacements),
@@ -472,7 +480,7 @@ class EditFileTool @Inject constructor(
      * 模型整段替换上千行会抛 StackOverflowError——它是 Error，catch(Exception) 拦不住，
      * 会穿透协程作用域直接崩进程。逐字符迭代扫描没有栈深问题。
      */
-    private fun findLineEndingTolerant(content: String, pattern: String): List<Pair<Int, Int>> {
+    private fun findLineEndingTolerant(content: String, pattern: String, wholeLines: Boolean): List<Pair<Int, Int>> {
         val matches = ArrayList<Pair<Int, Int>>()
         val n = content.length
         val m = pattern.length
@@ -480,6 +488,10 @@ class EditFileTool @Inject constructor(
         if (m == 0 || m > n) return matches
         var i = 0
         outer@ while (i <= n - m) {
+            if (wholeLines && i > 0 && content[i - 1] != '\n') {
+                i++
+                continue
+            }
             var ci = i
             var pj = 0
             while (pj < m) {
@@ -501,8 +513,12 @@ class EditFileTool @Inject constructor(
                 }
                 pj++
             }
+            if (wholeLines && ci < n && content[ci] != '\n' && !content.startsWith("\r\n", ci)) {
+                i++
+                continue
+            }
             matches.add(i to ci)
-            i = ci
+            i = if (wholeLines) i + 1 else ci
         }
         return matches
     }
@@ -518,19 +534,12 @@ class EditFileTool @Inject constructor(
         return null
     }
 
-    /**
-     * 解析编辑列表：读取 edits 数组。
-     */
-    private fun parseEdits(args: Map<String, JsonElement>): List<Edit>? {
-        val arr = args["edits"] as? JsonArray ?: return null
-        if (arr.isEmpty()) return null
-        return arr.mapNotNull { el ->
-            val obj = el as? JsonObject ?: return@mapNotNull null
-            val old = obj["old_string"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val new = obj["new_string"]?.jsonPrimitive?.contentOrNull ?: ""
-            val all = obj["replace_all"]?.jsonPrimitive?.booleanOrNull ?: false
-            Edit(old, new, all)
-        }.takeIf { it.isNotEmpty() }
+    override fun argumentError(args: Map<String, JsonElement>): String? {
+        val edits = parseEdits(args) ?: return "editFile: patch XOR edits[{old_string,new_string}]"
+        val bad = edits.indexOfFirst { it.oldString.isEmpty() || it.oldString == it.newString }
+        return if (bad < 0) null else "edits[$bad]: empty old_string / no change"
     }
+
+    private fun parseEdits(args: Map<String, JsonElement>) = parseFileEdits(args)
 
 }

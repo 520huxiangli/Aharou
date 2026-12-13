@@ -9,6 +9,7 @@ import com.aharou.feature.agent.domain.memory.MemoryRepository
 import com.aharou.feature.agent.domain.memory.MemoryScope
 import com.aharou.feature.agent.domain.model.AgentContext
 import com.aharou.feature.agent.domain.model.AgentMessage
+import com.aharou.feature.agent.domain.workflow.RequestProjector
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -92,16 +93,24 @@ class SessionMemoryPolicyTest {
         policy.setMode("root", SessionMemoryMode.GLOBAL_ONLY)
         assertTrue(provider.memoryPrefixBlock(ctx).orEmpty().contains("example"))
         assertTrue(policy.lastInjection("child").first().isEmpty())
-        val injected = provider.applyMemoryPrefix(ctx, messages)
+        val projector = RequestProjector("system", emptyList(), true, false, mockk(), 0)
+        val initial = projector.project(messages, provider.requestMemory(ctx))
+        assertTrue(policy.lastInjection("child").first().isEmpty())
+        provider.recordMemoryInjection(ctx, initial.injectedNames)
         assertEquals(listOf("global:example"), policy.lastInjection("child").first())
-        assertSame(injected, provider.applyMemoryPrefix(ctx, injected))
+        val repeated = projector.project(initial.messages, provider.requestMemory(ctx))
+        assertSame(initial.messages, repeated.messages)
+        provider.recordMemoryInjection(ctx, repeated.injectedNames)
         assertTrue(policy.lastInjection("child").first().isEmpty())
         policy.setMode("root", SessionMemoryMode.PROJECT_ONLY)
-        val project = provider.applyMemoryPrefix(ctx, messages).single() as AgentMessage.UserMessage
-        assertFalse(project.content.contains("example"))
+        val project = projector.project(messages, provider.requestMemory(ctx))
+        assertFalse((project.messages.single() as AgentMessage.UserMessage).content.contains("example"))
+        provider.recordMemoryInjection(ctx, project.injectedNames)
         assertEquals(listOf("project:project-item"), policy.lastInjection("child").first())
         policy.setMode("root", SessionMemoryMode.INDEPENDENT)
-        assertSame(messages, provider.applyMemoryPrefix(ctx, messages))
+        val independent = projector.project(messages, provider.requestMemory(ctx))
+        assertSame(messages, independent.messages)
+        provider.recordMemoryInjection(ctx, independent.injectedNames)
         assertTrue(policy.lastInjection("child").first().isEmpty())
         verify(exactly = 2) { repository.listMemoriesForPrompt(any(), any(), any(), any()) }
     }

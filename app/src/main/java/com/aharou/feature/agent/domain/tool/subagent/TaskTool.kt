@@ -42,6 +42,18 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import javax.inject.Inject
 
+internal fun pipelineInputs(dependencies: Set<String>, outputs: Map<String, String>): String {
+    val sources = linkedMapOf<String, MutableList<String>>()
+    for (id in dependencies) {
+        val text = outputs[id]?.takeIf { it.isNotBlank() } ?: continue
+        sources.getOrPut(text) { mutableListOf() }.add(id)
+    }
+    return sources.entries.joinToString("\n\n") { (text, ids) ->
+        val names = ids.joinToString("」、「")
+        "## 上游任务「$names」的产出\n$text"
+    }
+}
+
 /**
  * 子代理工具 `task`：统一管理子代理的生命周期。
  *
@@ -251,12 +263,12 @@ class TaskTool @Inject constructor(
                     "TOO_MANY_IN_LAYER"
                 )
             }
+        }
 
+        for (layer in layers) {
             val spawned = mutableMapOf<String, String>()
             for (task in layer) {
-                val upstream = task.dependsOn.mapNotNull { dep ->
-                    outputs[dep]?.takeIf { it.isNotBlank() }?.let { "## 上游任务「$dep」的产出\n$it" }
-                }.joinToString("\n\n")
+                val upstream = pipelineInputs(task.dependsOn, outputs)
                 val fullPrompt = if (upstream.isEmpty()) task.prompt else "$upstream\n\n---\n\n${task.prompt}"
 
                 val createArgs = buildJsonObject {

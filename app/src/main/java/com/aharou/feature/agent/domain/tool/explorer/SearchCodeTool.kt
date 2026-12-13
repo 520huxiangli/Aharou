@@ -43,8 +43,13 @@ class SearchCodeTool @Inject constructor(
         "args" to ToolParameter(
             name = "args",
             type = ParameterType.STRING,
-            description = "ripgrep 参数。不填无效。常用：-i -F -e -g --hidden --。支持末尾追加 `| head [-n N]` 截断输出；其它管道命令（grep/sort/wc 等）不支持。",
-            required = true
+            description = "ripgrep 参数。常用：-i -F -e -g --hidden --。支持末尾追加 `| head [-n N]` 截断输出；其它管道命令（grep/sort/wc 等）不支持。",
+            required = false
+        ),
+        "symbols" to ToolParameter(
+            "symbols", ParameterType.STRING,
+            "与 args 二选一。多个标识符用逗号分隔，如 UserRepo,loadUser。按完整单词查源码和测试，附一行上下文。",
+            required = false
         )
     )
 
@@ -53,11 +58,15 @@ class SearchCodeTool @Inject constructor(
         context: AgentContext
     ): ToolResult {
         return try {
-            val rawArgs = args["args"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            if (rawArgs.isEmpty()) return ToolResult.Error("缺少搜索参数 args", "MISSING_ARGS")
-
-            val tokens = parseShellWords(rawArgs)
-                ?: return ToolResult.Error("args 中存在未闭合的引号", "INVALID_ARGS")
+            val tokens = if ("symbols" in args) {
+                if ("args" in args) return ToolResult.Error("args / symbols", "INVALID_ARGS")
+                val names = (args["symbols"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                names?.let(::symbolSearchTokens) ?: return ToolResult.Error("symbols: UserRepo,loadUser", "INVALID_ARGS")
+            } else {
+                val rawArgs = args["args"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (rawArgs.isEmpty()) return ToolResult.Error("缺少搜索参数 args", "MISSING_ARGS")
+                parseShellWords(rawArgs) ?: return ToolResult.Error("args 中存在未闭合的引号", "INVALID_ARGS")
+            }
             if (tokens.isEmpty()) return ToolResult.Error("缺少搜索参数 args", "MISSING_ARGS")
 
             val command = buildSearchCommand(tokens, pathHomeResolver.home())
@@ -82,7 +91,7 @@ class SearchCodeTool @Inject constructor(
             val lines = result.output.lineSequence().filter { it.isNotBlank() }.toList()
             ToolResult.Success(JsonObject(mapOf(
                 "content" to JsonPrimitive(result.output),
-                "matches" to JsonPrimitive(lines.size),
+                "matches" to JsonPrimitive(if ("symbols" in args) lines.count { SYMBOL_HIT.containsMatchIn(it) } else lines.size),
                 "truncated" to JsonPrimitive(result.outputTruncated),
                 "elapsed_ms" to JsonPrimitive(System.currentTimeMillis() - startedAt),
                 "backend" to JsonPrimitive("rg")
@@ -99,4 +108,13 @@ class SearchCodeTool @Inject constructor(
         return output.contains("command not found", ignoreCase = true) ||
             output.contains("rg: not found", ignoreCase = true)
     }
+}
+
+private val SYMBOL_HIT = Regex(":[0-9]+:")
+private val IDENTIFIER = Regex("[\\p{L}_][\\p{L}\\p{N}_]*")
+
+internal fun symbolSearchTokens(raw: String): List<String>? {
+    val names = raw.split(',').map { it.trim() }.distinct()
+    if (names.any { !IDENTIFIER.matches(it) }) return null
+    return listOf("-F", "-w", "-C", "1") + names.flatMap { listOf("-e", it) } + "."
 }

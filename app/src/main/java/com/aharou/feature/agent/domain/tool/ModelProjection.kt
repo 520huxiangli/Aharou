@@ -110,6 +110,7 @@ fun modelToolResultText(toolName: String, transportJson: String): String? {
     val written = (when (toolName) {
         "editFile" -> editProjection(data)
         "writeFile" -> writeProjection(data)
+        "task" -> pipelineProjection(data)
         else -> null
     }) ?: return null
     // 搭车通知（后台任务/子代理完成等）只存在于工具结果顶层，且结果落库后立刻 ack，
@@ -121,13 +122,28 @@ fun modelToolResultText(toolName: String, transportJson: String): String? {
 private const val NOTIFICATION_HINT =
     "以下是随本次工具结果搭车送达的系统通知（后台任务完成、子代理完成等，原样 JSON）："
 
+private fun pipelineProjection(data: JsonObject): String? {
+    if (data["outputs"] !is JsonObject || data["state"] != JsonPrimitive("done")) return null
+    val report = (data["report"] as? JsonPrimitive)?.contentOrNull ?: return null
+    val message = (data["message"] as? JsonPrimitive)?.contentOrNull ?: return null
+    val repeated = "\n$report\n"
+    if (report.isBlank() || repeated !in message) return null
+    val compact = data.toMutableMap()
+    compact["message"] = JsonPrimitive(message.replaceFirst(repeated, "\n"))
+    return JsonObject(compact).toString()
+}
+
 private fun editProjection(data: JsonObject): String? {
     val path = data["path"]?.jsonPrimitive?.contentOrNull ?: return null
     val replacements = data["replacements"]?.jsonPrimitive?.intOrNull ?: 0
     val added = data["added_lines"]?.jsonPrimitive?.intOrNull ?: 0
     val removed = data["removed_lines"]?.jsonPrimitive?.intOrNull ?: 0
     val lines = buildList {
-        add("Edited file successfully: $path")
+        when ((data["write_verification"] as? JsonPrimitive)?.contentOrNull) {
+            "mismatch" -> add("write_verification=mismatch; readFile before retry: $path")
+            "unavailable" -> add("write_verification=unavailable; write completed: $path")
+            else -> add("Edited file successfully: $path")
+        }
         add("Replacements: $replacements")
         add("Changed lines: +$added -$removed")
         diffPreview(data)?.let { add("```diff"); addAll(it); add("```") }

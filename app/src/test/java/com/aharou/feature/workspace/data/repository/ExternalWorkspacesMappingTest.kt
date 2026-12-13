@@ -1,12 +1,25 @@
 package com.aharou.feature.workspace.data.repository
 
 import com.aharou.feature.workspace.domain.model.WorkspaceType
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ExternalWorkspacesMappingTest {
+    @Test fun oldPathsRemainDirectAndTreeModeSurvivesRenameAndReload() {
+        val old = Json.decodeFromString<WorkspaceRepository.ExternalWorkspaceRecord>(
+            """{"name":"old","path":"/storage/example","uri":"content://tree/example"}"""
+        )
+        assertFalse(old.viaTree)
+        val tree = old.copy(viaTree = true).copy(name = "new")
+        val restored = Json.decodeFromString<WorkspaceRepository.ExternalWorkspaceRecord>(Json.encodeToString(tree))
+        assertEquals(tree, restored)
+        assertTrue(restored.viaTree)
+    }
 
     private fun record(name: String, path: String) =
         WorkspaceRepository.ExternalWorkspaceRecord(name, path, "content://tree/$path")

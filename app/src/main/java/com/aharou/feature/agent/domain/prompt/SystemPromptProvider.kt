@@ -9,7 +9,6 @@ import com.aharou.feature.agent.domain.inbox.InboxDirectory
 import com.aharou.feature.agent.domain.inbox.SharedInbox
 import com.aharou.feature.agent.domain.memory.MemoryRepository
 import com.aharou.feature.agent.domain.model.AgentContext
-import com.aharou.feature.agent.domain.model.AgentMessage
 import com.aharou.feature.agent.domain.model.WorkspaceRef
 import com.aharou.feature.agent.domain.rule.RuleRepository
 import com.aharou.feature.agent.domain.skill.SkillRepository
@@ -909,13 +908,16 @@ class SystemPromptProvider @Inject constructor(
 
     internal fun memoryMode(sessionId: String?) = memoryPolicy.effectiveMode(sessionId)
 
-    internal fun applyMemoryPrefix(ctx: AgentContext, messages: List<AgentMessage>): List<AgentMessage> {
-        val snapshot = memorySnapshot(ctx)
-        val result = MemoryPrefixInjector.inject(messages, snapshot?.content)
-        // 预览、没有用户消息或已有标记都不算本次套用，不能仅凭候选列表记账。
-        memoryPolicy.recordInjection(ctx.sessionId, if (result === messages) emptyList() else snapshot?.names.orEmpty())
-        return result
+    // 预算预览可能多次发生，不能因此改变界面上的「上次注入」。
+    internal class RequestMemory(val content: String, val names: List<String>)
+
+    internal fun requestMemory(ctx: AgentContext): RequestMemory? =
+        memorySnapshot(ctx)?.let { RequestMemory(it.content, it.names) }
+
+    internal fun recordMemoryInjection(ctx: AgentContext, names: List<String>) {
+        memoryPolicy.recordInjection(ctx.sessionId, names)
     }
+
 
     private fun memorySnapshot(agentContext: AgentContext): CachedList? {
         if (InjectionBlock.MEMORIES.key in promptFragmentCatalog.disabledBlocks()) return null

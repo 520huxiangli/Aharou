@@ -52,6 +52,7 @@ class AgentTurnTelemetry private constructor(
     /** 各 LLM 调用 / 工具批的起点（elapsedRealtime），用于算子阶段自身耗时。 */
     private val llmStartElapsed = ConcurrentHashMap<Int, Long>()
     private val batchStartElapsed = ConcurrentHashMap<Int, Long>()
+    private val efficiency = TurnEfficiency()
 
     /**
      * 打一个阶段点。`fields` 里值为 null 的键会被跳过；值里的换行会被压成空格，避免破坏「一行一条」。
@@ -132,6 +133,7 @@ class AgentTurnTelemetry private constructor(
 
     /** 一批工具开始执行，返回批次序号。 */
     fun toolBatchStart(toolCalls: List<ToolCall>): Int {
+        efficiency.started(toolCalls)
         val id = batchSeq.incrementAndGet()
         batchStartElapsed[id] = SystemClock.elapsedRealtime()
         mark(AgentTurnPhase.TOOL_BATCH_START,
@@ -141,19 +143,23 @@ class AgentTurnTelemetry private constructor(
 
     fun toolBatchEnd(batchId: Int, count: Int, errorCount: Int) {
         val start = batchStartElapsed.remove(batchId)
+        val duration = start?.let { SystemClock.elapsedRealtime() - it }
+        efficiency.finished(errorCount, duration ?: 0L)
         mark(AgentTurnPhase.TOOL_BATCH_END,
             "batch" to batchId, "count" to count, "errors" to errorCount,
-            "durationMs" to start?.let { SystemClock.elapsedRealtime() - it })
+            "durationMs" to duration)
     }
 
     /** 一轮正常结束。 */
     fun end(iterations: Int, toolCalls: Int) =
-        mark(AgentTurnPhase.TURN_END, "iterations" to iterations, "toolCalls" to toolCalls)
+        mark(AgentTurnPhase.TURN_END, "iterations" to iterations, "toolCalls" to toolCalls,
+            "llmRequests" to llmSeq.get(), *efficiency.fields())
 
     /** 一轮因错误结束。 */
     fun fail(error: String, errorCode: String?, iterations: Int) =
         mark(AgentTurnPhase.TURN_FAILED,
-            "errorCode" to errorCode, "error" to error.take(200), "iterations" to iterations)
+            "errorCode" to errorCode, "error" to error.take(200), "iterations" to iterations,
+            "llmRequests" to llmSeq.get(), *efficiency.fields())
 
     private fun toolNames(toolCalls: List<ToolCall>): String =
         toolCalls.joinToString(",") { it.name }.take(200)

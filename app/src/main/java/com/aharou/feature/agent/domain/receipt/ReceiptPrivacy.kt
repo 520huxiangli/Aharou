@@ -34,7 +34,7 @@ internal object ReceiptPrivacy {
         fun sanitize(value: JsonElement, key: String = ""): JsonElement = when {
             sensitiveKey.containsMatchIn(key) -> JsonPrimitive(MASK)
             (sensitiveTarget || secretOperation) && key in setOf(
-                "value", "content", "text", "new_string", "old_string", "command", "data", "edits"
+                "value", "content", "text", "new_string", "old_string", "command", "data", "edits", "patch"
             ) -> JsonPrimitive(MASK)
             value is JsonObject -> JsonObject(value.mapValues { (childKey, child) -> sanitize(child, childKey) })
             value is JsonArray -> JsonArray(value.map { sanitize(it, key) })

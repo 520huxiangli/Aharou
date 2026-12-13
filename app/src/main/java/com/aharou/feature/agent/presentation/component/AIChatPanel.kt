@@ -987,20 +987,16 @@ fun AIChatPanel(
         // 粘贴标记在这里还原成原文：模型与落库历史看到的都是完整内容，输入框只显示标记。
         val text = viewModel.expandPastes(rawText).trim()
         if (text.isNotEmpty() || pendingAttachments.isNotEmpty()) {
-            val attachments = pendingAttachments
-            val modelSupportsVision = activeModelMetadata?.supportsVision == true
-            val promptAttachments = if (modelSupportsVision) attachments.filterNot { it.isImage } else attachments
-            val modelRequest = appendAttachmentsToRequest(context, text, promptAttachments)
-            val images = if (modelSupportsVision) attachments.toAgentImages() else emptyList()
+            val prepared = prepareAttachmentRequest(context, text, pendingAttachments)
             // 统一走队列：AI 忙时入队（等本轮结束后自动发送下一条），空闲时直接发送。
             viewModel.enqueueAgentRequest(
                 request = text,
-                modelRequest = modelRequest,
+                modelRequest = prepared.modelRequest,
                 currentFile = currentFile,
                 selectedCode = selectedCode,
                 projectRoot = projectRoot,
-                inputImages = images,
-                inputAttachments = attachments.toAgentAttachments()
+                inputImages = prepared.images,
+                inputAttachments = prepared.attachments
             )
             viewModel.clearInputDraft(); viewModel.setPendingAttachments(emptyList())
             followBottom = true

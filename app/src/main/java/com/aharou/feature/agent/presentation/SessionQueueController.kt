@@ -112,6 +112,9 @@ class SessionQueueController @Inject constructor() {
     private fun syncQueuedModelRequest(req: QueuedRequest, newText: String): String {
         if (req.modelRequest == req.request) return newText
         val prefix = req.request.trimEnd()
+        if (prefix.isEmpty() && req.inputAttachments.isNotEmpty()) {
+            return newText.trimEnd() + "\n\n" + req.modelRequest
+        }
         return if (req.modelRequest.startsWith(prefix)) {
             newText.trimEnd() + req.modelRequest.removePrefix(prefix)
         } else {

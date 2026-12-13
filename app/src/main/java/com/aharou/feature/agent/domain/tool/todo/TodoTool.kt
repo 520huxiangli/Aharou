@@ -75,7 +75,8 @@ class TodoTool @Inject constructor(
             type = ParameterType.ARRAY,
             description = "当前完整待办列表。传空数组会清空任务清单；每项为含 subject 的对象。",
             required = true,
-            itemsSchema = todoItemSchema
+            itemsSchema = todoItemSchema,
+            allowEmptyArray = true
         )
     )
 

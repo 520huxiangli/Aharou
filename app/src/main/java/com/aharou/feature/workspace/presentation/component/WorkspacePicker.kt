@@ -1,6 +1,5 @@
 package com.aharou.feature.workspace.presentation.component
 
-import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -372,12 +371,6 @@ fun WorkspaceDrawerSection(
         ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                )
-            }
             viewModel.addExternalWorkspace(uri) { created ->
                 if (created != null) {
                     Toast.makeText(

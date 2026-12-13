@@ -10,7 +10,6 @@ import com.aharou.feature.agent.domain.model.AgentImage
 import com.aharou.feature.agent.domain.model.AgentMessage
 import com.aharou.feature.agent.domain.model.AgentMode
 import com.aharou.feature.agent.domain.permission.ToolPermissionPolicyEngine
-import com.aharou.feature.agent.domain.prompt.MemoryPrefixInjector
 import com.aharou.feature.agent.domain.prompt.SessionMemoryMode
 import com.aharou.feature.agent.domain.prompt.SystemPromptProvider
 import com.aharou.feature.agent.domain.receipt.ToolCallReceiptRepository
@@ -165,7 +164,8 @@ class StatefulAgentWorkflowTest {
         every { prompts.memoryMode(any()) } returns SessionMemoryMode.NORMAL
         every { prompts.build(any(), any()) } returns "system"
         // 记忆清单改装在当轮 user 前缀里；默认不注入，让各用例断言的消息数组保持原样。
-        every { prompts.applyMemoryPrefix(any(), any()) } answers { secondArg<List<AgentMessage>>() }
+        every { prompts.requestMemory(any()) } returns null
+        every { prompts.recordMemoryInjection(any(), any()) } returns Unit
         // 卡死提示改为文件驱动后，workflow 首次用到时会 resolvePrompt；不打桩会抛 MockKException。
         every { prompts.resolvePrompt(any()) } returns "（测试）你在重复同一个动作"
         coEvery { metadata.resolve(any(), any(), any()) } returns ModelMetadata("model", contextTokens = 100_000, supportsVision = true)
@@ -183,6 +183,48 @@ class StatefulAgentWorkflowTest {
             signature = response.signature, thinkingBlocksJson = response.thinkingBlocksJson,
             attachments = listOf(attachment), inputTokens = response.inputTokens, outputTokens = response.outputTokens,
             cachedInputTokens = response.cachedInputTokens) }
+    }
+
+    @Test
+    fun compactionRecomputesEstimateAndRecordsOnlyFinalMemory() = runTest {
+        prepare(flow {})
+        val replacement = listOf(AgentMessage.UserMessage(content = "compacted"))
+        val names = listOf("project:after")
+        every { prompts.requestMemory(any()) } returnsMany listOf(
+            SystemPromptProvider.RequestMemory("before", listOf("project:before")),
+            SystemPromptProvider.RequestMemory("after", names)
+        )
+        coEvery { compactor.compactIfNeeded(any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns
+            CompactionResult(replacement, true)
+        val sent = slot<List<AgentMessage>>()
+        val system = slot<String>()
+        every { provider.completeStream(capture(system), capture(sent), any(), any(), any()) } returns
+            flow { emit(AIStreamChunk.Final(AIResponse("done"))) }
+        val usage = mutableListOf<AgentEvent.ContextUsage>()
+        workflow.executeEvents("request", context, emptyList()).collect {
+            if (it is AgentEvent.ContextUsage) usage.add(it)
+            if (it is AgentEvent.AssistantText) it.persisted?.complete(Unit)
+        }
+        val text = (sent.captured.single() as AgentMessage.UserMessage).content
+        assertTrue(text.contains("after") && text.endsWith("compacted"))
+        assertEquals(ContextTokenEstimator.estimate(system.captured, sent.captured, emptyList()), usage.first().inputTokens)
+        verify(exactly = 1) { prompts.recordMemoryInjection(any(), names) }
+        verify(exactly = 1) { prompts.recordMemoryInjection(any(), any()) }
+    }
+
+    @Test
+    fun overBudgetPreviewDoesNotRecordMemoryOrSend() = runTest {
+        prepare(flow {})
+        every { prompts.requestMemory(any()) } returns
+            SystemPromptProvider.RequestMemory("x".repeat(600_000), listOf("project:large"))
+        val usage = mutableListOf<AgentEvent.ContextUsage>()
+        workflow.executeEvents("request", context, emptyList()).collect {
+            if (it is AgentEvent.ContextUsage) usage.add(it)
+            if (it is AgentEvent.AssistantText) it.persisted?.complete(Unit)
+        }
+        assertTrue(usage.any { it.inputTokens >= it.inputBudget })
+        verify(exactly = 0) { prompts.recordMemoryInjection(any(), any()) }
+        verify(exactly = 0) { provider.completeStream(any(), any(), any(), any(), any()) }
     }
 
     @Test
@@ -787,9 +829,8 @@ class StatefulAgentWorkflowTest {
         var maskedTokenMem = ""
         // 第 1 轮：用户发了 secretA，记忆前缀里带了 secretMem；断言发往模型的文本均已掩码
         prepare(flow {})
-        every { prompts.applyMemoryPrefix(any(), any()) } answers {
-            MemoryPrefixInjector.inject(secondArg<List<AgentMessage>>(), "记忆密钥 $secretMem")
-        }
+        every { prompts.requestMemory(any()) } returns
+            SystemPromptProvider.RequestMemory("记忆密钥 $secretMem", listOf("global:fixture"))
         every { provider.completeStream(any(), any(), any(), any()) } answers {
             val sent = arg<List<AgentMessage>>(1)
             val userContent = (sent.last() as AgentMessage.UserMessage).content
@@ -807,7 +848,7 @@ class StatefulAgentWorkflowTest {
 
         // 第 2 轮：历史被清空（模拟早期含 secretA 的消息已被压缩/裁剪移出窗口），
         // 模型流式交错返回被切半的占位符（正文与思考同时切在半截），断言流式 Delta 与最终快照全部还原且不串包。
-        every { prompts.applyMemoryPrefix(any(), any()) } answers { secondArg<List<AgentMessage>>() }
+        every { prompts.requestMemory(any()) } returns null
         val textDeltas = mutableListOf<String>()
         val reasoningDeltas = mutableListOf<String>()
         var secondSnapshot: AgentEvent.AssistantText? = null

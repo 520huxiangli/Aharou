@@ -106,6 +106,8 @@ class WorkspaceSearchEngine @Inject constructor(
     suspend fun search(rawQuery: String): WorkspaceSearchResult {
         val query = rawQuery.trim()
         if (query.isEmpty()) return WorkspaceSearchResult(emptyList(), false, ENGINE_NONE)
+        val project = workspaceRepository.currentPath()
+        if (workspaceRepository.usesTree(project)) return searchByWalking(query, fileAccess.forWorkspace(project))
         // 命令返回后的 JSON 解析和文件名匹配也不能占用输入框所在的主线程。
         return withContext(Dispatchers.Default) { searchWithRipgrep(query) } ?: searchByWalking(query)
     }
@@ -118,7 +120,7 @@ class WorkspaceSearchEngine @Inject constructor(
     suspend fun listWorkspaceFiles(): List<String>? {
         val projectPath = workspaceRepository.currentPath().takeIf { it.isNotBlank() } ?: return null
 
-        val listed = commandEngine.runCommandSyncIfReady(
+        val listed = if (workspaceRepository.usesTree(projectPath)) null else commandEngine.runCommandSyncIfReady(
             command = "rg --files --no-config --hidden . | head -n $MAX_LISTED_FILES",
             projectPath = projectPath,
             timeoutMs = SEARCH_TIMEOUT_MS
@@ -131,8 +133,10 @@ class WorkspaceSearchEngine @Inject constructor(
         }
 
         return runCatching {
-            fileAccess.listFilesRecursive(WorkspacePathMapper.CONTAINER_ROOT, FALLBACK_MAX_DEPTH)
-                .filterNot { rel -> rel.split('/').any { it == ".git" } }
+            withContext(Dispatchers.IO) {
+                fileAccess.forWorkspace(projectPath).listFilesRecursive(WorkspacePathMapper.CONTAINER_ROOT, FALLBACK_MAX_DEPTH)
+                    .filterNot { rel -> rel.split('/').any { it == ".git" } }
+            }
         }.getOrElse { error ->
             FileLogger.w(TAG, "遍历工作区失败", error)
             null
@@ -211,9 +215,9 @@ class WorkspaceSearchEngine @Inject constructor(
 
     // ── 回退路径：App 内遍历 ──
 
-    private suspend fun searchByWalking(query: String): WorkspaceSearchResult = withContext(Dispatchers.IO) {
+    private suspend fun searchByWalking(query: String, access: FileAccessProvider = fileAccess): WorkspaceSearchResult = withContext(Dispatchers.IO) {
         val files = runCatching {
-            fileAccess.listFilesRecursive(WorkspacePathMapper.CONTAINER_ROOT, FALLBACK_MAX_DEPTH)
+            access.listFilesRecursive(WorkspacePathMapper.CONTAINER_ROOT, FALLBACK_MAX_DEPTH)
                 .filterNot { rel -> rel.split('/').any { it == ".git" } }
         }.getOrElse { error ->
             ensureActive()
@@ -237,11 +241,11 @@ class WorkspaceSearchEngine @Inject constructor(
             val name = relative.substringAfterLast('/')
             if (name.substringAfterLast('.', "").lowercase() in BINARY_EXTS) continue
             val path = "${WorkspacePathMapper.CONTAINER_ROOT}/$relative"
-            val size = runCatching { fileAccess.fileSize(path) }.getOrDefault(0L)
+            val size = runCatching { access.fileSize(path) }.getOrDefault(0L)
             if (size <= 0L || size > FALLBACK_MAX_FILE_BYTES) continue
             ensureActive()
             scanned++
-            val lines = runCatching { fileAccess.readLines(path) }.getOrNull() ?: continue
+            val lines = runCatching { access.readLines(path) }.getOrNull() ?: continue
             ensureActive()
             var inFile = 0
             var lineNumber = 0
