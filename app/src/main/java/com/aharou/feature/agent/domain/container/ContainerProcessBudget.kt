@@ -45,6 +45,12 @@ internal object ContainerProcessBudget {
     /** 轮询间隔。250ms 的排队延迟对命令本身可忽略，又不至于把 /proc 扫成热点。 */
     private const val POLL_MS = 250L
 
+    /**
+     * 排队短于这个时长就不往命令输出里拼说明。几百毫秒的排队是几条命令同时抢名额的常态，
+     * 逐条提示只会把真正卡住的那几次淹没，也打扰人看输出。
+     */
+    private const val NOTICE_MIN_QUEUE_MS = 2_000L
+
     /** FIFO：kotlinx 的 [Mutex] 按到达顺序把锁交给等待者，先来的先拿到名额判断权。 */
     private val gate = Mutex()
 
@@ -99,10 +105,10 @@ internal object ContainerProcessBudget {
 
     /**
      * 排队说明（拼进喂回模型的输出）：让模型知道慢是排队，不是命令本身有问题，
-     * 免得它据此改命令或者硬加 timeout。没排队返回 null。
+     * 免得它据此改命令或者硬加 timeout。排队不到 [NOTICE_MIN_QUEUE_MS] 返回 null。
      */
     fun queueNotice(queuedMs: Long): String? {
-        if (queuedMs <= 0L) return null
+        if (queuedMs < NOTICE_MIN_QUEUE_MS) return null
         return "[本次执行排队 ${queuedMs}ms：并发进程已达预算（$PROCESS_BUDGET），不是命令本身慢]"
     }
 
@@ -200,7 +206,7 @@ internal class AdmittedProcess(
     val process: Process,
     private val slot: ContainerProcessBudget.Slot,
 ) {
-    /** 本次排过队时给模型的一句说明，没排队为 null。 */
+    /** 本次排队超过提示阈值时给模型的一句说明，否则为 null。 */
     val queueNotice: String? get() = ContainerProcessBudget.queueNotice(slot.queuedMs)
 
     fun release() = slot.release()
