@@ -50,7 +50,8 @@ sealed interface McpImportOutcome {
  * - 复用 [McpConfigRepository.parse]，本身已 `ignoreUnknownKeys`，故上游的 `auth` 等未知字段被静默忽略；
  * - 名称不合规（不能拼进 `mcp__名称__工具__`）的条目丢弃并在结果里回报；
  * - 同名条目按既有约定保留凭据：`oauth` 永远沿用旧值；`enabled`/`disabledTools` 属用户设置也保留；
- *   headers/env 仅在新值为空时回退旧值（新配置非空说明用户就是要改它）；
+ *   headers/env 仅在新值为空时回退旧值（新配置非空说明用户就是要改它）；`transport` 不是可配项，
+ *   片段没写时回退旧值（上游配置不标 SSE 很常见）；
  * - 写回后逐个 [McpManager.reloadServer]。
  */
 @Singleton
@@ -110,7 +111,9 @@ class McpJsonImporter @Inject constructor(
                 disabledTools = prev.disabledTools,
                 oauth = prev.oauth ?: server.oauth,
                 headers = server.headers.ifEmpty { prev.headers },
-                env = server.env.ifEmpty { prev.env }
+                env = server.env.ifEmpty { prev.env },
+                // 缺省回退旧值：旧式 SSE 一旦被改成 null，连接会改按 Streamable HTTP POST 到 /sse 而拿 400。
+                transport = server.transport ?: prev.transport
             )
         }
         write(scope, ordered.values.toList())

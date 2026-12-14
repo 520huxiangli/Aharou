@@ -220,6 +220,8 @@ class ManageMcpTool @Inject constructor(
                         val newServer = McpServerConfig(
                             name = name,
                             url = url,
+                            // 同名覆盖时保留旧传输形态，否则旧式 SSE 服务会被改回 Streamable HTTP。
+                            transport = existing?.transport,
                             headers = existing?.headers ?: emptyMap(),
                             enabled = existing?.enabled ?: true,
                             disabledTools = existing?.disabledTools ?: emptySet(),

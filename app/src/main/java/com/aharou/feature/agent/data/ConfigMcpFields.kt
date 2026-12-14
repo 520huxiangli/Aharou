@@ -246,6 +246,8 @@ class ConfigMcpFields @Inject constructor(
                 enabled = existing?.enabled ?: true,
                 disabledTools = existing?.disabledTools ?: emptySet(),
                 oauth = existing?.oauth,
+                // 传输形态不是用户可配项，由目录带入；同名覆盖时照旧继承。
+                transport = existing?.transport,
                 // 配对协商出来、不往用户暴露的标记：同名覆盖时同样不能被抹掉。
                 encrypted = existing?.encrypted ?: false,
             )

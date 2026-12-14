@@ -485,6 +485,8 @@ fun McpServerEditDialog(
                                 McpServerConfig(
                                     name = name.trim(),
                                     url = url.trim(),
+                                    // 目录带进来的旧式 SSE 标记：只改名称/头部时不该被抹成 Streamable HTTP。
+                                    transport = seed?.transport,
                                     headers = headers
                                         .map { it.first.trim() to it.second }
                                         .filter { it.first.isNotEmpty() }

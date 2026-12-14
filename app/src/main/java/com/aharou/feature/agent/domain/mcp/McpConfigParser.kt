@@ -68,6 +68,7 @@ object McpConfigParser {
                     McpServerConfig(
                         name = name,
                         url = url,
+                        transport = (obj["transport"] as? JsonPrimitive)?.contentOrNull,
                         headers = headers,
                         enabled = enabled,
                         disabledTools = disabledTools,

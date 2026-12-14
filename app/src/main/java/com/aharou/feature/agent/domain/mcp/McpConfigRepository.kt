@@ -432,7 +432,7 @@ class McpConfigRepository @Inject constructor(
 
     /** 我们接管的 server 字段；集合之外的键一律原样保留。 */
     private val MANAGED_SERVER_KEYS = setOf(
-        "command", "args", "env", "url", "headers", "oauth",
+        "command", "args", "env", "url", "transport", "headers", "oauth",
         "enabled", "encrypted", "keepAlive", "disabledTools"
     )
 
@@ -451,6 +451,8 @@ class McpConfigRepository @Inject constructor(
                 }
             } else {
                 put("url", server.url ?: "")
+                // 只在非空时写：没标传输形态的 server，文件字节与加这个字段前保持一致。
+                server.transport?.let { put("transport", it) }
                 if (server.headers.isNotEmpty()) {
                     putJsonObject("headers") {
                         // 敏感名（Authorization / 含 token·key·secret·password）落盘前加密：
@@ -538,6 +540,9 @@ class McpConfigRepository @Inject constructor(
                     McpServerConfig(
                         name = name,
                         url = url,
+                        // 旧式 SSE（如百度网盘）靠它选 SseTransport；漏读会让落盘的 sse 标记
+                        // 一读回就变 null，连接改按 Streamable HTTP POST 到 /sse 而拿 400。
+                        transport = (obj["transport"] as? JsonPrimitive)?.contentOrNull,
                         headers = headers,
                         enabled = enabled,
                         keepAlive = keepAlive,
