@@ -232,7 +232,7 @@
       "name": "Ubuntu",
       "version": "25.10",
       "description": "Ubuntu 25.10 (Questing Quokka) base rootfs，非 LTS，官方支持已于 2026-07 结束",
-      "eol": "2026-07-01",
+      "eol": "2026-07-09",
       "sizeBytes": 35157817,
       "distro": "ubuntu",
       "path": "ubuntu-base/releases/25.10/release/ubuntu-base-25.10-base-{abi}.tar.gz",
