@@ -43,7 +43,6 @@ internal class RequestProjector(
 
     private suspend fun prepareImages(history: List<AgentMessage>): List<AgentMessage> {
         if (supportsVision) return history
-        if (!ocrEnabled) return sanitizeImagesForModel(history, false, false, ocrEngine)
         return history.map { message ->
             val hasImage = when (message) {
                 is AgentMessage.UserMessage -> message.images.isNotEmpty()
@@ -51,7 +50,7 @@ internal class RequestProjector(
                 is AgentMessage.AssistantMessage -> false
             }
             if (!hasImage) message else recognized.getOrPut(message) {
-                sanitizeImagesForModel(listOf(message), false, true, ocrEngine).single()
+                sanitizeImagesForModel(listOf(message), false, ocrEnabled, ocrEngine).single()
             }
         }
     }

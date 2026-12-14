@@ -472,8 +472,11 @@ private const val TYPEWRITER_DRAIN_HARD_MS = 600L
 /** 上游吐字速率估算的滑动窗口时长（ms）。 */
 private const val TYPEWRITER_RATE_WINDOW_MS = 500L
 
-/** 打字机渲染节流间隔（ms）：~40fps 高频平滑快照，彻底消除低速模型的顿挫感。 */
-private const val TYPEWRITER_RENDER_INTERVAL_MS = 24L
+/**
+ * 打字机渲染节流间隔（ms）：~31fps。每个间隔都要把当前全文重新交给 markdown 解析一遍，
+ * 它是主线程开销的倍增器；30fps 出头已经看不出顿挫，没必要买到 40fps。
+ */
+private const val TYPEWRITER_RENDER_INTERVAL_MS = 32L
 
 /**
  * 超长流式正文（超出 [STREAMING_RENDER_WINDOW_CHARS]）的打字机快照间隔：这类正文不再解析
@@ -553,7 +556,7 @@ internal fun typewriterDrainRate(lag: Float): Float =
  * （尾巴气泡的调用点）才订阅它。
  *
  * 以前是 `data class TypewriterText(val text: String, ...)`，创建处就把渲染快照读了出来，
- * 于是持有它的整个 AIChatPanel 跟着打字机每 [TYPEWRITER_RENDER_INTERVAL_MS]（~42Hz）重组，
+ * 于是持有它的整个 AIChatPanel 跟着打字机每 [TYPEWRITER_RENDER_INTERVAL_MS]（~31Hz）重组，
  * 面板里几十个孩子白跑；真正用到这段文字的只有尾巴那一个气泡。
  *
  * [shownChars] / [shownHead] 刻意用普通字段而不是 State：它们每个快照都变，做成 State
@@ -604,7 +607,7 @@ internal class TypewriterStreamingState(
  * [typewriterRate]：滞后被压在 [TYPEWRITER_LAG_TARGET] 附近，不会越积越多。
  *
  * 渲染文本每 [TYPEWRITER_RENDER_INTERVAL_MS] 快照一次（throttle 而非 debounce，
- * 保证打字期间渲染持续可见增长），把 md 解析频率压在 ~10fps；text 突变（换会话 /
+ * 保证打字期间渲染持续可见增长），把 md 解析频率压在 ~31fps；text 突变（换会话 /
  * 新一轮 / 重试）时补全为当前全文，之后继续跟着 delta 打字。超长流式正文（超出
  * [STREAMING_RENDER_WINDOW_CHARS]）把快照间隔放到 [TYPEWRITER_RENDER_INTERVAL_LONG_MS]：
  * 这类文本只画末尾一段纯文本（见 StreamingBubble），阅读节奏本来就慢，不值得为帧率持续烧主线程。

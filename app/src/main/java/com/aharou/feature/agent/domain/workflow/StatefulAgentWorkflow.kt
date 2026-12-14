@@ -516,8 +516,12 @@ class StatefulAgentWorkflow @Inject constructor(
 
     /** 会话是否收到了「用户打断」：peek 到就打勾并 ack 掉（一次性消费），主循环与收流两处共用。 */
     /** 随请求发送的工具（延迟加载的 MCP 工具要 tool_search 展开过）；压缩与预算估算共用此口径。 */
-    private fun requestTools(tools: List<AgentTool>, workspacePath: String? = null) =
-        tools.filter { !it.deferredLoading || toolRegistry.isActivated(it.name, workspacePath) }
+    private suspend fun requestTools(tools: List<AgentTool>, workspacePath: String? = null): List<AgentTool> {
+        val loaded = tools.filter { !it.deferredLoading || toolRegistry.isActivated(it.name, workspacePath) }
+        // 先筛延迟加载再问可用性：后者要读设置，只对真正会发出去的工具求值。
+        // 求值失败按可用处理——读不到设置不等于这个工具没配好，不能因此让它凭空消失。
+        return loaded.filter { runCatching { it.isAvailable() }.getOrDefault(true) }
+    }
 
     private fun consumeUserInterrupt(sessionId: String?): Boolean {
         if (sessionId == null) return false

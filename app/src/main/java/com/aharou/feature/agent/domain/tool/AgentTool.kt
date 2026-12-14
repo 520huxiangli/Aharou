@@ -242,6 +242,15 @@ abstract class AgentTool {
      */
     open val deferredLoading: Boolean = false
 
+    /**
+     * 本轮要不要把这份 schema 发给模型。返回 false 的工具不进 tools 数组，省掉每轮都白占的上下文；
+     * 配置好之后下一轮自然出现，不需要重启。
+     *
+     * 只给「配置上必然用不了」的工具覆写（如一个 IM 渠道都没配时的 send_im_message）。
+     * 通道暂时不可用、授权还没给这类「随时会变」的情况不要用它挡——模型会连这个能力都看不见。
+     */
+    open suspend fun isAvailable(): Boolean = true
+
     open fun effectiveCapabilities(args: Map<String, JsonElement>): Set<ToolCapability> {
         return capabilities
     }

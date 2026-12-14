@@ -91,6 +91,18 @@ class ImSendMessageTool @Inject constructor(
 
     override val name = "send_im_message"
 
+    /**
+     * 一个渠道都没配好时，这个工具发什么都只会失败，本轮不注入它的 schema。
+     * 只看「配置齐不齐」，不看服务在不在线——刚重启还没连上的渠道仍要让模型看见。
+     */
+    override suspend fun isAvailable(): Boolean {
+        for (source in settings.values) {
+            val config = runCatching { source.currentConfig() }.getOrNull() ?: continue
+            if (config.enabled && config.ready) return true
+        }
+        return false
+    }
+
     override val capabilities: Set<ToolCapability> = setOf(ToolCapability.NETWORK_WRITE)
 
     override fun effectiveCapabilities(args: Map<String, JsonElement>): Set<ToolCapability> {
