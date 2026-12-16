@@ -40,6 +40,9 @@ import com.aharou.feature.settings.domain.model.AIProviderConfig
 import com.aharou.feature.settings.domain.model.ModelMetadata
 import com.aharou.feature.settings.domain.model.ProviderType
 import com.aharou.feature.agent.domain.notification.AgentNotificationCenter
+import com.aharou.feature.agent.domain.notification.AgentNotificationKind
+import com.aharou.feature.agent.domain.notification.NotificationOutcome
+import com.aharou.feature.agent.domain.notification.PendingNotification
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -82,7 +85,6 @@ class StatefulAgentWorkflowTest {
     private val provider = mockk<AIProvider>(relaxed = true)
     // 直出图片落盘已抽成独立类；这些用例只关心「图片被换成路径」，行为用 stub 保留
     private val imagePersister = mockk<GeneratedImagePersister>(relaxed = true)
-    // 回退协调器：用例不覆盖跨供应商回退，relaxed 下 isActive=false、activate 返回 null
     private val failoverCoordinator = mockk<ProviderFailoverCoordinator>(relaxed = true)
     private val notifications = mockk<AgentNotificationCenter>()
     private val config = AIProviderConfig("provider", "Provider", ProviderType.OPENAI, "test-key",
@@ -144,9 +146,8 @@ class StatefulAgentWorkflowTest {
         coEvery { reminderEngine.decorate(any(), any(), any(), any()) } answers {
             arg<com.aharou.feature.agent.domain.tool.ToolResult>(2).toTransportString()
         }
-        coEvery { reminderEngine.turnEndReminder(any(), any(), any()) } returns null
-        // relaxed mock 对「返回对象」的可空方法会给个空壳配置，导致 getEffectiveProvider 认为没填 Key；
-        // 这些用例不覆盖跨供应商回退，显式打成未激活。
+        coEvery { reminderEngine.turnEndReminder(any(), any(), any(), any()) } returns null
+        // relaxed mock 会用空壳配置代替 null，导致未触发回退时也覆盖当前供应商。
         coEvery { failoverCoordinator.overrideConfig(any()) } returns null
         coEvery { failoverCoordinator.activate(any(), any()) } returns null
         every { failoverCoordinator.isActive(any()) } returns false
@@ -355,6 +356,58 @@ class StatefulAgentWorkflowTest {
     }
 
     @Test
+    fun stopBeforeFinalDoesNotDispatchToolsOrRetryAnEmptyReply() = runTest {
+        var interrupted = false
+        var calls = 0
+        prepare(flow {
+            check(++calls == 1)
+            interrupted = true
+            emit(AIStreamChunk.Final(response))
+        })
+        val stop = PendingNotification(AgentNotificationKind.USER_INTERRUPT, "user", "stop", NotificationOutcome.STOPPED)
+        every { notifications.peek(any()) } answers { if (interrupted) listOf(stop) else emptyList() }
+        every { notifications.ack(any(), any()) } answers { interrupted = false }
+        var completed = false
+        workflow.executeEvents("request", context, emptyList()).collect {
+            if (it is AgentEvent.AssistantText) error("unexpected tool snapshot")
+            if (it is AgentEvent.Failed) error("unexpected failure")
+            if (it is AgentEvent.Completed) completed = true
+        }
+        assertTrue(completed && !interrupted && calls == 1)
+    }
+
+    @Test
+    fun stopAfterPartialReplyPublishesOnceAndSkipsTheToolFrame() = runTest {
+        var interrupted = false
+        var calls = 0
+        prepare(flow {
+            check(++calls == 1)
+            emit(AIStreamChunk.TextDelta("partial"))
+            interrupted = true
+            emit(AIStreamChunk.Final(response))
+        })
+        val stop = PendingNotification(AgentNotificationKind.USER_INTERRUPT, "user", "stop", NotificationOutcome.STOPPED)
+        every { notifications.peek(any()) } answers { if (interrupted) listOf(stop) else emptyList() }
+        every { notifications.ack(any(), any()) } answers { interrupted = false }
+        val snapshots = mutableListOf<AgentEvent.AssistantText>()
+        var completed = false
+        workflow.executeEvents("request", context, emptyList()).collect { event ->
+            when (event) {
+                is AgentEvent.AssistantText -> {
+                    snapshots += event
+                    event.persisted!!.complete(Unit)
+                }
+                is AgentEvent.Failed -> error("unexpected failure")
+                is AgentEvent.Completed -> completed = true
+                else -> Unit
+            }
+        }
+        assertEquals("partial", snapshots.single().content)
+        assertTrue(snapshots.single().toolCalls.isEmpty())
+        assertTrue(completed && !interrupted && calls == 1)
+    }
+
+    @Test
     fun normalCompletionDoesNotRewriteConfirmedPersistence() = runTest {
         prepare(flow { emit(AIStreamChunk.Final(response.copy(toolCalls = emptyList()))) })
         var snapshot: AgentEvent.AssistantText? = null
@@ -435,6 +488,22 @@ class StatefulAgentWorkflowTest {
         } catch (e: java.lang.reflect.InvocationTargetException) {
             assertTrue(e.cause is CancellationException)
         }
+    }
+
+    @Test
+    fun unresolvedReminderSchedulesExactlyOneFollowUpEvenIfHistoryGetsCompacted() {
+        val action = StatefulAgentWorkflow.AgentAction.LlmResponse(
+            response.copy(content = "reply", toolCalls = emptyList()), "answer"
+        )
+        val initial = StatefulAgentWorkflow.AgentSessionState()
+        val (next, effects) = workflow.reduce(initial, action, turnEndNudge = "check")
+        assertTrue(next.turnEndReminderSent)
+        assertFalse(next.isFinished)
+        assertTrue(effects.single() is StatefulAgentWorkflow.AgentSideEffect.CallLlm)
+        val (end, retries) = workflow.reduce(next.copy(messages = emptyList()), action, turnEndNudge = "check")
+        assertTrue(end.isFinished)
+        assertTrue(retries.isEmpty())
+        assertTrue(workflow.reduce(initial, action).first.isFinished)
     }
 
     @Test
@@ -830,6 +899,24 @@ class StatefulAgentWorkflowTest {
             executions.add(args)
             return ToolResult.Success(JsonPrimitive("ok"))
         }
+    }
+
+    @Test fun failoverCollectsOnlyReplacementReplyAndClosesBothProviders() = runTest {
+        prepare(flow { error("HTTP 401 from upstream") })
+        val target = config.copy(id = "fallback", name = "Fallback")
+        val fallback = mockk<AIProvider>(relaxed = true)
+        coEvery { providers.getProviderById(target.id) } returns target
+        coEvery { failoverCoordinator.activate("session", config) } returns target
+        coEvery { workflow["createStandaloneProvider"](target, "session") } returns fallback
+        every { fallback.providerId } returns target.id
+        every { fallback.model } returns "model"
+        every { fallback.completeStream(any(), any(), any(), any(), any()) } returns flow { emit(AIStreamChunk.Final(AIResponse("replacement"))) }
+        val replies = mutableListOf<String>()
+        workflow.executeEvents("request", context, emptyList()).collect {
+            if (it is AgentEvent.AssistantText) { replies.add(it.content); it.persisted?.complete(Unit) }
+        }
+        assertEquals(listOf("replacement"), replies)
+        coVerify { provider.close(); fallback.close() }
     }
 
     @Test

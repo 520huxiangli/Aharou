@@ -2,6 +2,9 @@ package com.aharou.feature.backup.data
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -17,7 +20,7 @@ import java.nio.file.attribute.PosixFilePermission
 class BackupRestoreChangesTest {
     @get:Rule val temporary = TemporaryFolder()
 
-    private fun changes(root: File) = BackupRestoreChanges(File(root, "staging").apply { mkdirs() })
+    private fun changes(root: File) = BackupRestoreChanges(File(root, ".backup-restore-crash").apply { mkdirs() })
 
     @Test
     fun repeatedWritesRollbackToOriginalAndRemoveOnlyNewFiles() = runBlocking {
@@ -48,6 +51,12 @@ class BackupRestoreChangesTest {
         assertTrue(File(changes.directory, "rollback.jsonl").readText().contains(target.path))
         assertTrue(changes.directory.listFiles()!!.any { it.name.startsWith("old-") && it.readText() == "original" })
         assertTrue(error.suppressed.isNotEmpty())
+        repeat(2) {
+            BackupRestoreChanges.recoverPendingRollbacks(root)
+            assertEquals("external edit", target.readText())
+            assertTrue(File(changes.directory, "rollback.jsonl").isFile)
+            assertTrue(changes.directory.listFiles()!!.any { it.name.startsWith("old-") && it.readText() == "original" })
+        }
     }
 
     @Test
@@ -112,10 +121,74 @@ class BackupRestoreChangesTest {
     }
 
     @Test
+    fun interruptedSecondWriteCanRevertTheFirstPublication() = runBlocking {
+        val root = temporary.newFolder("app")
+        val target = File(root, "entry").apply { writeText("original") }
+        val changes = changes(root)
+        changes.write(target, "first".byteInputStream())
+        val first = File(root, "first-version")
+        Files.createLink(first.toPath(), target.toPath())
+        changes.write(target, "second".byteInputStream())
+        // 重现第二次写入已记清单、尚未改名的状态，保留首次发布的文件身份。
+        Files.move(first.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        BackupRestoreChanges.recoverPendingRollbacks(root)
+        assertEquals("original", target.readText())
+        assertFalse(changes.directory.exists())
+    }
+
+    @Test
+    fun conflictDoesNotPreventIndependentRollbackOrRepeatItsPublication() = runBlocking {
+        val root = temporary.newFolder("app")
+        val changes = changes(root)
+        val existing = File(root, "existing").apply { writeText("old") }
+        val added = File(root, "added")
+        changes.write(existing, "new".byteInputStream())
+        changes.write(added, "added".byteInputStream())
+        added.writeText("external")
+        BackupRestoreChanges.recoverPendingRollbacks(root)
+        assertEquals("old", existing.readText())
+        val manifest = File(changes.directory, "rollback.jsonl")
+        val recorded = manifest.readText()
+        BackupRestoreChanges.recoverPendingRollbacks(root)
+        assertEquals(recorded, manifest.readText())
+        assertEquals("old", existing.readText())
+        assertEquals("external", added.readText())
+        assertTrue(changes.directory.exists())
+    }
+
+    @Test
+    fun manifestWithoutPublishedFingerprintRetainsBothVersions() = runBlocking {
+        val root = temporary.newFolder("app")
+        val changes = changes(root)
+        val target = File(root, "entry").apply { writeText("old") }
+        changes.write(target, "new".byteInputStream())
+        val manifest = File(changes.directory, "rollback.jsonl")
+        val entry = Json.parseToJsonElement(manifest.readText()).jsonObject
+        manifest.writeText(JsonObject(entry - "expected").toString() + "\n")
+        BackupRestoreChanges.recoverPendingRollbacks(root)
+        assertEquals("new", target.readText())
+        assertTrue(manifest.isFile)
+        assertTrue(changes.directory.listFiles()!!.any { it.name.startsWith("old-") && it.readText() == "old" })
+    }
+
+    @Test
+    fun committedRestoreIsNotReplayed() = runBlocking {
+        val root = temporary.newFolder("app")
+        val changes = changes(root)
+        val target = File(root, "entry").apply { writeText("old") }
+        changes.write(target, "committed".byteInputStream())
+        changes.markCommitted()
+        BackupRestoreChanges.recoverPendingRollbacks(root)
+        assertEquals("committed", target.readText())
+        assertFalse(changes.directory.exists())
+    }
+
+    @Test
     fun recoverPendingRollbacksRestoresOriginalAndRemovesStagingDirectory() = runBlocking {
         val root = temporary.newFolder("app-recover")
         val existing = File(root, "existing").apply { writeText("original") }
-        val changes = BackupRestoreChanges(File(root, ".backup-restore-crash").apply { mkdirs() })
+        val changes = changes(root)
+        changes.write(existing, "first".byteInputStream())
         changes.write(existing, "corrupted-half".byteInputStream())
         val added = File(root, "workspace/sub/added")
         changes.write(added, "new-file".byteInputStream())

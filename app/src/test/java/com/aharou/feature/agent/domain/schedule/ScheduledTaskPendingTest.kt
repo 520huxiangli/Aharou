@@ -91,6 +91,54 @@ class ScheduledTaskPendingTest {
     }
 
     @Test
+    fun laterClaimsDoNotRetagPendingRunOrLetItOverwriteNewOutcome() = runBlocking {
+        val original = "第一轮:原文\n  第二行  "
+        dao.upsert(task().copy(scheduleType = ScheduledTaskEntity.TYPE_INTERVAL, onceAtMillis = 0L))
+        assertEquals(1, dao.claim("task", 100L, 300L, 200L))
+        assertEquals(1, dao.markPendingRun("task", original, 200L))
+        assertEquals(1, dao.claim("task", 300L, 500L, 400L))
+        assertEquals(1, dao.claim("task", 500L, 700L, 600L))
+        assertEquals(1, dao.recordOutcomeForRun("task", 600L, "skipped_missed", 601L))
+
+        val requests = mutableListOf<ScheduledRunRequest>()
+        ScheduledPendingRunner(dao) { request ->
+            requests.add(request)
+            assertEquals(0, dao.recordOutcomeForRun(request.taskId, request.claimedAt, ScheduledTaskOutcome.COMPLETED, 602L))
+        }.drain()
+        assertEquals(original, requests.single().prompt)
+        assertEquals(200L, requests.single().claimedAt)
+        val latest = dao.getById("task")!!
+        assertNull(latest.pendingRunPrompt)
+        assertEquals(600L, latest.lastRunAt)
+        assertEquals("skipped_missed", latest.lastOutcome)
+        assertEquals(700L, latest.nextRunAt)
+        assertEquals(3, latest.runCount)
+    }
+
+    @Test
+    fun legacyPendingKeepsItsClaimWhenNextCycleStartsBeforeRecovery() = runBlocking {
+        val original = "aharou:pending-run:v1:legacy:rendered"
+        dao.upsert(task().copy(scheduleType = ScheduledTaskEntity.TYPE_INTERVAL, onceAtMillis = 0L,
+            pendingRunPrompt = original, lastRunAt = 50L))
+        assertEquals(1, dao.claim("task", 100L, 300L, 200L))
+        val requests = mutableListOf<ScheduledRunRequest>()
+        ScheduledPendingRunner(dao) { requests.add(it) }.drain()
+        assertEquals(original, requests.single().prompt)
+        assertEquals(50L, requests.single().claimedAt)
+        assertEquals(0, dao.pendingRunsCount())
+    }
+
+    @Test
+    fun legacyPendingWithoutClaimCanStillBeConsumed() = runBlocking {
+        dao.upsert(task().copy(pendingRunPrompt = "legacy"))
+        val requests = mutableListOf<ScheduledRunRequest>()
+        ScheduledPendingRunner(dao) { requests.add(it) }.drain()
+        assertEquals("legacy", requests.single().prompt)
+        assertNull(requests.single().claimedAt)
+        assertEquals(0, dao.pendingRunsCount())
+    }
+
+    @Test
     fun userDisablingPendingClearsIt() = runBlocking {
         pending()
         repo().setEnabled("task", false, 300L)
@@ -143,10 +191,16 @@ class ScheduledTaskPendingTest {
 
     @Test
     fun staleRunCannotConsumeSamePromptFromNewRun() = runBlocking {
-        pending("same")
-        dao.upsert(dao.getById("task")!!.copy(lastRunAt = 400L, pendingRunPrompt = "same"))
+        dao.upsert(task().copy(scheduleType = ScheduledTaskEntity.TYPE_INTERVAL, onceAtMillis = 0L))
+        assertEquals(1, dao.claim("task", 100L, 300L, 200L))
+        assertEquals(1, dao.markPendingRun("task", "same", 200L))
+        assertEquals(1, dao.claim("task", 300L, 500L, 400L))
+        assertEquals(1, dao.markPendingRun("task", "same", 400L))
         assertEquals(0, dao.clearPendingRun("task", "same", 200L, 500L))
-        assertEquals("same", dao.getById("task")!!.pendingRunPrompt)
+        val requests = mutableListOf<ScheduledRunRequest>()
+        ScheduledPendingRunner(dao) { requests.add(it) }.drain()
+        assertEquals("same", requests.single().prompt)
+        assertEquals(400L, requests.single().claimedAt)
     }
 
     @Test

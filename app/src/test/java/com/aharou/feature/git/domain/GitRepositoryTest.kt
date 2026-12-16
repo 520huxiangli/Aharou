@@ -111,6 +111,23 @@ class GitRepositoryTest {
     }
 
     @Test
+    fun status_preservesArrowsAndWhitespaceInsideNames() = runTest {
+        val raw = "?? \" old -> demo \"\nR  \"old -> name\" -> \"new -> name\"\n M \"final \\\" -> note\""
+        val status = createRepo(raw).status()
+        assertEquals(listOf(" old -> demo "), status.untracked)
+        assertEquals("new -> name", status.staged.single().path)
+        assertEquals("final \" -> note", status.unstaged.single().path)
+    }
+
+    @Test
+    fun status_failedReadNeverParsesErrorAsFile() = runTest {
+        for (code in listOf(128, null)) {
+            val failure = runCatching { createRepo("fatal: unavailable", code).status() }.exceptionOrNull()
+            assertTrue(failure is GitCommandFailureException)
+        }
+    }
+
+    @Test
     fun status_bothModified_addedToStagedAndUnstaged() = runTest {
         val repo = createRepo("MM app/src/X.kt")
         val status = repo.status()
@@ -422,6 +439,41 @@ class GitRepositoryTest {
         repo.commit("it's fixed")
         // 内嵌单引号关闭-转义-重开：it'\''s fixed
         assertEquals("git -c core.quotepath=false commit -m 'it'\\''s fixed'", slot.captured)
+    }
+
+    @Test
+    fun firstPushUsesExplicitSettingsThenOriginOrOnlyRemote() = runTest {
+        val engine = mockk<CommandEngine>()
+        val workspace = mockk<WorkspaceRepository>()
+        every { workspace.currentPath() } returns workPath
+        val repo = GitRepository(engine, workspace, mockk())
+        val settings = mutableMapOf<String, String>()
+        var remotes = "backup\norigin\n"
+        var upstream = ""
+        coEvery { engine.runCommandSyncUnbounded(any(), any(), any()) } answers {
+            val cmd = firstArg<String>().substringAfter("quotepath=false ")
+            when {
+                cmd.startsWith("for-each-ref ") -> CommandResult("*refs/heads/dev\t$upstream\n", 0)
+                cmd.startsWith("config --get ") -> settings[cmd.substringAfter("config --get ")]?.let { CommandResult(it, 0) }
+                    ?: CommandResult("", 1)
+                cmd == "remote" -> CommandResult(remotes, 0)
+                cmd.startsWith("push") -> CommandResult(cmd, 0)
+                else -> error(cmd)
+            }
+        }
+        assertEquals("push --set-upstream -- origin dev", repo.push())
+        remotes = "backup\nmirror\n"
+        assertEquals("push --set-upstream", repo.push())
+        remotes = "backup\n"
+        assertEquals("push --set-upstream -- backup dev", repo.push())
+        settings["branch.dev.remote"] = "fetch"
+        assertEquals("push --set-upstream -- fetch dev", repo.push())
+        settings["remote.pushDefault"] = "publish"
+        assertEquals("push --set-upstream -- publish dev", repo.push())
+        settings["branch.dev.pushRemote"] = "preferred"
+        assertEquals("push --set-upstream -- preferred dev", repo.push())
+        upstream = "refs/remotes/origin/dev"
+        assertEquals("push", repo.push())
     }
 
     @Test

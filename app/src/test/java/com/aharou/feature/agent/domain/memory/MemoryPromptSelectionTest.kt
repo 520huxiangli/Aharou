@@ -7,6 +7,7 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -21,6 +22,31 @@ class MemoryPromptSelectionTest {
         every { currentMode() } returns ExecutionMode.LOCAL_PROOT
     }
     private val repository = MemoryRepository(global, mode, mockk(), mockk(), usage)
+
+    @Test
+    fun `short topics refresh selection but acknowledgements do not`() {
+        assertTrue(repository.isTopicDrift("编译", "备份"))
+        assertTrue(repository.isTopicDrift("Git", "语音"))
+        assertFalse(repository.isTopicDrift("Git", "git"))
+        for (reply in listOf("", "嗯", "继续", "可以", "好的。", " OK! ", "continue", "the")) {
+            assertFalse(reply, repository.isTopicDrift("编译", reply))
+        }
+    }
+
+    @Test
+    fun `only explicit invalidations advance file cache revision including new files`() {
+        val file = File(tmp.root, "fresh.md")
+        val before = MemoryFileCache.revision
+        MemoryFileCache.listMemories(tmp.root, MemoryScope.GLOBAL)
+        assertEquals(before, MemoryFileCache.revision)
+        file.writeText("---\ndescription: fresh\n---\nbody")
+        MemoryFileCache.invalidate(file)
+        assertEquals(before + 1, MemoryFileCache.revision)
+        repeat(2) { MemoryFileCache.listMemories(tmp.root, MemoryScope.GLOBAL) }
+        assertEquals(before + 1, MemoryFileCache.revision)
+        MemoryFileCache.invalidate(file)
+        assertEquals(before + 2, MemoryFileCache.revision)
+    }
 
     private fun note(name: String, description: String = "summary") =
         Memory(name, description, MemoryScope.GLOBAL, content = "body")

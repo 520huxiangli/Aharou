@@ -1,9 +1,11 @@
 package com.aharou.feature.agent.domain.skill
 
+import com.aharou.feature.workspace.domain.FileAccessProvider
 import com.aharou.testutil.TestFileAccessProvider
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -181,6 +183,75 @@ class SkillImporterTest {
             assertEquals("---\nname: dup\n---\noriginal", File(root, "dup/SKILL.md").readText())
         } finally {
             root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun importArchive_failedStagingLeavesOldPackageAndContinuesWithNextSkill() {
+        val workspace = tempRoot()
+        try {
+            val root = File(workspace, "skills")
+            val old = File(root, "one").apply { mkdirs() }
+            File(old, "SKILL.md").writeText("original")
+            File(old, "run.py").writeText("original script")
+            val failing = object : FileAccessProvider by provider {
+                override fun writeBytes(path: String, bytes: ByteArray, overwrite: Boolean) {
+                    if (path.endsWith("/run.py")) {
+                        val visible = SkillDirectoryScanner.scan(provider, root.path, "zh")
+                        assertEquals(listOf("original"), visible.map { it.instructions })
+                        throw IOException("write failed")
+                    }
+                    provider.writeBytes(path, bytes, overwrite)
+                }
+            }
+            val zip = zipOf(
+                "one/SKILL.md" to "new body",
+                "one/run.py" to "new script",
+                "two/CLAUDE.md" to "second"
+            )
+            val report = SkillImporter.importArchive(
+                failing, root.path, setOf("one"), zip.inputStream(), "ignored", overwrite = true
+            )
+
+            assertEquals(listOf("two"), report.imported)
+            assertEquals(SkillImportFailure("one", SkillImportError.IO_FAILED), report.failures.single())
+            assertEquals("original", File(old, "SKILL.md").readText())
+            assertEquals("original script", File(old, "run.py").readText())
+            assertEquals("second", File(root, "two/CLAUDE.md").readText())
+            assertEquals(listOf("skills"), workspace.list().orEmpty().toList())
+        } finally {
+            workspace.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun importArchive_overwriteReplacesActualPackageOnlyOnceAndRemovesStaleFiles() {
+        val workspace = tempRoot()
+        try {
+            val root = File(workspace, "skills")
+            val old = File(root, "original-dir").apply { mkdirs() }
+            File(old, "CLAUDE.md").writeText("---\nname: Mixed\n---\nold")
+            File(old, "stale.py").writeText("obsolete")
+            val zip = zipOf(
+                "one/SKILL.md" to "---\nname: mixed\n---\nnew",
+                "one/assets/run.py" to "print(2)",
+                "two/SKILL.md" to "---\nname: MIXED\n---\nduplicate"
+            )
+            val report = SkillImporter.importArchive(
+                provider, root.path, setOf("mixed"), zip.inputStream(), "ignored",
+                overwrite = true, existingDirs = mapOf("mixed" to old.path)
+            )
+
+            assertEquals(listOf("mixed"), report.imported)
+            assertEquals(SkillImportFailure("MIXED", SkillImportError.NAME_CONFLICT), report.failures.single())
+            assertEquals("new", SkillParser.parse(provider, old.path, "zh")?.instructions)
+            assertEquals("print(2)", File(old, "assets/run.py").readText())
+            assertFalse(File(old, "CLAUDE.md").exists())
+            assertFalse(File(old, "stale.py").exists())
+            assertEquals(listOf("original-dir"), root.list().orEmpty().toList())
+            assertEquals(listOf("skills"), workspace.list().orEmpty().toList())
+        } finally {
+            workspace.deleteRecursively()
         }
     }
 

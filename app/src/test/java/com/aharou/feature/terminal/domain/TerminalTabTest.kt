@@ -1,7 +1,11 @@
 package com.aharou.feature.terminal.domain
 
 import com.termux.terminal.TerminalSession
+import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkObject
+import io.mockk.unmockkObject
+import io.mockk.verify
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -38,6 +42,31 @@ class TerminalTabTest {
         workspacePath = workspacePath,
         runState = runState
     )
+
+    @Test
+    fun keepaliveIsReleasedOnceForEachSuccessfullyRegisteredTab() {
+        val context = mockk<android.content.Context>()
+        mockkObject(TerminalKeepaliveService.Companion)
+        try {
+            every { TerminalKeepaliveService.startSession(context, any()) } answers { secondArg<String?>() != "/failed" }
+            every { TerminalKeepaliveService.stopSession(context, any()) } returns Unit
+            val tabs = listOf(
+                tab("a", isBackground = true, workspacePath = "/a"),
+                tab("b", isBackground = true, workspacePath = "/b"),
+                tab("c", isBackground = true, workspacePath = "/failed"),
+                tab("interactive")
+            )
+            tabs.forEach { it.registerKeepalive(context) }
+            tabs.forEach { it.releaseKeepalive(context) }
+            tabs.reversed().forEach { it.releaseKeepalive(context) }
+            verify(exactly = 3) { TerminalKeepaliveService.startSession(context, any()) }
+            verify(exactly = 1) { TerminalKeepaliveService.stopSession(context, "/a") }
+            verify(exactly = 1) { TerminalKeepaliveService.stopSession(context, "/b") }
+            verify(exactly = 2) { TerminalKeepaliveService.stopSession(context, any()) }
+        } finally {
+            unmockkObject(TerminalKeepaliveService.Companion)
+        }
+    }
 
     private fun tabInfo(id: String) = TabInfo(
         id = id,

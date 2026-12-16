@@ -1,0 +1,203 @@
+package com.aharou.feature.agent.domain.memory
+
+import com.aharou.core.memory.AharouMemoryStore
+import com.aharou.core.util.FileLogger
+import com.aharou.feature.agent.domain.container.CommandEngine
+import com.aharou.feature.agent.domain.container.CommandResult
+import com.aharou.feature.agent.domain.container.ContainerInstaller
+import com.aharou.feature.workspace.data.repository.WorkspaceRepository
+import io.mockk.coEvery
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.mockkObject
+import io.mockk.unmockkObject
+import io.mockk.verify
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class MemorySyncManagerTest {
+    @get:Rule val temporary = TemporaryFolder()
+    private val settings = mockk<MemorySyncSettings>(relaxUnitFun = true) {
+        every { repoUrl } returns "fixture"
+        every { branch } returns "main"
+    }
+    private val commands = mutableListOf<String>()
+    private lateinit var local: File
+    private lateinit var repo: File
+
+    @Before
+    fun setup() {
+        mockkObject(FileLogger)
+        every { FileLogger.i(any(), any()) } returns Unit
+        every { FileLogger.w(any(), any(), any()) } returns Unit
+        local = temporary.newFolder("local")
+        repo = temporary.newFolder("memory-repo", "global")
+    }
+
+    @After
+    fun cleanup() = unmockkObject(FileLogger)
+
+    private fun sync(root: File = local, respond: (String) -> CommandResult? = { null }): MemorySyncOutcome {
+        val engine = mockk<CommandEngine>()
+        coEvery { engine.runCommandSyncWithExit(any(), null, any()) } answers {
+            val command = firstArg<String>().substringAfter(" && ")
+            commands += command
+            respond(command) ?: CommandResult("", 0)
+        }
+        val store = mockk<AharouMemoryStore> { every { dir } returns root }
+        val workspaceRepository = mockk<WorkspaceRepository> {
+            every { workspaces } returns MutableStateFlow(emptyList())
+        }
+        val installer = mockk<ContainerInstaller> { every { aharouDir } returns temporary.root }
+        val manager = MemorySyncManager(engine, settings, store, workspaceRepository, installer, unusedModeHolder = null)
+        return runBlocking { manager.sync() }
+    }
+
+    private fun assertFailed(outcome: MemorySyncOutcome) {
+        assertFalse(outcome.message, outcome.success)
+        verify(exactly = 0) { settings.lastSyncAt = any() }
+        assertFalse(commands.any { it.startsWith("git push") })
+    }
+
+    @Test
+    fun collectionFailureDoesNotDeleteCommitOrDistribute() {
+        val original = File(local, "note.md").apply { writeText("mine") }
+        val blocked = File(repo, "note.md").apply { mkdir() }
+        val prior = File(blocked, "prior.md").apply { writeText("old") }
+        val result = sync()
+        assertFailed(result)
+        assertTrue(result.failedWrites.single().startsWith("global/note.md"))
+        assertEquals("mine", original.readText())
+        assertEquals("old", prior.readText())
+        assertTrue(commands.isEmpty())
+    }
+
+    @Test
+    fun unreadableNestedDirectoryNeverBecomesAnEmptySnapshot() {
+        val blocked = object : File(local, "nested") {
+            override fun listFiles(): Array<File>? = null
+        }
+        assertTrue(blocked.mkdir())
+        val root = object : File(local.path) {
+            override fun listFiles(): Array<File> = arrayOf(blocked)
+        }
+        val prior = File(repo, "nested/prior.md").apply {
+            parentFile!!.mkdirs()
+            writeText("old")
+        }
+        val result = sync(root)
+        assertFailed(result)
+        assertTrue(result.failedWrites.single().contains("nested"))
+        assertEquals("old", prior.readText())
+        assertTrue(commands.isEmpty())
+    }
+
+    @Test
+    fun missingRootCanReceiveFilesButCannotPropagateDeletes() {
+        val root = File(temporary.root, "new-device")
+        File(repo, "first.md").writeText("remote")
+        val result = sync(root) { command ->
+            if (command.startsWith("git ls-remote")) CommandResult("ref\trefs/heads/main", 0) else null
+        }
+        assertTrue(result.message, result.success)
+        assertTrue(result.pendingDeletions.isEmpty())
+        assertEquals("remote", File(root, "first.md").readText())
+        assertFalse(commands.any { " commit " in it })
+        verify(exactly = 1) { settings.lastSyncAt = any() }
+    }
+
+    @Test
+    fun completeScanStillPropagatesDeletionAndKeepsLocalChanges() {
+        val removed = File(repo, "removed.md").apply { writeText("old") }
+        val changed = File(repo, "changed.md").apply { writeText("base") }
+        val localChange = File(local, "changed.md").apply { writeText("mine") }
+        val result = sync { command ->
+            if (command.startsWith("git ls-remote")) {
+                assertFalse(removed.exists())
+                assertEquals("mine", changed.readText())
+                changed.writeText("remote")
+            }
+            null
+        }
+        assertTrue(result.message, result.success)
+        assertEquals(listOf("global/changed.md"), result.collectedFiles)
+        assertEquals(1, result.localKept)
+        assertEquals("mine", localChange.readText())
+        assertFalse(removed.exists())
+    }
+
+    @Test
+    fun editsCreationsAndDeletesDuringNetworkWaitSurviveDistribution() {
+        for (name in listOf("edited", "deleted", "unchanged")) {
+            File(local, "$name.md").writeText("base")
+            File(repo, "$name.md").writeText("base")
+        }
+        val result = sync { command ->
+            if (command.startsWith("git ls-remote")) {
+                File(local, "edited.md").writeText("mine")
+                File(local, "added.md").writeText("new")
+                assertTrue(File(local, "deleted.md").delete())
+                for (name in listOf("edited", "deleted", "added", "unchanged")) {
+                    File(repo, "$name.md").writeText("remote")
+                }
+            }
+            null
+        }
+        assertTrue(result.message, result.success)
+        assertEquals(3, result.localKept)
+        assertEquals("mine", File(local, "edited.md").readText())
+        assertEquals("new", File(local, "added.md").readText())
+        assertFalse(File(local, "deleted.md").exists())
+        assertEquals("remote", File(local, "unchanged.md").readText())
+    }
+
+    @Test
+    fun failedDistributionDoesNotRecordSuccessfulSync() {
+        val result = sync { command ->
+            if (command.startsWith("git ls-remote")) {
+                File(repo, "note.md").writeText("remote")
+                File(local, "note.md").mkdir()
+            }
+            null
+        }
+        assertFailed(result)
+        assertTrue(result.failedWrites.single().startsWith("global/note.md"))
+        assertTrue(File(local, "note.md").isDirectory)
+    }
+
+    @Test
+    fun failedCommitIsNotTreatedAsCleanIndex() {
+        File(local, "note.md").writeText("mine")
+        val result = sync { command ->
+            when {
+                command.startsWith("git diff --cached") -> CommandResult("", 1)
+                " commit " in command -> CommandResult("failed hook", 1)
+                else -> null
+            }
+        }
+        assertFailed(result)
+        assertTrue(result.message.contains("failed hook"))
+        assertEquals(listOf("global/note.md"), result.collectedFiles)
+        assertEquals("mine", File(repo, "note.md").readText())
+        assertFalse(commands.any { it.startsWith("git ls-remote") })
+    }
+
+    @Test
+    fun failedIndexCheckStopsBeforeCommit() {
+        val result = sync { command ->
+            if (command.startsWith("git diff --cached")) CommandResult("index unavailable", 128) else null
+        }
+        assertFailed(result)
+        assertTrue(result.message.contains("index unavailable"))
+        assertFalse(commands.any { " commit " in it })
+    }
+}

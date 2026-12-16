@@ -81,6 +81,18 @@ class SkillConfigRepositoryTest {
     }
 
     @Test
+    fun revisionChangesOnWritesButNotWhenListing() {
+        val initial = repository.revision
+        repository.disabledNames()
+        assertEquals(initial, repository.revision)
+        repository.setDisabled("demo", true, SkillScope.PROJECT)
+        val disabled = repository.revision
+        assertTrue(disabled > initial)
+        repository.setDisabled("demo", false, SkillScope.PROJECT)
+        assertTrue(repository.revision > disabled)
+    }
+
+    @Test
     fun setDisabled_project_keepsLocalProjectRoot_withoutBackendAccess() {
         repository.setDisabled("project", true, SkillScope.PROJECT)
         assertEquals(setOf("project"), SkillConfigRepository.readDisabled(File(projectRoot, "skills.json")))
