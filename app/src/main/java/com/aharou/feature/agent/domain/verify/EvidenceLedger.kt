@@ -91,9 +91,6 @@ class EvidenceLedger {
         private const val HEAD_CHARS = 300
         private const val TAIL_CHARS = 180
 
-        /** 省略号本身也占位，长度按 300 + 3 + 180 留余量，保证拼出来不超过上限。 */
-        private const val ELLIPSIS = " … "
-
         private const val MAX_ARGS_CHARS = 160
 
         /** 每会话保留条数：够覆盖一轮的正常调用量，又不会无限增长。 */

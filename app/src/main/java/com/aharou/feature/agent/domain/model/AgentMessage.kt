@@ -5,6 +5,11 @@ import com.aharou.feature.agent.domain.subagent.AgentDefinition
 import com.aharou.feature.agent.domain.tool.ToolCall
 import com.aharou.feature.agent.domain.workflow.AgentTurnTrigger
 
+private val continuationPhrases = setOf("继续", "继续吧", "可以", "好的", "好啊", "接着", "接着做", "ok", "okay", "continue", "go on")
+
+internal fun isExplicitContinuation(text: String): Boolean =
+    text.trim { it.isWhitespace() || it in "，。！？,.!?" }.lowercase() in continuationPhrases
+
 @Serializable
 sealed class AgentMessage {
     @Serializable

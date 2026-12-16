@@ -1456,7 +1456,8 @@ class AIAgentViewModel @Inject constructor(
         /** /init 等场景：调用方已先落过命令文本，这轮不再落用户消息，避免落出两条。 */
         persistUserMessage: Boolean = true,
         completion: AgentTurnCompletion? = null,
-        expectedSubAgentRunId: String? = null
+        expectedSubAgentRunId: String? = null,
+        replayUserMessageId: String? = null
     ): Job = runRegistry.executionScope.launch(start = CoroutineStart.UNDISPATCHED) {
         val sessionId = targetSessionId ?: ensureSession()
         if (sessionId.isBlank()) {
@@ -1522,7 +1523,8 @@ class AIAgentViewModel @Inject constructor(
                     isAutoTrigger = isAutoTrigger,
                     skipTitleUpdate = skipTitleUpdate,
                     persistUserMessage = persistUserMessage,
-                    expectedSubAgentRunId = expectedSubAgentRunId
+                    expectedSubAgentRunId = expectedSubAgentRunId,
+                    replayUserMessageId = replayUserMessageId
                 )
             ).collect { event ->
                 completion?.observe(event)
@@ -2191,65 +2193,52 @@ class AIAgentViewModel @Inject constructor(
     /**
      * 「重新生成」：旧回答连同本轮工具过程标成变体组的一版（退出上下文回放），重跑后新产出是下一版。
      */
-    fun regenerateMessage(messageId: String) = viewModelScope.launch {
+    fun regenerateMessage(messageId: String) = runRegistry.executionScope.launch {
         val sessionId = _currentSessionId.value ?: return@launch
         val target = agentMessageDao.getMessageById(messageId) ?: return@launch
-        if (target.role != MessageRole.ASSISTANT.name) return@launch
+        if (target.sessionId != sessionId || target.role != MessageRole.ASSISTANT.name) return@launch
         val all = agentMessageDao.getMessagesBySessionOnce(sessionId)
         val userMessage = all.lastOrNull {
-            it.role == MessageRole.USER.name && !it.isCompactionMarker && !it.isContextSummary &&
-                it.timestamp < target.timestamp
+            it.role == MessageRole.USER.name && !it.isCompactionMarker && !it.isContextSummary
         } ?: return@launch
-        // 只对最后一轮生效：重跑中间轮次会把它挪到会话末尾，时序就乱了。
-        val hasLaterTurn = all.any {
-            it.timestamp > userMessage.timestamp && it.role == MessageRole.USER.name &&
-                !it.isCompactionMarker && !it.isContextSummary
-        }
-        if (hasLaterTurn) return@launch
-
-        cancelRunningTurn(sessionId)
-
-        val prepared = restoreAttachmentRequest(context, userMessage.content, userMessage.attachmentsJson)
         val groupId = target.variantGroupId ?: target.id
-        val turnIds = all.filter { it.timestamp > userMessage.timestamp }.map { it.id }
-        val existingIndices = all.filter { it.variantGroupId == groupId }
-            .map { it.variantIndex }.distinct().sorted()
-        val nextIndex = (existingIndices.lastOrNull() ?: -1) + 1
-        if (turnIds.isNotEmpty()) {
-            if (existingIndices.isEmpty()) {
-                // 首次重新生成：本轮产出整体成为版本 0。
-                agentMessageDao.assignVariant(turnIds, groupId, 0, excluded = true)
-            } else {
-                agentMessageDao.updateContextExcluded(turnIds, excluded = true)
-            }
-        }
-        // 只删用户消息行：本轮旧回答要留在库里供切换，不能按时间戳批量删。
-        agentMessageDao.deleteMessageById(userMessage.id)
-        runCatching { messageArchiveStore.deleteMessage(sessionId, userMessage.id) }
+        val members = all.filter { it.variantGroupId == groupId }
+        // 老版本重排过提问，所选旧回答可能更早，用整组的最后输出限定最近一轮。
+        if ((members.maxOfOrNull { it.timestamp } ?: target.timestamp) <= userMessage.timestamp) return@launch
+        cancelRunningTurn(sessionId)
+        val prepared = restoreAttachmentRequest(context, userMessage.content, userMessage.attachmentsJson)
+        val turnIds = members.ifEmpty { all.filter { it.timestamp > userMessage.timestamp && it.role != MessageRole.USER.name } }.map { it.id }
+        val existingIndices = members.map { it.variantIndex }.distinct()
+        val nextIndex = nextVariantIndex(existingIndices)
+        val selectedIds = members.filter { it.variantIndex == target.variantIndex }.map { it.id }
+        if (members.isEmpty()) agentMessageDao.assignVariant(turnIds, groupId, 0, excluded = true)
+        else agentMessageDao.updateContextExcluded(turnIds, excluded = true)
         messagePersistenceUseCase.invalidateHistory(sessionId)
         setAgentState(sessionId, AgentUIState.Idle)
-
-        val startedAt = System.currentTimeMillis()
-        executeAgentRequestStream(
-            request = userMessage.content,
-            projectRoot = workspaceOf(sessionId),
-            modelRequest = prepared.modelRequest,
-            inputImages = prepared.images,
-            inputAttachments = prepared.attachments,
-            targetSessionId = sessionId
-        ).join()
-
-        // 本轮新产出的消息（用户消息之后新落库的）归入同一变体组的下一版。
-        val newIds = agentMessageDao.getMessagesBySessionOnce(sessionId).filter {
-            it.timestamp >= startedAt && it.variantGroupId == null && it.role != MessageRole.USER.name
-        }.map { it.id }
-        if (newIds.isNotEmpty()) {
-            agentMessageDao.assignVariant(newIds, groupId, nextIndex, excluded = false)
-        } else {
-            // 新一轮没产出任何消息（如立刻报错）：组里只剩旧版本，得把它的上下文参与权还回去。
-            agentMessageDao.repairSingletonVariantGroups(sessionId)
+        val known = all.mapTo(hashSetOf()) { it.id }
+        var assigned = false
+        try {
+            executeAgentRequestStream(
+                request = userMessage.content, projectRoot = workspaceOf(sessionId),
+                modelRequest = prepared.modelRequest, inputImages = prepared.images,
+                inputAttachments = prepared.attachments, targetSessionId = sessionId,
+                replayUserMessageId = userMessage.id
+            ).join()
+            val newIds = agentMessageDao.getMessagesBySessionOnce(sessionId).asSequence()
+                .dropWhile { it.id in known }.takeWhile { it.role != MessageRole.USER.name }
+                .filter { it.id !in known && it.variantGroupId == null && it.error.isNullOrBlank() }
+                .map { it.id }.toList()
+            if (newIds.isNotEmpty()) {
+                agentMessageDao.assignVariant(newIds, groupId, nextIndex, excluded = false)
+                assigned = true
+                _variantSelections.value = _variantSelections.value + (groupId to existingIndices.size.coerceAtLeast(1))
+            }
+        } finally {
+            withContext(NonCancellable) {
+                if (!assigned) agentMessageDao.updateContextExcluded(selectedIds.ifEmpty { turnIds }, excluded = false)
+                messagePersistenceUseCase.invalidateHistory(sessionId)
+            }
         }
-        _variantSelections.value = _variantSelections.value + (groupId to nextIndex)
     }
 
     fun selectMessageVariant(groupId: String, position: Int) {

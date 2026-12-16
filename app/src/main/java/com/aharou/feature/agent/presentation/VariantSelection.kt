@@ -2,6 +2,8 @@ package com.aharou.feature.agent.presentation
 
 import com.aharou.feature.agent.data.local.entity.AgentMessageEntity
 
+internal fun nextVariantIndex(existing: List<Int>): Int = (existing.maxOrNull() ?: 0) + 1
+
 /**
  * 变体选择：同一 [AgentMessageEntity.variantGroupId] 的多个版本只渲染选中的那一个，
  * 其余整组留在库里（供 ‹ n/N › 左右切换）不占时间线。

@@ -29,7 +29,6 @@ class TesseractOcrEngine @Inject constructor(
     private val tessdataManager: TessdataManager,
 ) {
 
-    private val initLock = Mutex()
     private val recognizeLock = Mutex()
     private var api: TessBaseAPI? = null
 

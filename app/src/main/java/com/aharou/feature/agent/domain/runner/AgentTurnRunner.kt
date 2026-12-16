@@ -7,6 +7,7 @@ import com.aharou.feature.agent.data.local.entity.ChatSessionEntity
 import com.aharou.feature.agent.domain.checkpoint.CheckpointManager
 import com.aharou.feature.agent.domain.model.AgentContext
 import com.aharou.feature.agent.domain.model.AgentImage
+import com.aharou.feature.agent.domain.model.AgentMessage
 import com.aharou.feature.agent.domain.model.AgentMode
 import com.aharou.feature.agent.domain.model.ModelIdentity
 import com.aharou.feature.agent.domain.model.ReasoningEffort
@@ -75,6 +76,7 @@ data class AgentTurnRequest(
      */
     val persistUserMessage: Boolean = true,
     val expectedSubAgentRunId: String? = null,
+    val replayUserMessageId: String? = null,
 )
 
 /**
@@ -234,11 +236,14 @@ class AgentTurnRunner @Inject constructor(
         // 进程死掉后才作答的提问先补回会话，否则模型看不到用户的选择。
         flushAnsweredQuestions(sessionId)
         // 必须在插入本次用户消息之前取历史：workflow 会自己把 userRequest 加进去，避免重复。
-        val history = messagePersistenceUseCase.buildHistory(sessionId, SessionUseCase.PENDING_TOOL_MARKER)
+        val stored = messagePersistenceUseCase.buildHistory(sessionId, SessionUseCase.PENDING_TOOL_MARKER)
+        // 重新生成复用原提问，不能把它既当历史又作为本次输入，或挪到旧回答之后。
+        val replayId = turn.replayUserMessageId
+        val history = if (replayId == null) stored else stored.filterNot { it is AgentMessage.UserMessage && it.id == replayId }
         val isFirst = history.isEmpty()
 
-        val userMsgId = UUID.randomUUID().toString()
-        if (!turn.isAutoTrigger) {
+        val userMsgId = replayId ?: UUID.randomUUID().toString()
+        if (replayId == null && !turn.isAutoTrigger) {
             messagePersistenceUseCase.persist(
                 sessionId,
                 MessageRole.USER,
@@ -254,7 +259,7 @@ class AgentTurnRunner @Inject constructor(
                     agentWorkflow.generateTitle(sessionId, turn.text)?.let { sessionUseCase.updateTitle(sessionId, it) }
                 }
             }
-        } else if (turn.persistUserMessage) {
+        } else if (replayId == null && turn.persistUserMessage) {
             // 落用户可见文本（如 `/技能名 参数`）而非 modelRequest：技能正文只喂模型，不进聊天/历史。
             messagePersistenceUseCase.persist(
                 sessionId,

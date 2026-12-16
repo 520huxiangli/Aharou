@@ -29,6 +29,7 @@ import com.aharou.feature.agent.domain.tool.ToolParameter
 import com.aharou.feature.agent.domain.tool.ToolResult
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.buildJsonArray
@@ -37,6 +38,18 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import java.util.UUID
 import javax.inject.Inject
+
+internal fun JsonObjectBuilder.putConfigReadValue(path: String, value: ConfigValue, sensitive: Boolean) {
+    put("value", value.maskedForDisplay(sensitive).jsonString())
+    if (!sensitive) return
+    put("sensitive", true)
+    // 只写字段的 reader 可能返回说明文字，不能把它当成已配置。
+    if (value !is ConfigValue.Str || !path.startsWith("providers.")) return
+    when (path.substringAfterLast('.')) {
+        "api_key", "proxy_password" -> put("configured", value.value.isNotBlank())
+        "api_keys" -> put("configured", value.value.lineSequence().any { it.substringBefore('|').isNotBlank() })
+    }
+}
 
 /**
  * 配置通道工具（自 上游项目 的 minis-config 移植 · Aharou 版）。
@@ -263,12 +276,7 @@ class ConfigTool @Inject constructor(
                                 put("displayName", child.displayName)
                                 put("type", child.valueSchema.typeName())
                                 put("access", child.access.name)
-                                put(
-                                    "value",
-                                    child.read()
-                                        .maskedForDisplay(child.risk == ConfigRisk.SENSITIVE)
-                                        .jsonString(),
-                                )
+                                putConfigReadValue(child.path, child.read(), child.risk == ConfigRisk.SENSITIVE)
                             })
                         }
                     })
@@ -287,10 +295,7 @@ class ConfigTool @Inject constructor(
             // value 是 JSON 字面量（字符串带引号、布尔裸文本），单看 value 容易
             // 误判类型，所以额外回一个显式类型名。
             put("type", field.valueSchema.typeName())
-            // 敏感字段只回打码值：工具返回值会进模型上下文、发给第三方 API，
-            // 真值一旦回传就等同于外泄。写/改仍可用 action=set，不需要先读真值。
-            put("value", value.maskedForDisplay(sensitive).jsonString())
-            if (sensitive) put("sensitive", true)
+            putConfigReadValue(field.path, value, sensitive)
         })
     }
 

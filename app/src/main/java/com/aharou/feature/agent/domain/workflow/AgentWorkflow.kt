@@ -6,6 +6,7 @@ import com.aharou.feature.agent.domain.model.AgentContext
 import com.aharou.feature.agent.domain.model.AgentImage
 import com.aharou.feature.agent.domain.model.AgentMessage
 import com.aharou.feature.agent.domain.model.AgentMode
+import com.aharou.feature.agent.domain.model.isExplicitContinuation
 import com.aharou.feature.agent.domain.privacy.maskIfNeeded
 import com.aharou.feature.agent.domain.privacy.restoreIfNeeded
 import com.aharou.feature.agent.domain.provider.AIProvider
@@ -16,7 +17,10 @@ import com.aharou.feature.agent.domain.tool.ToolCall
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.intOrNull
 import java.security.MessageDigest
 
 /**
@@ -423,6 +427,78 @@ private fun toolCallRecords(messages: List<AgentMessage>, window: Int): List<Too
         }
     }
     return records
+}
+
+// 只在明确接续、上一轮尚有待办且没有插入写操作时作提醒，不改变正常的单轮计数。
+internal fun repeatedReadOnContinuation(messages: List<AgentMessage>, inputId: String?, batchSize: Int): Boolean {
+    if (inputId == null || batchSize <= 0) return false
+    val window = messages.takeLast(ToolLoopThresholds.WINDOW * 2)
+    val split = window.indexOfLast { it is AgentMessage.UserMessage && it.id == inputId }
+    if (split <= 0 || split >= window.size - batchSize) return false
+    val previous = window.subList(0, split)
+    val start = previous.indexOfLast {
+        it is AgentMessage.UserMessage && !it.id.startsWith(TOOL_LOOP_NUDGE_ID) && !isExplicitContinuation(it.content)
+    }
+    if (start < 0) return false
+    val calls = mutableMapOf<String, ToolCall>()
+    val reads = mutableMapOf<String, String>()
+    var pending = false
+    var matched = false
+    for (i in start + 1..window.lastIndex) {
+        if (i == split) {
+            if (!pending || reads.isEmpty()) return false
+            calls.clear()
+            continue
+        }
+        when (val item = window[i]) {
+            is AgentMessage.UserMessage -> {
+                if (i > split || item.images.isNotEmpty()) return false
+                calls.clear()
+            }
+            is AgentMessage.AssistantMessage -> item.toolCalls.forEach { calls[it.id] = it }
+            is AgentMessage.ToolResultMessage -> {
+                val call = calls.remove(item.id) ?: return false
+                if (call.name != item.toolName) return false
+                if (call.name == "todo") {
+                    if (i > split) return false
+                    pending = hasUnfinishedTodos(item.result)
+                    if (!pending) reads.clear()
+                    continue
+                }
+                val readOnly = when (call.name) {
+                    "config" -> when ((call.arguments["action"] as? JsonPrimitive)?.content) {
+                        "get", "list" -> true
+                        else -> false
+                    }
+                    "readFile", "list", "search", "git_blame", "knowledge_search" -> true
+                    else -> false
+                }
+                if (!readOnly) {
+                    if (i > split) return false
+                    reads.clear()
+                    continue
+                }
+                val key = loopArgsKey(call.name, call)
+                val result = item.modelResult ?: item.result
+                if (i < split) reads[key] = result
+                else {
+                    if (reads[key] != result) return false
+                    if (i >= window.size - batchSize) matched = true
+                }
+            }
+        }
+    }
+    return matched
+}
+
+private fun hasUnfinishedTodos(result: String): Boolean {
+    val transport = result.substringBefore("\n\n【规则提醒】")
+    val root = runCatching { Json.parseToJsonElement(transport) as? JsonObject }.getOrNull() ?: return false
+    if ((root["status"] as? JsonPrimitive)?.content != "success") return false
+    val data = root["data"] as? JsonObject ?: return false
+    val total = (data["total"] as? JsonPrimitive)?.intOrNull ?: return false
+    val completed = (data["completed"] as? JsonPrimitive)?.intOrNull ?: return false
+    return completed in 0 until total
 }
 
 /** 调用键：工具名 + 参数（按键排序的稳定 JSON）。 */

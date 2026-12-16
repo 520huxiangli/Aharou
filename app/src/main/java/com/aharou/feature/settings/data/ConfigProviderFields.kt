@@ -20,6 +20,7 @@ import com.aharou.feature.settings.domain.model.AIProviderConfig
 import com.aharou.feature.settings.domain.model.ModelMetadata
 import com.aharou.feature.settings.domain.model.KeyRotationStrategy
 import com.aharou.feature.settings.domain.model.ProviderType
+import com.aharou.feature.settings.domain.model.ProviderCredentialType
 import com.aharou.feature.settings.domain.model.parseProviderKeyLines
 import com.aharou.feature.settings.domain.model.toProviderKeyLines
 import com.aharou.feature.settings.domain.model.mergedWithPasted
@@ -73,11 +74,11 @@ class ConfigProviderFields @Inject constructor(
         override val basePath = "providers"
         override val displayName = "AI 供应商"
         override val description =
-            "已配置的供应商列表。子字段：name / baseUrl / apiKey / defaultModel / selectedModel / " +
-                "panelScript / enabled / multiKeyEnabled / apiKeys（整体覆盖）/ api_keys_paste（只写，批量追加）/ keyRotationStrategy / " +
-                "keyCooldownMinutes / keySwitchStatusCodes / maxConcurrentRequests / proxyEnabled / proxyType / proxyHost / " +
-                "proxyPort / proxyUsername / proxyPassword / useFullUrl / useResponseApi / useResponseWebSocket / customHeaders / " +
-                "sortOrder（只读）/ dashboardRefreshInterval / anthropicCacheBreakpoints / openaiChatCacheKey。"
+            "已配置的供应商列表。子字段：name / base_url / api_key / credential_status / default_model / selected_model / " +
+                "panel_script / enabled / multi_key_enabled / api_keys（整体覆盖）/ api_keys_paste（只写，批量追加）/ key_rotation_strategy / " +
+                "key_cooldown_minutes / key_switch_status_codes / max_concurrent_requests / proxy_enabled / proxy_type / proxy_host / " +
+                "proxy_port / proxy_username / proxy_password / use_full_url / use_response_api / use_response_websocket / custom_headers / " +
+                "sort_order（只读）/ dashboard_refresh_interval / anthropic_cache_breakpoints / openai_chat_cache_key。"
 
         override fun childIds(): List<String> =
             runBlocking { providers.getAllProviders().first() }.map { it.id }
@@ -186,6 +187,13 @@ class ConfigProviderFields @Inject constructor(
                     desc = "API base URL；配合 useFullUrl 时可直接填完整请求地址。",
                     read = { it.baseUrl },
                     write = { p, s -> p.copy(baseUrl = s) },
+                ),
+                ReadOnlyField(
+                    path = "$basePath.$forId.credential_status",
+                    displayName = "credential_status",
+                    description = "Local configuration only. Does not test connectivity or imply remote authorization.",
+                    valueSchema = ConfigSchema.Json,
+                    reader = { snapshot(forId)?.credentialStatus() ?: ConfigValue.Null },
                 ),
                 str(
                     field = "api_key",
@@ -513,4 +521,25 @@ class ConfigProviderFields @Inject constructor(
         }
         return out
     }
+}
+
+internal fun AIProviderConfig.credentialStatus(): ConfigValue.Obj {
+    val oauth = credentialType == ProviderCredentialType.OAUTH
+    val count = apiKeys.count { it.value.isNotBlank() }
+    val mode = when {
+        oauth -> "oauth"
+        multiKeyEnabled && count > 0 -> "multi_key"
+        apiKey.isNotBlank() -> "single_key"
+        else -> "no_api_key"
+    }
+    // 这里不调用轮换器：只报告静态候选，不改变会话绑定，也不推断调用权限。
+    return ConfigValue.Obj(mapOf(
+        "scope" to ConfigValue.Str("local"),
+        "mode" to ConfigValue.Str(mode),
+        "credential_configured" to ConfigValue.Bool(if (oauth) oauthCredentialsCipher.isNotBlank() else mode != "no_api_key"),
+        "single_key_configured" to ConfigValue.Bool(apiKey.isNotBlank()),
+        "multi_key_enabled" to ConfigValue.Bool(multiKeyEnabled),
+        "multi_key_count" to ConfigValue.Int(count),
+        "positive_weight_candidates" to ConfigValue.Int(if (oauth) 0 else effectiveApiKeys.count { it.weight > 0 })
+    ))
 }

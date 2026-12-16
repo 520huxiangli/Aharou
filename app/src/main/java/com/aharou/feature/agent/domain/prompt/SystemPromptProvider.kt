@@ -7,6 +7,7 @@ import com.aharou.feature.agent.domain.container.ContainerInstaller
 import com.aharou.feature.agent.domain.context.ProjectIndex
 import com.aharou.feature.agent.domain.inbox.InboxDirectory
 import com.aharou.feature.agent.domain.inbox.SharedInbox
+import com.aharou.feature.agent.domain.memory.MemoryFileCache
 import com.aharou.feature.agent.domain.memory.MemoryRepository
 import com.aharou.feature.agent.domain.model.AgentContext
 import com.aharou.feature.agent.domain.model.WorkspaceRef
@@ -64,24 +65,27 @@ class SystemPromptProvider @Inject constructor(
         override fun build(ctx: AgentContext): String = promptFragmentCatalog.renderStatic(ctx.projectRoot)
     }
 
+    private data class SkillSnapshot(val revision: Long, val content: String?)
+
     private inner class ActiveSkillsSource : PromptSource {
-        // 会话级缓存：同一 (sessionId, projectRoot) 内只扫一次磁盘，保持 system prompt 稳定以命中 KV 缓存；
-        // 新开会话 / 切换工作区 / 重启 App 时缓存自然失效重建。空内容用 "" 占位以区分"未缓存"。
-        private val cachedByKey = ConcurrentHashMap<SourceCacheKey, String>()
+        private val cachedByKey = ConcurrentHashMap<SourceCacheKey, SkillSnapshot>()
 
         override fun build(ctx: AgentContext): String? {
             val key = SourceCacheKey(ctx.sessionId, ctx.projectRoot)
+            // 扫描期间的写入必须让下一轮重读，版本要在读取前取。
+            val revision = skillRepository.revision
             val cached = cachedByKey[key]
-            if (cached != null) return cached.ifEmpty { null }
+            if (cached != null && cached.revision == revision) return cached.content
             val skills = try { skillRepository.listSkills() } catch (e: Exception) { return null }
             if (skills.isEmpty()) {
-                cachedByKey[key] = ""
+                cachedByKey[key] = SkillSnapshot(revision, null)
+                trimIfNeeded()
                 return null
             }
 
             val list = skills.joinToString("\n") { "- ${it.name}: ${it.description.ifBlank { "（无描述）" } }" }
             val content = "可用技能 (skills)（格式为 名称: 何时使用；相关时用 loadSkill 传入名称取完整正文，详见上文「技能」说明）：\n当清单里有与当前任务对口的技能时，在合适的时机主动 `loadSkill` 加载并按其正文行事，让技能辅助你更规范、更高效地完成工作，而不是仅凭默认流程硬做。\n$list"
-            cachedByKey[key] = content
+            cachedByKey[key] = SkillSnapshot(revision, content)
             trimIfNeeded()
             return content
         }
@@ -459,9 +463,7 @@ class SystemPromptProvider @Inject constructor(
     }
 
     private inner class MemoryListSource : PromptSource {
-        // 会话级缓存：同一 (sessionId, projectRoot) 内只读一次盘，保持注入文本稳定以命中输入缓存；
-        // 空内容用 "" 占位区分"未缓存"。相关性排序也只在首次计算时算一次，之后沿用；
-        // 只有话题明显换掉才失效重排（判据见 MemoryRepository.isTopicDrift），否则新话题的记忆永远进不来。
+        // 换题或记忆写入后重算，延续性追问沿用原先的检索主题。
         private val cachedByKey = ConcurrentHashMap<SourceCacheKey, CachedList>()
 
         /** 系统提示词里只留记忆纪律这段静态规则：清单随记忆写入而变，留在 system 会打断输入缓存。 */
@@ -473,11 +475,11 @@ class SystemPromptProvider @Inject constructor(
             val mode = memoryMode(ctx.sessionId)
             if (mode == SessionMemoryMode.INDEPENDENT) return null
             val key = SourceCacheKey(ctx.sessionId, ctx.projectRoot)
-            val query = ctx.currentUserText
-            val cached = cachedByKey[key]
-            if (cached != null && cached.mode == mode && !memoryRepository.isTopicDrift(cached.query, query)) {
-                return cached
-            }
+            val revision = MemoryFileCache.revision
+            val cached = cachedByKey[key]?.takeIf { it.mode == mode }
+            val sameTopic = cached != null && !memoryRepository.isTopicDrift(cached.query, ctx.currentUserText)
+            if (cached != null && sameTopic && cached.revision == revision) return cached
+            val query = if (cached != null && sameTopic) cached.query else ctx.currentUserText
             val memories = try {
                 memoryRepository.listMemoriesForPrompt(ctx.projectRoot, query, allowedScope = mode.allowedScope)
             } catch (e: Exception) {
@@ -491,7 +493,7 @@ class SystemPromptProvider @Inject constructor(
             } catch (e: Exception) { memories.size }
             val rendered = MemoryPromptRenderer.renderWithNames(memories)
             val content = MemoryPromptRenderer.withScaleNotice(rendered.content, rendered.names.size, totalInScope)
-            val snapshot = CachedList(query, content, mode, rendered.names)
+            val snapshot = CachedList(query, content, mode, rendered.names, revision)
             cachedByKey[key] = snapshot
             trimIfNeeded()
             return snapshot
@@ -519,7 +521,7 @@ class SystemPromptProvider @Inject constructor(
      * 放外层而不是 [MemoryListSource] 里——那是 inner class，Kotlin 不允许在它内部再声明 class。
      */
     private data class CachedList(
-        val query: String, val content: String, val mode: SessionMemoryMode, val names: List<String>
+        val query: String, val content: String, val mode: SessionMemoryMode, val names: List<String>, val revision: Long
     )
 
     private val staticRuleSource = StaticRuleSource()

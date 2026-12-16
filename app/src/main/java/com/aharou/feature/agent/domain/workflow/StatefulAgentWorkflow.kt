@@ -4,7 +4,6 @@ import android.os.SystemClock
 import android.util.Base64
 import com.aharou.core.util.FileLogger
 import com.aharou.core.util.runCancellationSafeTail
-import com.aharou.feature.agent.domain.privacy.OutboundStreamRestorer
 import com.aharou.feature.agent.domain.privacy.SessionOutboundMaskers
 import com.aharou.feature.agent.domain.privacy.maskIfNeeded
 import com.aharou.feature.agent.domain.privacy.maskedForOutbound
@@ -26,6 +25,7 @@ import dagger.Lazy
 import com.aharou.feature.agent.domain.model.AgentContext
 import com.aharou.feature.agent.domain.model.AgentImage
 import com.aharou.feature.agent.domain.model.AgentMessage
+import com.aharou.feature.agent.domain.model.isExplicitContinuation
 import com.aharou.feature.agent.domain.model.AgentMode
 import com.aharou.feature.agent.domain.notification.AgentEventInjector
 import com.aharou.feature.agent.domain.notification.AgentNotificationCenter
@@ -169,12 +169,6 @@ class StatefulAgentWorkflow @Inject constructor(
         const val TAG = "StatefulAgentWorkflow"
         private val usageCheckpoints = TurnCache<UsageCheckpoint>()
         const val LIVE_TAIL_CHARS = 20_000
-
-        private fun livePreview(text: StringBuilder): String {
-            var start = (text.length - LIVE_TAIL_CHARS).coerceAtLeast(0)
-            if (start > 0 && text[start].isLowSurrogate() && text[start - 1].isHighSurrogate()) start++
-            return text.substring(start)
-        }
         internal fun AgentEvent.AssistantText.hasSnapshotData(): Boolean =
             content.isNotEmpty() || reasoning.isNotBlank() || toolCalls.isNotEmpty() || signature.isNotBlank() ||
                 thinkingBlocksJson.isNotBlank() || attachments.isNotEmpty() || inputTokens > 0 || outputTokens > 0 || cachedInputTokens > 0
@@ -221,8 +215,9 @@ class StatefulAgentWorkflow @Inject constructor(
         val approvedToolCalls: List<ToolCall> = emptyList(),
         /** 被策略/系统拒绝（非用户拒绝）的 tool 结果，key = toolCall.id */
         val rejectedToolResults: Map<String, ToolBatchResult> = emptyMap(),
-        /** 累计进入执行阶段的工具调用次数（跨轮累加），仅用于遥测统计。 */
-        val totalToolCalls: Int = 0
+        val totalToolCalls: Int = 0,
+        val turnEndReminderSent: Boolean = false,
+        val continuationInputId: String? = null
     )
 
     /** 改变状态的动作 (Action) */
@@ -391,24 +386,19 @@ class StatefulAgentWorkflow @Inject constructor(
     ) {
         val telemetry = AgentTurnTelemetry.begin(context.sessionId, context.mode.name, tools.size, context.history.size)
         var currentContext = context
-        var state = AgentSessionState()
-        val currentTools = resolveWorkspaceScopedTools(
-            tools, currentContext.projectRoot, currentContext.agentDefinition, mcpManager, toolRegistry
-        )
-        // 执行期只认「本次运行允许的工具集」：toolRegistry 是全量的，回落过去等于把所有黑白名单
-        // （子代理禁 task、messageParent 方向限制、定义里的 allowedTools/disallowedTools）全部作废。
+        val continuing = context.inputImages.isEmpty() && isExplicitContinuation(context.currentUserText)
+        var state = AgentSessionState(continuationInputId = context.inputMessageId.takeIf { continuing })
+        val currentTools = resolveWorkspaceScopedTools(tools, context.projectRoot, context.agentDefinition, mcpManager, toolRegistry)
+        // 只取当前运行允许的工具，不回退到全量注册表。
         val toolsByName = currentTools.associateBy { it.name }
         val actionQueue = ArrayDeque<AgentAction>()
         val modeReminder = takeModeReminderIfChanged(currentContext.sessionId, currentContext.mode)
-        actionQueue.addLast(
-            AgentAction.InitRequest(
-                currentContext.history + AgentMessage.UserMessage(
-                    id = currentContext.inputMessageId,
-                    content = if (modeReminder == null) userRequest else "$userRequest\n\n$modeReminder",
-                    images = currentContext.inputImages
-                )
-            )
+        val input = AgentMessage.UserMessage(
+            id = context.inputMessageId,
+            content = if (modeReminder == null) userRequest else "$userRequest\n\n$modeReminder",
+            images = context.inputImages
         )
+        actionQueue.addLast(AgentAction.InitRequest(context.history + input))
         val ownedProviders = java.util.Collections.synchronizedSet(LinkedHashSet<AIProvider>())
         try {
             val promptStartedNs = System.nanoTime()
@@ -441,7 +431,9 @@ class StatefulAgentWorkflow @Inject constructor(
                     break
                 }
                 val action = actionQueue.removeFirst()
-                val (newState, effects) = reduce(state, action, stuckNudgeText, reminderEngine.turnEndReminder(state.messages, currentContext.projectRoot, action))
+                val reminder = if (state.turnEndReminderSent) null else reminderEngine.turnEndReminder(
+                    state.messages, currentContext.projectRoot, action, currentContext.inputMessageId)
+                val (newState, effects) = reduce(state, action, stuckNudgeText, reminder)
                 state = newState
 
                 for (effect in effects) {
@@ -597,30 +589,56 @@ class StatefulAgentWorkflow @Inject constructor(
             return state
         }
 
-        val acc = StringBuilder()
-        val reasoningAcc = StringBuilder()
-        // 同一会话跨轮共用映射表：早期含凭据消息被压缩或裁剪移出窗口后，后续轮仍能回填真值。
-        val outboundMasker = sessionOutboundMaskers.getOrNull(currentContext.sessionId, masked)
-        // 正文与思考分立还原游标，避免共用单个 pending 尾巴缓冲导致流间串包。
-        val textRestorer = OutboundStreamRestorer(outboundMasker)
-        val reasoningRestorer = OutboundStreamRestorer(outboundMasker)
-        var streamTailsFlushed = false
-        fun flushRestorerTails() {
-            if (streamTailsFlushed) return
-            streamTailsFlushed = true
-            val textTail = textRestorer.flush()
-            if (textTail.isNotEmpty()) acc.append(textTail)
-            val reasoningTail = reasoningRestorer.flush()
-            if (reasoningTail.isNotEmpty()) reasoningAcc.append(reasoningTail)
-        }
-        var finalResponse: AIResponse? = null
-        val responseMessageId = UUID.randomUUID().toString()
-        var assistantSnapshot: AgentEvent.AssistantText? = null
-        var snapshotSent = false
-        var persistedImages = emptyList<AgentImage>()
-        suspend fun captureSnapshot(): AgentEvent.AssistantText {
+        return LlmAttempt(
+            state, currentContext, currentTools, systemPrompt, providerInUse, ownedProviders,
+            inputBudget, modelMetadata, budget, actionQueue, emit, telemetry,
+            requestSystemPrompt, promptTools, compactionProvider, reuseMainPrefix, projector, projection,
+            masked, predictedInput, beforeTrim, calibratedBeforeTrim
+        ).run()
+    }
+
+    // 每次回退重建一份流状态。挂起点只需保留本次调用对象，避免 D8 展开庞大的局部变量状态机。
+    private inner class LlmAttempt(
+        private var state: AgentSessionState,
+        private val currentContext: AgentContext,
+        private val currentTools: List<AgentTool>,
+        private val systemPrompt: String,
+        private val providerInUse: AIProvider,
+        private val ownedProviders: MutableSet<AIProvider>,
+        private val inputBudget: Int,
+        private val modelMetadata: ModelMetadata,
+        private val budget: LlmCallBudgetState,
+        private val actionQueue: ArrayDeque<AgentAction>,
+        private val emit: suspend (AgentEvent) -> Unit,
+        private val telemetry: AgentTurnTelemetry,
+        private val requestSystemPrompt: String,
+        private val promptTools: List<AgentTool>,
+        private val compactionProvider: AIProvider,
+        private val reuseMainPrefix: Boolean,
+        private val projector: RequestProjector,
+        private val projection: RequestProjection,
+        private val masked: Boolean,
+        private val predictedInput: Int,
+        private val beforeTrim: Int,
+        private val calibratedBeforeTrim: Boolean
+    ) {
+        private val outboundMasker = sessionOutboundMaskers.getOrNull(currentContext.sessionId, masked)
+        private val acc = LlmStreamBuffer(outboundMasker, reasoning = false)
+        private val reasoningAcc = LlmStreamBuffer(outboundMasker, reasoning = true)
+        private var samplingLoopCut = false
+        private var userInterruptCut = false
+        private val requestBreakdown = projection.breakdown
+        private val requestEstimate = requestBreakdown.total
+        private var finalResponse: AIResponse? = null
+        private val responseMessageId = UUID.randomUUID().toString()
+        private var assistantSnapshot: AgentEvent.AssistantText? = null
+        private var snapshotSent = false
+        private var persistedImages = emptyList<AgentImage>()
+
+        private suspend fun captureSnapshot(): AgentEvent.AssistantText {
             assistantSnapshot?.let { return it }
-            flushRestorerTails()
+            acc.finishText()
+            reasoningAcc.finishText()
             val response = finalResponse ?: AIResponse(acc.toString(), reasoning = reasoningAcc.toString())
             val (images, attachments) = if (response.images.isNotEmpty()) generatedImagePersister.persist(response.images)
                 else emptyList<AgentImage>() to emptyList<AgentAttachment>()
@@ -630,224 +648,21 @@ class StatefulAgentWorkflow @Inject constructor(
                 response.outputTokens, response.cachedInputTokens, response.thinkingBlocksJson.orEmpty(),
                 attachments, responseMessageId, kotlinx.coroutines.CompletableDeferred()).also { assistantSnapshot = it }
         }
-        suspend fun publishSnapshot() {
+        private suspend fun publishSnapshot() {
             val snapshot = captureSnapshot()
             if (!snapshotSent) { emit(snapshot); snapshotSent = true }
             withTimeoutOrNull(PERSIST_WAIT_MS) { snapshot.persisted?.await() }
         }
 
-        // 调用统计埋点：记录请求发出/首字/结束时刻与 usage，失败与取消同样留痕。
-        val callStartElapsed = SystemClock.elapsedRealtime()
-        val callStartWall = System.currentTimeMillis()
-        val callKind = "chat"
-        var ttfbElapsed: Long? = null
-        var callError: String? = null
-        var callCompleted = false
+        private val callStartElapsed = SystemClock.elapsedRealtime()
+        private val callStartWall = System.currentTimeMillis()
+        private var ttfbElapsed: Long? = null
+        private var callError: String? = null
+        private var callCompleted = false
+        private var retryAttempts = 0
+        private var callId = -1
 
-        // 流式 delta 节流：上游每个 chunk 都携带完整累积文本，逐条发事件会让
-        // ViewModel 端每秒重建几十次状态、UI 端反复重启打字机协程。按时间窗口合并：
-        // 窗口内只保留最新累积文本，到窗口边界才发送，把下游事件频率压到 ~16/s。
-        // 打字机渲染本身有 100ms 节流，少发中间态无感知；collect 结束补发最后 pending。
-        val DELTA_THROTTLE_MS = 60L
-        var lastTextDeltaSentAt = 0L
-        var lastReasoningDeltaSentAt = 0L
-        var pendingTextDelta = false
-        var pendingReasoningDelta = false
-        var retryAttempts = 0
-        suspend fun flushPendingTextDelta() {
-            if (!pendingTextDelta) return
-            pendingTextDelta = false
-            emit(AgentEvent.AssistantDelta(livePreview(acc)))
-        }
-        suspend fun flushPendingReasoningDelta() {
-            if (!pendingReasoningDelta) return
-            pendingReasoningDelta = false
-            emit(AgentEvent.ReasoningDelta(livePreview(reasoningAcc)))
-        }
-        // 遥测的调用序号在 try 内产生，但 catch 分支也要用它标记这一次流失败，故声明在 try 之外。
-        var callId = -1
-
-        try {
-            // 记忆前缀在投影中，和消息正文一起脱敏。
-            val messagesToSend = outboundMasker?.let { projection.messages.maskedForOutbound(it) } ?: projection.messages
-            var samplingLoopCut = false
-            var userInterruptCut = false
-            callId = telemetry.llmRequest(providerInUse.providerId, providerInUse.model, messagesToSend.size,
-                promptTools.size, predictedInput, beforeTrim, requestEstimate, calibratedBeforeTrim)
-            if (providerInUse is AnthropicAdapter) {
-                // 部分 Messages 端点会在生成前校验「输入 + max_tokens」总和不超上下文窗口，
-                // 输入越接近上限越容易 400；按本次剩余窗口收窄输出上限，每次请求重算。
-                val contextWindow = modelMetadata.contextTokens.takeIf { it > 0 } ?: ModelContextPolicy.DEFAULT_CONTEXT_TOKENS
-                val remaining = (contextWindow - predictedInput).coerceAtLeast(1)
-                providerInUse.maxOutputTokens = minOf(ModelContextPolicy.outputReserveTokens(modelMetadata), remaining)
-            }
-            promptProvider.recordMemoryInjection(currentContext, projection.injectedNames)
-            providerInUse.completeStream(requestSystemPrompt, messagesToSend, promptTools, currentContext.reasoningEffort, fastMode = currentContext.fastMode)
-                .takeWhile { !samplingLoopCut && !userInterruptCut }
-                .collect { chunk ->
-                    if (!userInterruptCut && consumeUserInterrupt(currentContext.sessionId)) {
-                        userInterruptCut = true
-                    }
-                when (chunk) {
-                    is AIStreamChunk.RequestQueued -> emit(AgentEvent.RequestQueued(chunk.requestsAhead))
-                    AIStreamChunk.RequestStarted -> emit(AgentEvent.RequestStarted)
-                    is AIStreamChunk.TextDelta -> {
-                        if (ttfbElapsed == null) { ttfbElapsed = SystemClock.elapsedRealtime() - callStartElapsed; telemetry.llmFirstByte(callId) }
-                        val restored = textRestorer.onDelta(chunk.text)
-                        if (restored.isNotEmpty()) {
-                            acc.append(restored)
-                            val loopStart = samplingLoopStart(acc)
-                            if (loopStart >= 0) {
-                                samplingLoopCut = true
-                                cutSamplingLoop(acc, loopStart, inReasoning = false) { emit(it) }
-                            }
-                            pendingTextDelta = true
-                            val now = SystemClock.elapsedRealtime()
-                            if (now - lastTextDeltaSentAt >= DELTA_THROTTLE_MS) {
-                                flushPendingTextDelta()
-                                lastTextDeltaSentAt = now
-                            }
-                        }
-                    }
-                    is AIStreamChunk.ReasoningDelta -> {
-                        if (ttfbElapsed == null) { ttfbElapsed = SystemClock.elapsedRealtime() - callStartElapsed; telemetry.llmFirstByte(callId) }
-                        val restored = reasoningRestorer.onDelta(chunk.text)
-                        if (restored.isNotEmpty()) {
-                            reasoningAcc.append(restored)
-                            val loopStart = samplingLoopStart(reasoningAcc)
-                            if (loopStart >= 0) {
-                                samplingLoopCut = true
-                                cutSamplingLoop(reasoningAcc, loopStart, inReasoning = true) { emit(it) }
-                            }
-                            pendingReasoningDelta = true
-                            val now = SystemClock.elapsedRealtime()
-                            if (now - lastReasoningDeltaSentAt >= DELTA_THROTTLE_MS) {
-                                flushPendingReasoningDelta()
-                                lastReasoningDeltaSentAt = now
-                            }
-                        }
-                    }
-                    is AIStreamChunk.Retrying -> {
-                        retryAttempts = maxOf(retryAttempts, chunk.attempt)
-                        acc.setLength(0)
-                        reasoningAcc.setLength(0)
-                        textRestorer.reset()
-                        reasoningRestorer.reset()
-                        pendingTextDelta = false
-                        pendingReasoningDelta = false
-                        lastTextDeltaSentAt = 0L
-                        lastReasoningDeltaSentAt = 0L
-                        emit(AgentEvent.Retrying(chunk.attempt, chunk.maxRetries, chunk.error))
-                    }
-                    is AIStreamChunk.KeySwitched -> {
-                        acc.setLength(0)
-                        reasoningAcc.setLength(0)
-                        textRestorer.reset()
-                        reasoningRestorer.reset()
-                        pendingTextDelta = false
-                        pendingReasoningDelta = false
-                        lastTextDeltaSentAt = 0L
-                        lastReasoningDeltaSentAt = 0L
-                        emit(AgentEvent.KeySwitched(chunk.newIndex, chunk.total))
-                    }
-                    is AIStreamChunk.Final -> {
-                        if (ttfbElapsed == null) { ttfbElapsed = SystemClock.elapsedRealtime() - callStartElapsed; telemetry.llmFirstByte(callId) }
-                        finalResponse = chunk.response
-                            .let { resp -> if (outboundMasker == null) resp else resp.restoredFromOutbound(outboundMasker) }
-                    }
-                    is AIStreamChunk.ToolCallDeclared -> {
-                        if (ttfbElapsed == null) { ttfbElapsed = SystemClock.elapsedRealtime() - callStartElapsed; telemetry.llmFirstByte(callId) }
-                        emit(AgentEvent.ToolCallPreparing(chunk.name))
-                    }
-                    is AIStreamChunk.ToolCallArgumentProgress -> emit(toolCallProgressEvent(chunk))
-                }
-            }
-            val textTail = textRestorer.flush()
-            if (textTail.isNotEmpty()) { acc.append(textTail); pendingTextDelta = true }
-            val reasoningTail = reasoningRestorer.flush()
-            if (reasoningTail.isNotEmpty()) { reasoningAcc.append(reasoningTail); pendingReasoningDelta = true }
-            streamTailsFlushed = true
-            flushPendingTextDelta()
-            flushPendingReasoningDelta()
-            val aiResponse = finalResponse ?: AIResponse(content = acc.toString())
-            val snapshot = captureSnapshot()
-            telemetry.llmStreamEnd(callId, acc.length, reasoningAcc.length, snapshot.toolCalls.size, aiResponse.stopReason, aiResponse.inputTokens, aiResponse.outputTokens, retryAttempts, aiResponse.cachedInputTokens)
-            callCompleted = true
-            if (aiResponse.stopReason == "model_context_window_exceeded" && !budget.overflowRecoveryAttempted) {
-                budget.overflowRecoveryAttempted = true
-                val recovery = contextCompactor.compactIfNeeded(state.messages, compactionProvider,
-                    currentContext.sessionId, overflowRecovery = true, windowProvider = aiProvider,
-                    systemPrompt = if (reuseMainPrefix) requestSystemPrompt else "", tools = if (reuseMainPrefix) promptTools else emptyList(), currentInputTokens = predictedInput) { emit(it) }
-                if (recovery.compacted) {
-                    state = state.copy(messages = recovery.messages)
-                    budget.resetBaseline()
-                    actionQueue.addLast(AgentAction.InitRequest(recovery.messages))
-                    return state
-                }
-            }
-            budget.record(projector, projection, aiResponse.inputTokens, responseMessageId,
-                !masked && aiResponse.toolCalls.isEmpty() && !aiResponse.isAborted && !aiResponse.isTruncated)
-            emit(AgentEvent.ContextUsage(
-                if (budget.baselineUsage > 0) budget.baselineUsage else requestEstimate, inputBudget, budget.baselineUsage <= 0,
-                requestBreakdown
-            ))
-            val responseWithReasoning = aiResponse.copy(reasoning = snapshot.reasoning)
-
-            if (snapshot.hasSnapshotData()) publishSnapshot()
-            actionQueue.addLast(
-                AgentAction.LlmResponse(
-                    if (persistedImages.isNotEmpty()) responseWithReasoning.copy(images = persistedImages)
-                    else responseWithReasoning,
-                    messageId = responseMessageId
-                )
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            tryRecoverThinkingSignature(e, state, currentContext.sessionId, messagePersistenceUseCase)?.also { state = it; actionQueue.addLast(AgentAction.InitRequest(it.messages)) }?.let { return it }
-            // provider 级失败且本轮未吐出内容：切回退供应商重发（放在溢出恢复之前，压缩救不回来这类错）
-            val overflow = isContextOverflow(e)
-            if (!overflow && finalResponse == null && acc.isEmpty() && reasoningAcc.isEmpty() && (e.isKeySwitchFailure() || e.isQuotaExhausted())) {
-                if (failoverCoordinator.isActive(currentContext.sessionId)) {
-                    // 备用也撑不住：撤销覆盖回到主供应商，并把「备用为什么没接上」随事件交给 UI。
-                    failoverCoordinator.deactivate(currentContext.sessionId)
-                    emit(revertedFallbackEvent(currentContext.sessionId, providerInUse, e, aiProviderRepository, sessionUseCase, defaultModelSettingsRepository))
-                } else {
-                    val origin = aiProviderRepository.getProviderById(providerInUse.providerId)
-                    val target = origin?.let { failoverCoordinator.activate(currentContext.sessionId, it) }
-                    if (target != null) {
-                        emit(switchedFallbackEvent(origin, target, e))
-                        val fb = createStandaloneProvider(target, currentContext.sessionId).also { ownedProviders.add(it) }
-                        return executeLlmEffect(state, currentContext, currentTools, systemPrompt, fb,
-                            ownedProviders, inputBudget, modelMetadata, budget, actionQueue, emit, telemetry)
-                    }
-                }
-            }
-            if (finalResponse == null && !budget.overflowRecoveryAttempted && acc.isEmpty() && reasoningAcc.isEmpty() && overflow) {
-                budget.overflowRecoveryAttempted = true
-                val recovery = contextCompactor.compactIfNeeded(state.messages, compactionProvider,
-                    currentContext.sessionId, overflowRecovery = true, windowProvider = aiProvider,
-                    systemPrompt = if (reuseMainPrefix) requestSystemPrompt else "", tools = if (reuseMainPrefix) promptTools else emptyList(), currentInputTokens = predictedInput) { emit(it) }
-                if (recovery.compacted) {
-                    state = state.copy(messages = recovery.messages)
-                    budget.resetBaseline()
-                    actionQueue.addLast(AgentAction.InitRequest(recovery.messages))
-                    callError = e.message
-                    return state
-                }
-            }
-            callError = e.message ?: e.javaClass.simpleName
-            telemetry.llmStreamFailed(callId, callError ?: "unknown", acc.length)
-            if (finalResponse != null || acc.isNotEmpty() || reasoningAcc.isNotEmpty()) {
-                if (captureSnapshot().hasSnapshotData()) publishSnapshot()
-            }
-            // 多 Key 的自动切换与重发已在 adapter 内完成（见 AIProvider.keySwitcher）；
-            // 走到这里说明不是 Key 问题、或候选 Key 已全部失败；证书类失败再补一句可操作提示。
-            val errorText = "LLM 调用失败: ${e.message}" + (com.aharou.core.net.TlsFailure.detailOrNull(e)?.let { "（$it）" } ?: "")
-            actionQueue.addLast(AgentAction.LlmError(errorText))
-        } finally {
-            // 取消展开期间绝不允许异常逃出 finally：待传播的取消异常一旦再叠上抛出的异常
-            //（落库失败、日志格式化、OOM 等），ART 会直接 AssertNoPendingException 终止进程。
+        private suspend fun finishCall() {
             try {
                 runCancellationSafeTail {
                     currentContext.sessionId?.let { sid ->
@@ -863,7 +678,6 @@ class StatefulAgentWorkflow @Inject constructor(
                             }
                         }.onFailure { runCatching { FileLogger.w(TAG, "保存回复快照失败: " + it.javaClass.simpleName) } }
                     }
-                    // 调用记录同样放在 NonCancellable 里：否则取消时这一句会立刻再抛一个取消异常。
                     val durationMillis = (SystemClock.elapsedRealtime() - callStartElapsed).toInt()
                     val usage = finalResponse
                     runCatching {
@@ -873,7 +687,7 @@ class StatefulAgentWorkflow @Inject constructor(
                                 providerId = providerInUse.providerId.ifBlank { null },
                                 model = providerInUse.model,
                                 reasoningEffort = currentContext.reasoningEffort,
-                                kind = callKind,
+                                kind = "chat",
                                 inputTokens = usage?.inputTokens ?: 0,
                                 outputTokens = usage?.outputTokens ?: 0,
                                 cachedInputTokens = usage?.cachedInputTokens ?: 0,
@@ -894,10 +708,163 @@ class StatefulAgentWorkflow @Inject constructor(
                     }.onFailure { runCatching { FileLogger.w(TAG, "写入调用记录失败: " + it.javaClass.simpleName) } }
                 }
             } catch (t: Throwable) {
+                // 取消展开时不能再抛异常，否则 ART 可能直接终止进程。
                 runCatching { FileLogger.w(TAG, "收尾落库异常: " + t.javaClass.simpleName) }
             }
         }
-        return state
+
+        suspend fun run(): AgentSessionState = try {
+            collectStream()
+            completeResponse()
+            state
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            recoverFailure(e)
+        } finally {
+            finishCall()
+        }
+
+        private suspend fun collectStream() {
+            val messagesToSend = outboundMasker?.let { projection.messages.maskedForOutbound(it) } ?: projection.messages
+            callId = telemetry.llmRequest(providerInUse.providerId, providerInUse.model, messagesToSend.size,
+                promptTools.size, predictedInput, beforeTrim, requestEstimate, calibratedBeforeTrim)
+            if (providerInUse is AnthropicAdapter) {
+                // 部分 Messages 端点会在生成前校验「输入 + max_tokens」总和不超上下文窗口，
+                // 输入越接近上限越容易 400；按本次剩余窗口收窄输出上限，每次请求重算。
+                val contextWindow = modelMetadata.contextTokens.takeIf { it > 0 } ?: ModelContextPolicy.DEFAULT_CONTEXT_TOKENS
+                val remaining = (contextWindow - predictedInput).coerceAtLeast(1)
+                providerInUse.maxOutputTokens = minOf(ModelContextPolicy.outputReserveTokens(modelMetadata), remaining)
+            }
+            promptProvider.recordMemoryInjection(currentContext, projection.injectedNames)
+            providerInUse.completeStream(requestSystemPrompt, messagesToSend, promptTools, currentContext.reasoningEffort, fastMode = currentContext.fastMode)
+                .takeWhile {
+                    userInterruptCut = consumeUserInterrupt(currentContext.sessionId)
+                    !samplingLoopCut && !userInterruptCut
+                }.collect { processChunk(it) }
+            acc.finishText()
+            reasoningAcc.finishText()
+            acc.flushPending(emit)
+            reasoningAcc.flushPending(emit)
+        }
+
+        private fun resetDeltas() {
+            acc.reset()
+            reasoningAcc.reset()
+        }
+
+        private fun firstByte() {
+            if (ttfbElapsed != null) return
+            ttfbElapsed = SystemClock.elapsedRealtime() - callStartElapsed
+            telemetry.llmFirstByte(callId)
+        }
+
+        private suspend fun processChunk(chunk: AIStreamChunk) {
+            when (chunk) {
+                is AIStreamChunk.RequestQueued -> emit(AgentEvent.RequestQueued(chunk.requestsAhead))
+                AIStreamChunk.RequestStarted -> emit(AgentEvent.RequestStarted)
+                is AIStreamChunk.TextDelta -> {
+                    firstByte()
+                    samplingLoopCut = acc.append(chunk.text, emit)
+                }
+                is AIStreamChunk.ReasoningDelta -> {
+                    firstByte()
+                    samplingLoopCut = reasoningAcc.append(chunk.text, emit)
+                }
+                is AIStreamChunk.Retrying -> {
+                    retryAttempts = maxOf(retryAttempts, chunk.attempt)
+                    resetDeltas()
+                    emit(AgentEvent.Retrying(chunk.attempt, chunk.maxRetries, chunk.error))
+                }
+                is AIStreamChunk.KeySwitched -> {
+                    resetDeltas()
+                    emit(AgentEvent.KeySwitched(chunk.newIndex, chunk.total))
+                }
+                is AIStreamChunk.Final -> {
+                    firstByte()
+                    finalResponse = outboundMasker?.let { chunk.response.restoredFromOutbound(it) } ?: chunk.response
+                }
+                is AIStreamChunk.ToolCallDeclared -> {
+                    firstByte()
+                    emit(AgentEvent.ToolCallPreparing(chunk.name))
+                }
+                is AIStreamChunk.ToolCallArgumentProgress -> emit(toolCallProgressEvent(chunk))
+            }
+        }
+
+        private suspend fun completeResponse() {
+            val aiResponse = finalResponse ?: AIResponse(content = acc.toString())
+            val snapshot = captureSnapshot()
+            telemetry.llmStreamEnd(callId, acc.length, reasoningAcc.length, snapshot.toolCalls.size, aiResponse.stopReason, aiResponse.inputTokens, aiResponse.outputTokens, retryAttempts, aiResponse.cachedInputTokens)
+            callCompleted = true
+            if (userInterruptCut) actionQueue.clear()
+            if (!userInterruptCut && aiResponse.stopReason == "model_context_window_exceeded" && recoverOverflow()) return
+            if (!userInterruptCut) {
+                budget.record(projector, projection, aiResponse.inputTokens, responseMessageId,
+                    !masked && aiResponse.toolCalls.isEmpty() && !aiResponse.isAborted && !aiResponse.isTruncated)
+                emit(AgentEvent.ContextUsage(
+                    if (budget.baselineUsage > 0) budget.baselineUsage else requestEstimate, inputBudget, budget.baselineUsage <= 0,
+                    requestBreakdown
+                ))
+            }
+            if (snapshot.hasSnapshotData()) publishSnapshot()
+            if (!userInterruptCut) {
+                val response = aiResponse.copy(reasoning = snapshot.reasoning, images = persistedImages.ifEmpty { aiResponse.images })
+                actionQueue.addLast(AgentAction.LlmResponse(response, messageId = responseMessageId))
+            }
+        }
+
+        private suspend fun recoverOverflow(): Boolean {
+            if (budget.overflowRecoveryAttempted) return false
+            budget.overflowRecoveryAttempted = true
+            val recovery = contextCompactor.compactIfNeeded(state.messages, compactionProvider,
+                currentContext.sessionId, overflowRecovery = true, windowProvider = providerInUse,
+                systemPrompt = if (reuseMainPrefix) requestSystemPrompt else "", tools = if (reuseMainPrefix) promptTools else emptyList(), currentInputTokens = predictedInput) { emit(it) }
+            if (!recovery.compacted) return false
+            state = state.copy(messages = recovery.messages)
+            budget.resetBaseline()
+            actionQueue.addLast(AgentAction.InitRequest(recovery.messages))
+            return true
+        }
+
+        private suspend fun recoverFailure(e: Exception): AgentSessionState {
+            tryRecoverThinkingSignature(e, state, currentContext.sessionId, messagePersistenceUseCase)?.let {
+                actionQueue.addLast(AgentAction.InitRequest(it.messages))
+                return it
+            }
+            // provider 级失败且本轮未吐出内容：切回退供应商重发（放在溢出恢复之前，压缩救不回来这类错）
+            val overflow = isContextOverflow(e)
+            if (!overflow && finalResponse == null && acc.isEmpty() && reasoningAcc.isEmpty() && (e.isKeySwitchFailure() || e.isQuotaExhausted())) {
+                if (failoverCoordinator.isActive(currentContext.sessionId)) {
+                    // 备用也撑不住：撤销覆盖回到主供应商，并把「备用为什么没接上」随事件交给 UI。
+                    failoverCoordinator.deactivate(currentContext.sessionId)
+                    emit(revertedFallbackEvent(currentContext.sessionId, providerInUse, e, aiProviderRepository, sessionUseCase, defaultModelSettingsRepository))
+                } else {
+                    val origin = aiProviderRepository.getProviderById(providerInUse.providerId)
+                    val target = origin?.let { failoverCoordinator.activate(currentContext.sessionId, it) }
+                    if (target != null) {
+                        emit(switchedFallbackEvent(origin, target, e))
+                        val fb = createStandaloneProvider(target, currentContext.sessionId).also { ownedProviders.add(it) }
+                        return executeLlmEffect(state, currentContext, currentTools, systemPrompt, fb,
+                            ownedProviders, inputBudget, modelMetadata, budget, actionQueue, emit, telemetry)
+                    }
+                }
+            }
+            if (overflow && finalResponse == null && acc.isEmpty() && reasoningAcc.isEmpty() && recoverOverflow()) {
+                callError = e.message
+                return state
+            }
+            callError = e.message ?: e.javaClass.simpleName
+            telemetry.llmStreamFailed(callId, callError ?: "unknown", acc.length)
+            if (finalResponse != null || acc.isNotEmpty() || reasoningAcc.isNotEmpty()) {
+                if (captureSnapshot().hasSnapshotData()) publishSnapshot()
+            }
+            // 多 Key 的自动切换与重发已在 adapter 内完成（见 AIProvider.keySwitcher）；
+            // 走到这里说明不是 Key 问题、或候选 Key 已全部失败；证书类失败再补一句可操作提示。
+            val errorText = "LLM 调用失败: ${e.message}" + (com.aharou.core.net.TlsFailure.detailOrNull(e)?.let { "（$it）" } ?: "")
+            actionQueue.addLast(AgentAction.LlmError(errorText))
+            return state
+        }
     }
 
     /**

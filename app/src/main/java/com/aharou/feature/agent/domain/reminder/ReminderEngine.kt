@@ -75,14 +75,19 @@ class ReminderEngine @Inject constructor(
         messages: List<AgentMessage>,
         projectRoot: String?,
         action: StatefulAgentWorkflow.AgentAction,
+        inputMessageId: String,
     ): String? {
         // 只在「模型给出不带工具调用的最终回复」那一刻才需要算，其余 action 直接退出。
         if (action !is StatefulAgentWorkflow.AgentAction.LlmResponse || action.response.toolCalls.isNotEmpty()) return null
+        if (action.response.isAborted || action.response.isTruncated) return null
+        val start = messages.indexOfLast { it is AgentMessage.UserMessage && it.id == inputMessageId }
+        // 压缩已移除本轮边界时，不能拿历史工具结果推断当前任务。
+        if (start < 0 || start == messages.lastIndex) return null
         val rules = runCatching { repository.rules(projectRoot) }.getOrElse { emptyList() }
-            .filter { it.layer == ReminderLayer.TURN_END }
+            .filter { it.enabled && it.layer == ReminderLayer.TURN_END }
         if (rules.isEmpty()) return null
 
-        val traces = collectTraces(messages)
+        val traces = collectTraces(messages.subList(start + 1, messages.size))
         if (traces.isEmpty()) return null
 
         return rules.firstNotNullOfOrNull { rule ->
@@ -92,7 +97,7 @@ class ReminderEngine @Inject constructor(
 
             // 按顺序判定：只有「触发之后」才出现解除条件才算真的解除，否则先成功后失败会被当成已经办完。
             val triggerIndex = traces.indexOfLast { trace ->
-                triggerGroups.any {
+                rule.appliesTo(trace.toolName) && triggerGroups.any {
                     ReminderMatcher.matchesAll(it.conditions, it.match, trace.argsText, trace.resultText, trace.isError)
                 }
             }
@@ -104,7 +109,6 @@ class ReminderEngine @Inject constructor(
                 }
             }
             if (resolved) return@firstNotNullOfOrNull null
-            if (messages.any { it is AgentMessage.UserMessage && it.content == render(rule) }) return@firstNotNullOfOrNull null
 
             FileLogger.i(TAG, "规则提醒命中（收尾层）：${rule.id}")
             render(rule)
@@ -114,19 +118,21 @@ class ReminderEngine @Inject constructor(
     /** 把 assistant 的 toolCall 与随后的 tool 结果按 id 配对；未配对（被中断）的调用不参与判定。 */
     private fun collectTraces(messages: List<AgentMessage>): List<ToolTrace> {
         val window = messages.takeLast(TRACE_WINDOW)
-        val results = window.filterIsInstance<AgentMessage.ToolResultMessage>()
-            .associateBy { it.id }
-        return window.filterIsInstance<AgentMessage.AssistantMessage>()
-            .flatMap { it.toolCalls }
-            .mapNotNull { call ->
-                val result = results[call.id] ?: return@mapNotNull null
-                ToolTrace(
-                    toolName = call.name,
-                    argsText = runCatching { JsonObject(call.arguments).toString() }.getOrDefault(""),
-                    resultText = bounded(result.result),
-                    isError = isErrorPayload(result.result),
-                )
-            }
+        val calls = mutableMapOf<String, com.aharou.feature.agent.domain.tool.ToolCall>()
+        return window.mapNotNull { message ->
+            if (message is AgentMessage.AssistantMessage) message.toolCalls.forEach { calls[it.id] = it }
+            if (message !is AgentMessage.ToolResultMessage) return@mapNotNull null
+            val call = calls.remove(message.id) ?: return@mapNotNull null
+            if (call.name != message.toolName) return@mapNotNull null
+            // 工具层可能已经附带提醒，不能把提醒文案当成执行成功的证据。
+            val transport = message.result.substringBefore("\n\n【规则提醒】")
+            ToolTrace(
+                toolName = call.name,
+                argsText = runCatching { JsonObject(call.arguments).toString() }.getOrDefault(""),
+                resultText = bounded(transport),
+                isError = isErrorPayload(transport),
+            )
+        }
     }
 
     private fun render(rule: ReminderRule): String = buildString {
