@@ -30,6 +30,56 @@ import javax.net.ssl.SSLException
 class RetryPolicyTest {
 
     @Test
+    fun overflow_bypasses_stream_retries_and_key_switching() = runTest {
+        for (overflow in listOf(
+            StreamApiException(null, "prompt is too long: 429123 tokens"),
+            StreamApiException("context_length_exceeded", "invalid input"),
+            StreamApiException("context_window_exceeded", "invalid input")
+        )) {
+            var attempts = 0
+            assertEquals(false, isRetriableNetworkError(overflow))
+            val failure = runCatching {
+                streamWithStaircaseRetry(
+                    maxRetries = 1,
+                    onKeyFailure = { _, _ -> error("unexpected key switch") },
+                    attemptOnce = { attempts++; throw overflow }
+                )
+            }.exceptionOrNull()
+            assertEquals(overflow, failure)
+            assertEquals(1, attempts)
+        }
+    }
+
+    @Test
+    fun overflow_in_http_body_skips_key_switch_without_consuming_detail() = runTest {
+        val raw = """{"error":{"code":"context_length_exceeded","message":"invalid input"}}"""
+        val http = HttpException(Response.error<Any>(400, raw.toResponseBody(null)))
+        val failure = runCatching {
+            retryStaircase<Unit>(onKeyFailure = { _, _ -> error("unexpected key switch") }) { throw http }
+        }.exceptionOrNull()
+        assertEquals(http, failure)
+        val enriched = http.enrichWithHttpErrorBody()
+        assertEquals("HTTP 400: invalid input", enriched.message)
+        assertEquals(true, isContextOverflow(enriched))
+        assertEquals(false, isContextOverflow(httpError(400)))
+    }
+
+    @Test
+    fun overflow_bypasses_non_stream_retries_but_not_transient_errors() = runTest {
+        val overflow = IOException("maximum context length exceeded")
+        var attempts = 0
+        val failure = runCatching {
+            retryStaircase<Unit>(maxRetries = 1, onKeyFailure = { _, _ -> error("unexpected key switch") }) {
+                attempts++
+                throw overflow
+            }
+        }.exceptionOrNull()
+        assertEquals(overflow, failure)
+        assertEquals(1, attempts)
+        assertEquals(true, isRetriableNetworkError(StreamApiException(null, "Service temporarily unavailable")))
+    }
+
+    @Test
     fun timeout_covers_waiting_for_headers() = runTest {
         var cancelled = false
         try {

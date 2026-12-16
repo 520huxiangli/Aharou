@@ -82,12 +82,18 @@ class AgentTurnTelemetry private constructor(
         mark(AgentTurnPhase.COMPACTION_END, "compacted" to compacted, "messages" to messages)
 
     /** 请求即将发出，返回本次调用的序号，供首字/收流用同一 `call=` 关联。 */
-    fun llmRequest(providerId: String, model: String, messages: Int, tools: Int, inputTokens: Int): Int {
+    fun llmRequest(
+        providerId: String, model: String, messages: Int, tools: Int, inputTokens: Int,
+        beforeTrim: Int, projected: Int, calibratedBeforeTrim: Boolean
+    ): Int {
         val id = llmSeq.incrementAndGet()
         llmStartElapsed[id] = SystemClock.elapsedRealtime()
         mark(AgentTurnPhase.LLM_REQUEST,
             "call" to id, "provider" to providerId.ifBlank { null }, "model" to model,
-            "messages" to messages, "tools" to tools, "inputTokens" to inputTokens)
+            "messages" to messages, "tools" to tools, "inputTokens" to inputTokens,
+            "beforeTrimEstimate" to beforeTrim, "projectedEstimate" to projected,
+            "baselineBeforeTrim" to calibratedBeforeTrim,
+            "trimSavedEstimate" to (beforeTrim - projected).coerceAtLeast(0))
         return id
     }
 

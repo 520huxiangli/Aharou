@@ -80,7 +80,7 @@ import com.aharou.feature.agent.domain.provider.isQuotaExhausted
 import com.aharou.feature.settings.domain.model.ProviderType
 import com.aharou.feature.settings.domain.model.ModelContextPolicy
 import com.aharou.feature.settings.domain.model.ModelMetadata
-import com.aharou.feature.agent.domain.provider.StreamApiException
+import com.aharou.feature.agent.domain.provider.isContextOverflow
 import com.aharou.feature.settings.domain.repository.AIProviderRepository
 import com.aharou.feature.workspace.domain.FileAccessProvider
 import kotlinx.coroutines.CancellationException
@@ -167,6 +167,7 @@ class StatefulAgentWorkflow @Inject constructor(
 
     internal companion object {
         const val TAG = "StatefulAgentWorkflow"
+        private val usageCheckpoints = TurnCache<UsageCheckpoint>()
         const val LIVE_TAIL_CHARS = 20_000
 
         private fun livePreview(text: StringBuilder): String {
@@ -428,7 +429,7 @@ class StatefulAgentWorkflow @Inject constructor(
             }
             val historyStartedNs = System.nanoTime()
             FileLogger.memoryCheckpoint(TAG, "history.start", details = "operation=$historyStartedNs")
-            val llmBudget = LlmCallBudgetState()
+            val llmBudget = LlmCallBudgetState(usageCheckpoints)
             telemetry.historyReady(systemPrompt.length, currentTools.size, currentContext.history.size)
             FileLogger.memoryCheckpoint(TAG, "history.ready", elapsedMs = (System.nanoTime() - historyStartedNs) / 1_000_000,
                 details = "operation=$historyStartedNs messages=${currentContext.history.size} tools=${currentTools.size}")
@@ -552,21 +553,24 @@ class StatefulAgentWorkflow @Inject constructor(
         val promptTools = requestTools(currentTools, currentContext.projectRoot)
         val compactionProvider = resolveCompactionFallbackProvider(currentContext.sessionId)
             ?.also { ownedProviders.add(it) } ?: providerInUse
-        val reuseMainPrefix = compactionProvider.providerId == providerInUse.providerId && compactionProvider.model == providerInUse.model  // 前缀缓存只同 provider 同 model 内生效，配了独立压缩模型就不复用主前缀
+        val reuseMainPrefix = compactionProvider.providerId == providerInUse.providerId && compactionProvider.model == providerInUse.model
         val supportsVision = activeModelSupportsVision(currentContext.sessionId)
         val ocrEnabled = !supportsVision && generalSettingsRepository.ocrForTextOnlyModels()
         val projector = RequestProjector(
             requestSystemPrompt, promptTools, supportsVision, ocrEnabled, ocrEngine, generalSettingsRepository.contextTrimRounds()
         )
         val memory = withContext(Dispatchers.IO) { promptProvider.requestMemory(currentContext) }
-        budget.initialize(currentContext, projector, memory)
+        val masked = generalSettingsRepository.privacyMaskingEnabled()
+        val scope = TurnScope.forSession(currentContext.sessionId, providerInUse.providerId, providerInUse.model)
+        budget.initialize(currentContext, projector, memory, scope, state.messages, masked)
         var projection = projector.project(state.messages, memory)
+        val beforeTrim = projection.breakdown.total
+        val calibratedBeforeTrim = budget.baselineUsage > 0
         if (!budget.compactionAttemptFailed) {
             telemetry.compactionStart()
-            val estimate = projection.breakdown.total
             val compaction = contextCompactor.compactIfNeeded(state.messages, compactionProvider, currentContext.sessionId,
                 windowProvider = aiProvider, systemPrompt = if (reuseMainPrefix) requestSystemPrompt else "", tools = if (reuseMainPrefix) promptTools else emptyList(),
-                currentInputTokens = ContextTokenEstimator.forCompactionTrigger(estimate, budget.baselineEstimate, budget.baselineUsage)) { event ->
+                currentInputTokens = ContextTokenEstimator.forCompactionTrigger(beforeTrim, budget.baselineEstimate, budget.baselineUsage)) { event ->
                 if (event is AgentEvent.CompactionFailed) budget.compactionAttemptFailed = true
                 emit(event)
             }
@@ -577,9 +581,12 @@ class StatefulAgentWorkflow @Inject constructor(
             }
             if (compaction.compacted) {
                 state = state.copy(messages = compaction.messages)
-                budget.baselineUsage = 0
-                budget.baselineEstimate = 0
+                budget.resetBaseline()
             }
+        }
+        if (consumeUserInterrupt(currentContext.sessionId)) {
+            actionQueue.clear()
+            return state
         }
         val requestBreakdown = projection.breakdown
         val requestEstimate = requestBreakdown.total
@@ -593,10 +600,7 @@ class StatefulAgentWorkflow @Inject constructor(
         val acc = StringBuilder()
         val reasoningAcc = StringBuilder()
         // 同一会话跨轮共用映射表：早期含凭据消息被压缩或裁剪移出窗口后，后续轮仍能回填真值。
-        val outboundMasker = sessionOutboundMaskers.getOrNull(
-            currentContext.sessionId,
-            generalSettingsRepository.privacyMaskingEnabled()
-        )
+        val outboundMasker = sessionOutboundMaskers.getOrNull(currentContext.sessionId, masked)
         // 正文与思考分立还原游标，避免共用单个 pending 尾巴缓冲导致流间串包。
         val textRestorer = OutboundStreamRestorer(outboundMasker)
         val reasoningRestorer = OutboundStreamRestorer(outboundMasker)
@@ -668,7 +672,8 @@ class StatefulAgentWorkflow @Inject constructor(
             val messagesToSend = outboundMasker?.let { projection.messages.maskedForOutbound(it) } ?: projection.messages
             var samplingLoopCut = false
             var userInterruptCut = false
-            callId = telemetry.llmRequest(providerInUse.providerId, providerInUse.model, messagesToSend.size, promptTools.size, predictedInput)
+            callId = telemetry.llmRequest(providerInUse.providerId, providerInUse.model, messagesToSend.size,
+                promptTools.size, predictedInput, beforeTrim, requestEstimate, calibratedBeforeTrim)
             if (providerInUse is AnthropicAdapter) {
                 // 部分 Messages 端点会在生成前校验「输入 + max_tokens」总和不超上下文窗口，
                 // 输入越接近上限越容易 400；按本次剩余窗口收窄输出上限，每次请求重算。
@@ -771,18 +776,17 @@ class StatefulAgentWorkflow @Inject constructor(
             if (aiResponse.stopReason == "model_context_window_exceeded" && !budget.overflowRecoveryAttempted) {
                 budget.overflowRecoveryAttempted = true
                 val recovery = contextCompactor.compactIfNeeded(state.messages, compactionProvider,
-                    currentContext.sessionId, force = true, windowProvider = aiProvider,
+                    currentContext.sessionId, overflowRecovery = true, windowProvider = aiProvider,
                     systemPrompt = if (reuseMainPrefix) requestSystemPrompt else "", tools = if (reuseMainPrefix) promptTools else emptyList(), currentInputTokens = predictedInput) { emit(it) }
                 if (recovery.compacted) {
                     state = state.copy(messages = recovery.messages)
-                    budget.baselineUsage = 0
-                    budget.baselineEstimate = 0
+                    budget.resetBaseline()
                     actionQueue.addLast(AgentAction.InitRequest(recovery.messages))
                     return state
                 }
             }
-            budget.baselineEstimate = requestEstimate
-            budget.baselineUsage = aiResponse.inputTokens
+            budget.record(projector, projection, aiResponse.inputTokens, responseMessageId,
+                !masked && aiResponse.toolCalls.isEmpty() && !aiResponse.isAborted && !aiResponse.isTruncated)
             emit(AgentEvent.ContextUsage(
                 if (budget.baselineUsage > 0) budget.baselineUsage else requestEstimate, inputBudget, budget.baselineUsage <= 0,
                 requestBreakdown
@@ -802,7 +806,8 @@ class StatefulAgentWorkflow @Inject constructor(
         } catch (e: Exception) {
             tryRecoverThinkingSignature(e, state, currentContext.sessionId, messagePersistenceUseCase)?.also { state = it; actionQueue.addLast(AgentAction.InitRequest(it.messages)) }?.let { return it }
             // provider 级失败且本轮未吐出内容：切回退供应商重发（放在溢出恢复之前，压缩救不回来这类错）
-            if (finalResponse == null && acc.isEmpty() && reasoningAcc.isEmpty() && (e.isKeySwitchFailure() || e.isQuotaExhausted())) {
+            val overflow = isContextOverflow(e)
+            if (!overflow && finalResponse == null && acc.isEmpty() && reasoningAcc.isEmpty() && (e.isKeySwitchFailure() || e.isQuotaExhausted())) {
                 if (failoverCoordinator.isActive(currentContext.sessionId)) {
                     // 备用也撑不住：撤销覆盖回到主供应商，并把「备用为什么没接上」随事件交给 UI。
                     failoverCoordinator.deactivate(currentContext.sessionId)
@@ -818,15 +823,14 @@ class StatefulAgentWorkflow @Inject constructor(
                     }
                 }
             }
-            if (finalResponse == null && !budget.overflowRecoveryAttempted && acc.isEmpty() && reasoningAcc.isEmpty() && isContextOverflow(e)) {
+            if (finalResponse == null && !budget.overflowRecoveryAttempted && acc.isEmpty() && reasoningAcc.isEmpty() && overflow) {
                 budget.overflowRecoveryAttempted = true
                 val recovery = contextCompactor.compactIfNeeded(state.messages, compactionProvider,
-                    currentContext.sessionId, force = true, windowProvider = aiProvider,
+                    currentContext.sessionId, overflowRecovery = true, windowProvider = aiProvider,
                     systemPrompt = if (reuseMainPrefix) requestSystemPrompt else "", tools = if (reuseMainPrefix) promptTools else emptyList(), currentInputTokens = predictedInput) { emit(it) }
                 if (recovery.compacted) {
                     state = state.copy(messages = recovery.messages)
-                    budget.baselineUsage = 0
-                    budget.baselineEstimate = 0
+                    budget.resetBaseline()
                     actionQueue.addLast(AgentAction.InitRequest(recovery.messages))
                     callError = e.message
                     return state
@@ -1126,13 +1130,6 @@ class StatefulAgentWorkflow @Inject constructor(
         telemetry.toolBatchEnd(batchId, batchResults.size, batchResults.count { it.isError })
         actionQueue.addLast(AgentAction.ToolBatchFinished(batchResults))
         return currentContext
-    }
-
-    private fun isContextOverflow(error: Throwable): Boolean {
-        if (error is StreamApiException && error.code == "context_window_exceeded") return true
-        val text = error.message.orEmpty().lowercase()
-        return listOf("context_length_exceeded", "context_window_exceeded", "maximum context length",
-            "prompt is too long", "input token limit").any { it in text }
     }
 
     /** 工具调用的去重签名：同名且参数完全相同才算重复。 */

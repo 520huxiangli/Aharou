@@ -53,18 +53,73 @@ class RequestProjectionTest {
         assertTrue(request.injectedNames.isEmpty())
     }
 
+    private val scope = TurnScope("session", "provider", "model")
+    private val cache = TurnCache<UsageCheckpoint>()
+    private val user = AgentMessage.UserMessage(content = "first")
+    private val next = AgentMessage.UserMessage(content = "next")
+    private val reply = AgentMessage.AssistantMessage(content = "answer", inputTokens = 130)
+    private val context = AgentContext(null, null, "/test", null, history = listOf(user, reply),
+        lastInputTokens = reply.inputTokens, sessionId = scope.session)
+
+    private suspend fun rememberRequest(sent: List<AgentMessage>) {
+        val budget = LlmCallBudgetState(cache)
+        budget.initialize(context.copy(history = emptyList(), lastInputTokens = 0), projector, memory, scope, sent, false)
+        budget.record(projector, projector.project(sent, memory), reply.inputTokens, reply.id, true)
+    }
+
     @Test fun baselineUsesPreviousRequestOnlyAndStaysResetAfterCompression() = runTest {
-        val previous = listOf(AgentMessage.UserMessage(content = "first"))
-        val history = previous + AgentMessage.AssistantMessage(content = "answer", inputTokens = 130)
-        val ctx = AgentContext(null, null, "/test", null, history = history, lastInputTokens = 130)
-        val budget = LlmCallBudgetState()
-        budget.initialize(ctx, projector, memory)
+        rememberRequest(listOf(user))
+        val budget = LlmCallBudgetState(cache)
+        budget.initialize(context, projector, memory, scope, context.history + next, false)
         assertEquals(130, budget.baselineUsage)
-        assertEquals(projector.project(previous, memory).breakdown.total, budget.baselineEstimate)
-        budget.baselineEstimate = 0
-        budget.baselineUsage = 0
-        budget.initialize(ctx, projector, memory)
+        assertEquals(projector.project(listOf(user), memory).breakdown.total, budget.baselineEstimate)
+        budget.resetBaseline()
+        budget.initialize(context, projector, memory, scope, context.history + next, false)
         assertEquals(0, budget.baselineUsage)
         assertEquals(0, budget.baselineEstimate)
+    }
+
+    @Test fun recoveredRawResultIsCountedBeforeTheFirstCall() = runTest {
+        val tool = AgentMessage.ToolResultMessage(toolName = "search", result = "汉".repeat(60_000))
+        rememberRequest(listOf(user, tool.copy(modelResult = "archived")))
+        val ctx = context.copy(history = listOf(user, tool, reply))
+        val budget = LlmCallBudgetState(cache)
+        budget.initialize(ctx, projector, memory, scope, ctx.history + next, false)
+        val estimate = projector.project(ctx.history + next, memory).breakdown.total
+        assertEquals(0, budget.baselineUsage)
+        assertTrue(ContextTokenEstimator.forCompactionTrigger(estimate, budget.baselineEstimate, budget.baselineUsage) > 60_000)
+        assertEquals(estimate, ContextTokenEstimator.calibrated(estimate, budget.baselineEstimate, budget.baselineUsage))
+    }
+
+    @Test fun coldStartAndMismatchedContextNeverUseStaleUsage() = runTest {
+        suspend fun checkCold(ctx: AgentContext = context, key: TurnScope = scope, mem: RequestMemory = memory,
+                              masked: Boolean = false, source: RequestProjector = projector) {
+            val budget = LlmCallBudgetState(cache)
+            budget.initialize(ctx, source, mem, key, ctx.history + next, masked)
+            assertEquals(0, budget.baselineUsage)
+        }
+        checkCold()
+        rememberRequest(listOf(user))
+        checkCold(context.copy(history = listOf(user.copy(content = "other"), reply)))
+        checkCold(context.copy(history = listOf(user, reply.copy(id = "rewound"))))
+        checkCold(context.copy(lastInputTokens = 99))
+        checkCold(key = scope.copy(model = "other"))
+        checkCold(key = scope.copy(provider = "other"))
+        checkCold(key = scope.copy(session = "other"))
+        checkCold(mem = RequestMemory("changed fixture", emptyList()))
+        checkCold(masked = true)
+        checkCold(source = RequestProjector("changed system", emptyList(), true, false, mockk(), 0))
+    }
+
+    @Test fun intraTurnCalibrationSurvivesToolCallsButNotModelSwitch() = runTest {
+        val budget = LlmCallBudgetState(cache)
+        val messages = context.history + next
+        budget.initialize(context, projector, memory, scope, messages, false)
+        budget.record(projector, projector.project(messages, memory), 115, "tool", false)
+        budget.initialize(context, projector, memory, scope, messages, false)
+        assertEquals(115, budget.baselineUsage)
+        budget.initialize(context, projector, memory, scope.copy(model = "other"), messages, false)
+        assertEquals(0, budget.baselineUsage)
+        assertEquals(null, cache[scope])
     }
 }

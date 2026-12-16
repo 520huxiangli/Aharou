@@ -203,13 +203,38 @@ class StreamApiException(
     val retryAfterMillis: Long? = null
 ) : Exception(message.ifBlank { code ?: "stream error" })
 
+private val CONTEXT_OVERFLOW_CODES = setOf("context_window_exceeded", "context_length_exceeded", "model_context_window_exceeded")
+
+internal fun isContextOverflow(error: Throwable): Boolean {
+    if (error is StreamApiException && error.code?.lowercase() in CONTEXT_OVERFLOW_CODES) return true
+    if (matchesContextOverflow(error.message)) return true
+    if (error is EnrichedHttpException) return matchesContextOverflow(error.upstreamErrorBody)
+    if (error !is HttpException || error.code() !in listOf(400, 413, 422)) return false
+    // Retrofit 到重试层时还没提取错误正文；只预览，留给上层生成详细错误。
+    val body = error.response()?.errorBody() ?: return false
+    return try {
+        val peek = body.source().peek()
+        peek.request(8192L)
+        matchesContextOverflow(peek.readUtf8(minOf(peek.buffer.size, 8192L)))
+    } catch (_: IOException) {
+        false
+    } catch (_: IllegalStateException) {
+        false
+    }
+}
+
+private fun matchesContextOverflow(message: String?): Boolean {
+    val text = message?.lowercase() ?: return false
+    return CONTEXT_OVERFLOW_CODES.any { it in text } || "maximum context length" in text ||
+        "prompt is too long" in text || "input token limit" in text
+}
+
 // 对齐 Codex CLI is_retryable()：这些错误码明确不可重试。
 // 限流与额度类在此列，是因为它们应直接交给多 Key 自动切换，而不是在同一 Key 上退避重试。
 private val NON_RETRYABLE_STREAM_CODES = setOf(
     "cyber_policy",
     "invalid_request_error",
     "invalid_request",
-    "context_window_exceeded",
     "quota_exceeded",
     "usage_not_included",
     "usage_limit_reached",
@@ -229,7 +254,7 @@ private val NON_RETRYABLE_STREAM_CODES = setOf(
  * - 其他 4xx → 不重试（客户端错误，重试无意义）
  */
 fun isRetriableNetworkError(t: Throwable): Boolean {
-    if (t is CancellationException) return false
+    if (t is CancellationException || isContextOverflow(t)) return false
 
     if (t is StreamApiException) {
         return !NON_RETRYABLE_STREAM_CODES.contains(t.code)
@@ -447,6 +472,7 @@ suspend fun <T> retryStaircase(
         } catch (e: Throwable) {
             coroutineContext.ensureActive()
             if (!isRetriableNetworkError(e)) {
+                if (isContextOverflow(e)) throw e
                 if (onKeyFailure?.invoke(e, true) == true) {
                     attempt = 0
                     continue
@@ -495,6 +521,7 @@ suspend fun streamWithStaircaseRetry(
         } catch (e: Throwable) {
             coroutineContext.ensureActive()
             if (!isRetriableNetworkError(e)) {
+                if (isContextOverflow(e)) throw e
                 if (onKeyFailure?.invoke(e, !receivedContent) == true) {
                     attempt = 0
                     continue

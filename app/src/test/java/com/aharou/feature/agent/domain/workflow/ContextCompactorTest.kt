@@ -6,6 +6,10 @@ import com.aharou.feature.agent.data.local.entity.AgentMessageEntity
 import com.aharou.feature.agent.domain.model.AgentImage
 import com.aharou.feature.agent.domain.model.AgentMessage
 import com.aharou.feature.agent.domain.model.CONTEXT_COMPACTION_MARKER
+import com.aharou.feature.agent.domain.notification.AgentNotificationCenter
+import com.aharou.feature.agent.domain.notification.AgentNotificationKind
+import com.aharou.feature.agent.domain.notification.NotificationOutcome
+import com.aharou.feature.agent.domain.notification.PendingNotification
 import com.aharou.feature.agent.domain.prompt.SystemPromptProvider
 import com.aharou.feature.agent.domain.provider.AIProvider
 import com.aharou.feature.agent.domain.provider.AIResponse
@@ -42,7 +46,8 @@ class ContextCompactorTest {
     private val files = mockk<FileAccessProvider>(relaxed = true)
     private val paths = mockk<PathHomeResolver>()
     private val digestWriter = mockk<com.aharou.feature.agent.domain.memory.MemoryDigestWriter>(relaxed = true)
-    private val compactor = ContextCompactor(dao, metadata, prompts, records, settings, persistence, files, paths, digestWriter)
+    private val notifications = AgentNotificationCenter()
+    private val compactor = ContextCompactor(dao, metadata, prompts, records, settings, persistence, files, paths, digestWriter, notifications)
 
     private fun prepare(context: Int = 16_000) {
         every { provider.providerId } returns "provider"
@@ -203,6 +208,49 @@ class ContextCompactorTest {
         assertSame(original.last(), result.messages.last())
         coVerify { provider.maxOutputTokens = 8_000 }
         coVerify(exactly = requests.size) { records.insert(any()) }
+    }
+
+    @Test
+    fun `新一轮恢复工具原文时首包先裁剪且已有归档不重写`() = runTest {
+        prepare()
+        val scope = TurnScope("session", "provider", "summary")
+        val cache = TurnCache<UsageCheckpoint>()
+        val projector = RequestProjector("", emptyList(), true, false, mockk(), 0)
+        val output = AgentMessage.ToolResultMessage(id = "t", toolName = "readFile", result = "汉".repeat(20_000))
+        val original = listOf(
+            AgentMessage.UserMessage(content = "read"),
+            AgentMessage.AssistantMessage(id = "old", content = "", toolCalls = listOf(ToolCall("t", "readFile", emptyMap()))),
+            output
+        ) + List(3) { AgentMessage.AssistantMessage(content = "recent$it") }
+        val archives = mutableSetOf<String>()
+        every { files.exists(any()) } answers { firstArg<String>() in archives }
+        every { files.isFile(any()) } answers { firstArg<String>() in archives }
+        every { files.writeFile(any(), any(), any(), any()) } answers { archives.add(firstArg<String>()); Unit }
+        val first = compactor.compactIfNeeded(original, provider, scope.session)
+        assertTrue(first.compacted)
+        val reply = AgentMessage.AssistantMessage(content = "done", inputTokens = 250)
+        val ctx = com.aharou.feature.agent.domain.model.AgentContext(null, null, "/test", null,
+            sessionId = scope.session, history = original + reply, lastInputTokens = reply.inputTokens)
+        val prior = LlmCallBudgetState(cache)
+        prior.initialize(ctx.copy(lastInputTokens = 0), projector, null, scope, original, false)
+        prior.record(projector, projector.project(first.messages, null), reply.inputTokens, reply.id, true)
+        val restored = ctx.history + AgentMessage.UserMessage(content = "next")
+        val budget = LlmCallBudgetState(cache)
+        budget.initialize(ctx, projector, null, scope, restored, false)
+        val estimate = projector.project(restored, null).breakdown.total
+        val trigger = ContextTokenEstimator.forCompactionTrigger(estimate, budget.baselineEstimate, budget.baselineUsage)
+        assertTrue(trigger > 16_000)
+        val second = compactor.compactIfNeeded(restored, provider, scope.session, currentInputTokens = trigger)
+        assertTrue(second.compacted)
+        assertEquals(first.messages[2], second.messages[2])
+        verify(exactly = 1) { files.writeFile(any(), any(), any(), any()) }
+        archives.clear()
+        val rebuilt = compactor.compactIfNeeded(restored, provider, scope.session, currentInputTokens = trigger)
+        assertEquals(first.messages[2], rebuilt.messages[2])
+        verify(exactly = 2) { files.writeFile(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { provider.complete(any(), any(), any(), any()) }
+        assertNull(output.modelResult)
+        assertSame(output, restored[2])
     }
 
     @Test
@@ -524,17 +572,106 @@ class ContextCompactorTest {
         coVerify(exactly = 0) { dao.commitCompaction(any(), any(), any(), any()) }
     }
 
+    private fun toolHistory() = listOf(
+        AgentMessage.UserMessage(id = "goal", content = "continue the task"),
+        AgentMessage.AssistantMessage(id = "a1", content = "", toolCalls = listOf(ToolCall("t1", "readFile", emptyMap()))),
+        AgentMessage.ToolResultMessage(id = "t1", toolName = "readFile", result = "y".repeat(60_000)),
+        AgentMessage.AssistantMessage(id = "a2", content = "", toolCalls = listOf(ToolCall("t2", "readFile", emptyMap()))),
+        AgentMessage.ToolResultMessage(id = "t2", toolName = "readFile", result = "ok")
+    )
+
+    @Test
+    fun overflowTrimsBelowLocalThresholdWhileManualCompressionStillSummarizes() = runTest {
+        prepare(context = 100_000)
+        val original = toolHistory() + List(2) { AgentMessage.AssistantMessage(id = "recent$it", content = "ok") } +
+            AgentMessage.UserMessage(id = "next", content = "continue")
+        val recovered = compactor.compactIfNeeded(original, provider, currentInputTokens = 500, overflowRecovery = true)
+        assertTrue(recovered.compacted)
+        assertNotNull((recovered.messages[2] as AgentMessage.ToolResultMessage).modelResult)
+        assertNull((original[2] as AgentMessage.ToolResultMessage).modelResult)
+        assertEquals(original.drop(3), recovered.messages.drop(3))
+        coVerify(exactly = 0) { provider.complete(any(), any(), any(), any()) }
+        compactor.compactIfNeeded(original, provider, force = true)
+        coVerify(exactly = 1) { provider.complete(any(), any(), any(), any()) }
+    }
+
+    private fun preparePersistedTools() {
+        prepare()
+        coEvery { dao.getMessagesBySessionOnce("session") } returns listOf("goal", "a1", "t1", "a2", "t2").mapIndexed { i, id ->
+            AgentMessageEntity(id = id, sessionId = "session", role = "USER", content = "fixture", timestamp = 100L + i)
+        }
+    }
+
+    @Test
+    fun hangingSummaryFallsBackLocallyWithoutCommitting() = runTest {
+        compactor.backgroundDispatcher = StandardTestDispatcher(testScheduler)
+        preparePersistedTools()
+        val original = toolHistory()
+        coEvery { provider.complete(any(), any(), any(), any()) } coAnswers { awaitCancellation() }
+        val events = mutableListOf<AgentEvent>()
+        val result = compactor.compactIfNeeded(original, provider, "session", force = true) { events.add(it) }
+        assertTrue(result.compacted)
+        assertEquals(ContextCompactor.SUMMARY_DEADLINE_MS, testScheduler.currentTime)
+        assertNotNull((result.messages[2] as AgentMessage.ToolResultMessage).modelResult)
+        assertSame(original.last(), result.messages.last())
+        assertTrue(events.none { it is AgentEvent.CompactionFailed })
+        assertEquals(1, events.count { it is AgentEvent.CompactionFinished })
+        coVerify(exactly = 1) { records.insert(match { it.status == "error" }) }
+        coVerify(exactly = 0) { dao.commitCompaction(any(), any(), any(), any()) }
+        verify(exactly = 0) { persistence.invalidateHistory(any()) }
+    }
+
+    @Test
+    fun softStopDuringSummarySkipsTimeoutRescueAndLeavesSignalForWorkflow() = runTest {
+        compactor.backgroundDispatcher = StandardTestDispatcher(testScheduler)
+        preparePersistedTools()
+        val original = toolHistory()
+        coEvery { provider.complete(any(), any(), any(), any()) } coAnswers {
+            notifications.enqueue("session", PendingNotification(AgentNotificationKind.USER_INTERRUPT, "user", "stop", NotificationOutcome.STOPPED))
+            awaitCancellation()
+        }
+        val events = mutableListOf<AgentEvent>()
+        val result = compactor.compactIfNeeded(original, provider, "session", force = true) { events.add(it) }
+        assertFalse(result.compacted)
+        assertSame(original, result.messages)
+        assertEquals(AgentNotificationKind.USER_INTERRUPT, notifications.peek("session").single().kind)
+        assertTrue(events.none { it is AgentEvent.CompactionFailed })
+        assertEquals(1, events.count { it is AgentEvent.CompactionFinished })
+        verify(exactly = 0) { files.writeFile(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { dao.commitCompaction(any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun commitDeadlineDoesNotRescueWithStaleMessages() = runTest {
+        compactor.backgroundDispatcher = StandardTestDispatcher(testScheduler)
+        preparePersistedTools()
+        coEvery { dao.commitCompaction(any(), any(), any(), any()) } coAnswers { awaitCancellation() }
+        val original = toolHistory()
+        val result = compactor.compactIfNeeded(original, provider, "session", force = true)
+        assertFalse(result.compacted)
+        assertSame(original, result.messages)
+        coVerify(exactly = 1) { dao.commitCompaction(any(), any(), any(), any()) }
+        verify(exactly = 0) { files.writeFile(any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun callerDeadlineCancelsSummaryWithoutStartingLocalRescue() = runTest {
+        compactor.backgroundDispatcher = StandardTestDispatcher(testScheduler)
+        prepare()
+        coEvery { provider.complete(any(), any(), any(), any()) } coAnswers { awaitCancellation() }
+        val result = kotlinx.coroutines.withTimeoutOrNull(1_000) {
+            compactor.compactIfNeeded(toolHistory(), provider, force = true)
+        }
+        assertNull(result)
+        coVerify(exactly = 1) { provider.complete(any(), any(), any(), any()) }
+        verify(exactly = 0) { files.writeFile(any(), any(), any(), any()) }
+    }
+
     @Test
     fun noModelTrimRescuesTheTurnWhenSummaryKeepsFailing() = runTest {
         prepare()
         coEvery { provider.complete(any(), any(), any(), any()) } returns AIResponse("", stopReason = "refusal")
-        val messages = listOf(
-            AgentMessage.UserMessage(id = "goal", content = "continue the task"),
-            AgentMessage.AssistantMessage(id = "a1", content = "", toolCalls = listOf(ToolCall("t1", "readFile", emptyMap()))),
-            AgentMessage.ToolResultMessage(id = "t1", toolName = "readFile", result = "y".repeat(60_000)),
-            AgentMessage.AssistantMessage(id = "a2", content = "", toolCalls = listOf(ToolCall("t2", "readFile", emptyMap()))),
-            AgentMessage.ToolResultMessage(id = "t2", toolName = "readFile", result = "ok")
-        )
+        val messages = toolHistory()
         val events = mutableListOf<AgentEvent>()
         val result = compactor.compactIfNeeded(messages, provider, force = true, onEvent = { events.add(it) })
         // 第三级不调模型：早轮次的超长工具输出折成引用，图片只留最新一张，装进预算就直接用

@@ -169,7 +169,7 @@ class StatefulAgentWorkflowTest {
         // 卡死提示改为文件驱动后，workflow 首次用到时会 resolvePrompt；不打桩会抛 MockKException。
         every { prompts.resolvePrompt(any()) } returns "（测试）你在重复同一个动作"
         coEvery { metadata.resolve(any(), any(), any()) } returns ModelMetadata("model", contextTokens = 100_000, supportsVision = true)
-        coEvery { compactor.compactIfNeeded(any(), any(), any(), any(), any(), any(), any(), any(), any()) } answers {
+        coEvery { compactor.compactIfNeeded(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } answers {
             CompactionResult(firstArg(), false)
         }
         coEvery { imagePersister.persist(listOf(image)) } returns (listOf(image.copy(path = "/image.png")) to listOf(attachment))
@@ -194,7 +194,7 @@ class StatefulAgentWorkflowTest {
             SystemPromptProvider.RequestMemory("before", listOf("project:before")),
             SystemPromptProvider.RequestMemory("after", names)
         )
-        coEvery { compactor.compactIfNeeded(any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns
+        coEvery { compactor.compactIfNeeded(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns
             CompactionResult(replacement, true)
         val sent = slot<List<AgentMessage>>()
         val system = slot<String>()
@@ -210,6 +210,27 @@ class StatefulAgentWorkflowTest {
         assertEquals(ContextTokenEstimator.estimate(system.captured, sent.captured, emptyList()), usage.first().inputTokens)
         verify(exactly = 1) { prompts.recordMemoryInjection(any(), names) }
         verify(exactly = 1) { prompts.recordMemoryInjection(any(), any()) }
+    }
+
+    @Test
+    fun overflowExceptionRetriesOnlyWithRecoveredMessages() = runTest {
+        prepare(flow {})
+        val reduced = listOf(AgentMessage.UserMessage(content = "reduced"))
+        coEvery { compactor.compactIfNeeded(any(), any(), any(), false, any(), any(), any(), any(), true, any()) } returns
+            CompactionResult(reduced, true)
+        val sent = mutableListOf<List<AgentMessage>>()
+        every { provider.completeStream(any(), capture(sent), any(), any(), any()) } answers {
+            flow {
+                if (sent.size == 1) throw com.aharou.feature.agent.domain.provider.StreamApiException("context_length_exceeded", "invalid input")
+                emit(AIStreamChunk.Final(AIResponse("done")))
+            }
+        }
+        workflow.executeEvents("request", context, emptyList()).collect {
+            if (it is AgentEvent.AssistantText) it.persisted?.complete(Unit)
+        }
+        assertEquals(2, sent.size)
+        assertEquals("reduced", (sent.last().single() as AgentMessage.UserMessage).content)
+        coVerify(exactly = 1) { compactor.compactIfNeeded(any(), any(), any(), false, any(), any(), any(), any(), true, any()) }
     }
 
     @Test
@@ -468,10 +489,10 @@ class StatefulAgentWorkflowTest {
         // 所以这里不能按注册顺序断言。
         val expectedTools = allTools.filter { it.name in expectedNames }.sortedBy { it.name }
         coEvery { compactor.compactIfNeeded(any(), provider, "session", true, provider,
-            "system", expectedTools, 0, any()) } answers { CompactionResult(firstArg(), true) }
+            "system", expectedTools, 0, false, any()) } answers { CompactionResult(firstArg(), true) }
         assertTrue(workflow.compactSession("session") {})
         coVerify(exactly = 1) { compactor.compactIfNeeded(any(), provider, "session", true, provider,
-            "system", expectedTools, 0, any()) }
+            "system", expectedTools, 0, false, any()) }
     }
 
     @Test
@@ -499,13 +520,13 @@ class StatefulAgentWorkflowTest {
         val promptContext = slot<AgentContext>()
         every { prompts.build(capture(promptContext), any()) } returns "subagent system"
         coEvery { compactor.compactIfNeeded(any(), provider, "session", true, provider,
-            "subagent system", listOf(readTool), 0, any()) } answers { CompactionResult(firstArg(), true) }
+            "subagent system", listOf(readTool), 0, false, any()) } answers { CompactionResult(firstArg(), true) }
         assertTrue(workflow.compactSession("session") {})
         assertEquals(AgentMode.AUTO, promptContext.captured.mode)
         assertEquals("/workspace", promptContext.captured.projectRoot)
         assertSame(definition, promptContext.captured.agentDefinition)
         coVerify(exactly = 1) { compactor.compactIfNeeded(any(), provider, "session", true, provider,
-            "subagent system", listOf(readTool), 0, any()) }
+            "subagent system", listOf(readTool), 0, false, any()) }
     }
 
     // ───────────────────────── 批内去重（executeToolBatchEffect） ─────────────────────────

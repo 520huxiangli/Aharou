@@ -231,6 +231,7 @@ internal suspend fun OpenAIAdapter.streamViaResponsesWebSocket(
             val delta = try {
                 accumulator.accept(event)
             } catch (e: StreamApiException) {
+                if (isContextOverflow(e)) throw e
                 // 服务端对单条连接能承载的轮次有限：换一条连接、清掉续传状态后整段重发。
                 if (e.code == "websocket_connection_limit_reached" && !contentReceived) {
                     responsesWebSocket.socket?.close()

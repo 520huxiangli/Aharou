@@ -58,7 +58,7 @@ internal class ContextTrimPlanner(
     }
 
     /**
-     * 分级裁剪的「键集合」：三级各记一个切点（该级只裁它之前的迭代）。同一份历史重复规划得到同样的切点，
+     * 分级裁剪的「键集合」：三级各记一个切点（该级裁到它为止，含该次迭代）。同一份历史重复规划得到同样的切点，
      * 历史只在尾部增长时早消息的裁剪结果逐字节不变——供应商的前缀缓存仍能命中。
      */
     internal data class TrimKeys(val reasoning: String? = null, val shrink: String? = null, val skeleton: String? = null) {
@@ -86,11 +86,8 @@ internal class ContextTrimPlanner(
         return keys to ordinals
     }
 
-    private fun keyAt(count: Int, keys: List<String>): String? = when {
-        count <= 0 -> null
-        count >= keys.size -> keys.last()
-        else -> keys[count]
-    }
+    // 切点包含自身。裁 n 次迭代的末项是 n-1，否则会侵入保留区一轮。
+    private fun keyAt(count: Int, keys: List<String>): String? = keys.getOrNull(count - 1)
 
     /** 切点 → 该级影响到的迭代数；键已不在列表里就视为该级失效。 */
     private fun cutBefore(key: String?, keys: List<String>): Int = if (key == null) 0 else keys.indexOf(key) + 1
@@ -133,7 +130,8 @@ internal class ContextTrimPlanner(
      */
     fun planTrim(
         messages: List<AgentMessage>, target: Int, sendsImages: Boolean,
-        systemPrompt: String, tools: List<AgentTool>, keepRecent: Int
+        systemPrompt: String, tools: List<AgentTool>, keepRecent: Int,
+        reuse: TrimReuse? = null
     ): TrimPlan {
         val (keys, ordinals) = trimIterations(messages)
         fun measure(list: List<AgentMessage>) = CompactionText.estimateRequest(systemPrompt, tools, projectImagesForEstimate(list, sendsImages))
@@ -153,15 +151,28 @@ internal class ContextTrimPlanner(
             val applied = applyTrim(messages, TrimKeys(keyAt(extent[0], keys), keyAt(extent[1], keys), keyAt(extent[2], keys)), ordinals, keys)
             applied to measure(applied)
         }
-        val older = (keys.size - keepRecent).coerceIn(0, keys.size)
+        val unfinished = CompactionText.unmatchedToolBatchStart(messages)
+        val completed = ordinals.getOrNull(unfinished)?.takeIf { it >= 0 } ?: keys.size
+        val older = minOf(completed, (keys.size - keepRecent).coerceIn(0, keys.size))
         // L1 也用 older：原来给的是「全部迭代」，于是最新 keepRecent 轮的 reasoning 也被清，
         // 与注释、L2/L3 的保留口径不一致。
         val maxExtent = intArrayOf(older, older, older)
         var extent = IntArray(3)
         var size = before
         val steps = ArrayList<String>()
+        // 只重用位置，原文和引用在当前会话里重新解析，旧路径不会被直接发送。
+        val prior = reuse?.lookup(messages, keys, older)
+        if (prior != null) {
+            val (_, restoredSize) = at(prior)
+            if (restoredSize < before) {
+                extent = prior
+                size = restoredSize
+                steps += "reuse(n=${prior.maxOrNull()}):${before - size}"
+            }
+        }
         for (level in 0..2) {
-            if (maxExtent[level] <= 0) continue
+            if (size <= target) break
+            if (maxExtent[level] <= extent[level]) continue
             val full = extent.copyOf().also { it[level] = maxExtent[level] }
             val fullSize = at(full).second
             // 这一级在这份历史上无可裁内容（没有 reasoning / 没有大输出）：跳过，不记步骤。
@@ -172,7 +183,7 @@ internal class ContextTrimPlanner(
                 size = fullSize
                 continue
             }
-            var low = 1
+            var low = extent[level] + 1
             var high = maxExtent[level]
             while (low < high) {
                 val mid = (low + high) / 2
@@ -185,6 +196,7 @@ internal class ContextTrimPlanner(
             break
         }
         val (applied, after) = at(extent)
+        if (after <= target && after < before && extent !== prior) reuse?.remember(messages, keys, extent)
         return TrimPlan(TrimKeys(keyAt(extent[0], keys), keyAt(extent[1], keys), keyAt(extent[2], keys)), applied, before, after, steps)
     }
 
@@ -281,7 +293,7 @@ internal fun projectImagesForEstimate(messages: List<AgentMessage>, sendsImages:
     if (sendsImages) keepNewestImages(messages)
     else messages.map { message -> if (message.imageCount() > 0) message.dropImages() else message }
 
-private fun AgentMessage.imageCount(): Int = when (this) {
+internal fun AgentMessage.imageCount(): Int = when (this) {
     is AgentMessage.UserMessage -> images.size
     is AgentMessage.AssistantMessage -> images.size
     is AgentMessage.ToolResultMessage -> images.size

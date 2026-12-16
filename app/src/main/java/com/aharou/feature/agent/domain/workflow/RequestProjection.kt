@@ -45,6 +45,23 @@ internal class RequestProjector(
             )
         }
 
+    // 不读取图片正文来构造校准指纹。图片内容无法仅凭路径验证，直接按新请求估算。
+    suspend fun fingerprint(projection: RequestProjection): ByteArray? = withContext(Dispatchers.Default) {
+        if (projection.messages.any { it.imageCount() != 0 }) return@withContext null
+        val fixed = buildList {
+            add(systemPrompt)
+            add("$supportsVision/$ocrEnabled/$trimRounds")
+            for (tool in tools) {
+                add(tool.name)
+                add(tool.description)
+                add(schemaJson.toJson(tool.toJsonSchema()))
+            }
+        }
+        historyDigest(projection.messages, fixed)
+    }
+
+    private companion object { val schemaJson = com.google.gson.Gson() }
+
     // 校准和压缩前后可共用同一消息。按对象而非 id 复用，避免读到改写前的内容。
     private val recognized = java.util.IdentityHashMap<AgentMessage, AgentMessage>()
 
@@ -80,23 +97,52 @@ internal fun compactLoadedRules(messages: List<AgentMessage>, systemPrompt: Stri
     return projected ?: messages
 }
 
-internal class LlmCallBudgetState {
+internal class LlmCallBudgetState(private val cache: TurnCache<UsageCheckpoint>) {
     var baselineEstimate = 0
+        private set
     var baselineUsage = 0
+        private set
     var compactionAttemptFailed = false
     var overflowRecoveryAttempted = false
     private var initialized = false
+    private var scope: TurnScope? = null
 
-    // 只在本轮首次请求重建上轮基线。压缩清空基线后不能再用旧历史校准。
-    suspend fun initialize(context: AgentContext, projector: RequestProjector, memory: RequestMemory?) {
+    fun resetBaseline() {
+        baselineEstimate = 0
+        baselineUsage = 0
+    }
+
+    // 无对应发送记录时，恢复出的历史不能和旧用量做差。轮内压缩清零后也不再重建。
+    suspend fun initialize(
+        context: AgentContext, projector: RequestProjector, memory: RequestMemory?,
+        current: TurnScope?, history: List<AgentMessage>, masked: Boolean
+    ) {
+        val changed = scope != current
+        scope = current
+        if (changed) resetBaseline()
         if (initialized) return
         initialized = true
-        if (context.lastInputTokens <= 0) return
-        val history = context.history
-        val index = history.indexOfLast { it is AgentMessage.AssistantMessage && it.inputTokens > 0 }
-        if (index < 0) return
-        val previous = projector.project(history.take(index), memory)
-        baselineEstimate = previous.breakdown.total
-        baselineUsage = (history[index] as AgentMessage.AssistantMessage).inputTokens
+        if (current == null || masked || context.lastInputTokens <= 0) return
+        val saved = cache[current] ?: return
+        val reply = context.history.lastOrNull() as? AgentMessage.AssistantMessage ?: return
+        if (reply.id != saved.replyId || reply.inputTokens != saved.usage || context.lastInputTokens != saved.usage) return
+        if (history.size != context.history.size + 1 || history[history.lastIndex - 1] != reply) return
+        val previous = projector.project(history.subList(0, history.lastIndex - 1), memory)
+        if (previous.breakdown.total != saved.estimate) return
+        val fingerprint = projector.fingerprint(previous) ?: return
+        if (!saved.fingerprint.contentEquals(fingerprint)) return
+        baselineEstimate = saved.estimate
+        baselineUsage = saved.usage
+    }
+
+    suspend fun record(
+        projector: RequestProjector, projection: RequestProjection, usage: Int, replyId: String, finalUnmasked: Boolean
+    ) {
+        baselineEstimate = projection.breakdown.total
+        baselineUsage = usage
+        val current = scope ?: return
+        if (usage <= 0 || !finalUnmasked) return
+        val fingerprint = projector.fingerprint(projection) ?: return
+        cache[current] = UsageCheckpoint(replyId, usage, baselineEstimate, fingerprint)
     }
 }

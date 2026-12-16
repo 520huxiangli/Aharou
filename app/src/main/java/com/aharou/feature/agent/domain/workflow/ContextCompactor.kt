@@ -11,6 +11,8 @@ import com.aharou.feature.agent.domain.model.AgentMessage
 import com.aharou.feature.agent.domain.model.CONTEXT_COMPACTION_MARKER
 import com.aharou.feature.agent.domain.model.CONTEXT_SUMMARY_LEGACY_PREFIX
 import com.aharou.feature.agent.domain.model.id
+import com.aharou.feature.agent.domain.notification.AgentNotificationCenter
+import com.aharou.feature.agent.domain.notification.AgentNotificationKind
 import com.aharou.feature.agent.domain.prompt.SystemPromptProvider
 import com.aharou.feature.agent.domain.provider.AIProvider
 import com.aharou.feature.agent.domain.provider.AIResponse
@@ -62,7 +64,7 @@ class ContextCompactor @Inject constructor(
     private val messagePersistenceUseCase: MessagePersistenceUseCase,
     private val fileAccess: FileAccessProvider,
     private val pathHomeResolver: PathHomeResolver, private val memoryDigestWriter: MemoryDigestWriter,
-    /** 压缩可撤销的记录入口；老构造点省略时压缩照旧，只是这一次没有撤销机会。 */
+    private val notifications: AgentNotificationCenter,
     private val operationStore: CompactionOperationStore? = null
 ) {
     // 失败材料拉黑表：key = 材料指纹，value = 最近一次失败（含是否属于「换模型也压不下」的确定性失败）。
@@ -71,14 +73,16 @@ class ContextCompactor @Inject constructor(
     /** 确定性失败（这段历史压不下）额外按会话拉黑：材料指纹随切分点移动，只按材料记等于没记。 */
     private val failedSessions = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
-    /**
-     * 压缩主体（组装、token 估算、分块切分）跑的调度器。默认挑到后台，避免长历史在主线程上掉帧；
-     * 测试替换成虚拟时间调度器，否则 runTest 推不动真实线程池上的超时等待。
-     */
+    // 只读软停止信号，交给工作流统一消费，避免下一次请求绕过停止。
+    private fun stopPending(sessionId: String?) = sessionId != null &&
+        notifications.peek(sessionId).any { it.kind == AgentNotificationKind.USER_INTERRUPT }
+
+    /** 测试换成虚拟时间调度器，否则 runTest 推不动真实线程池上的超时等待。 */
     internal var backgroundDispatcher: CoroutineDispatcher = Dispatchers.Default
 
     /** 分级裁剪的规划与执行（级别定义、最小够用前缀、落盘/骨架化都在 [ContextTrimPlanner]）。 */
     private val trimPlanner = ContextTrimPlanner(fileAccess, pathHomeResolver)
+    private val trimCache = TurnCache<TrimCheckpoint>()
     internal companion object {
         const val TAG = "ContextCompactor"
 
@@ -120,7 +124,7 @@ class ContextCompactor @Inject constructor(
          */
         const val SUMMARY_RETRY_MAX_OUTPUT_TOKENS = 16_384
 
-        /** 一次完整压缩的总时长上限：超出即放弃本轮（保留原历史），避免长时间「一直在压缩」。 */
+        /** 规划和摘要共用时限；只有生成摘要时超时，才在时限外尝试本地精简。 */
         const val SUMMARY_DEADLINE_MS = 120_000L
 
         /**
@@ -199,6 +203,7 @@ class ContextCompactor @Inject constructor(
     /** 一次压缩调用的可变进度：跨降级级别共享，外层 catch/finally 靠它记失败名单、收尾事件与文案。 */
     private class CompactionProgress {
         var summaryStarted = false
+        var summarizing: CompactionPlan? = null
         var materialKey: String? = null
         var recorded = false
         var lastError: Throwable? = null
@@ -213,17 +218,10 @@ class ContextCompactor @Inject constructor(
     /** 与摘要模型无关的压缩规划：预算、切分、保留段、落库锚点只算一次，三级降级共用同一份。 */
     private data class CompactionPlan(
         val messages: List<AgentMessage>,
-        val inputBudget: Int,
-        val estimatedTokens: Int,
-        val currentTokens: Int,
-        val head: List<AgentMessage>,
-        val material: List<AgentMessage>,
-        val tail: List<AgentMessage>,
-        val headIds: List<String>,
-        val anchorTs: Long?,
-        val sendsImages: Boolean,
-        val systemPrompt: String,
-        val tools: List<AgentTool>,
+        val inputBudget: Int, val estimatedTokens: Int, val currentTokens: Int,
+        val head: List<AgentMessage>, val material: List<AgentMessage>, val tail: List<AgentMessage>,
+        val headIds: List<String>, val anchorTs: Long?,
+        val sendsImages: Boolean, val systemPrompt: String, val tools: List<AgentTool>,
         val materialKey: String
     )
 
@@ -298,6 +296,7 @@ class ContextCompactor @Inject constructor(
         systemPrompt: String = "",
         tools: List<AgentTool> = emptyList(),
         currentInputTokens: Int = 0,
+        overflowRecovery: Boolean = false,
         onEvent: suspend (AgentEvent) -> Unit = {}
     ): CompactionResult {
         // 组装、token 估算、分块切分都是纯 CPU 活，历史长时在主线程上跑会明显掉帧；整段挑到 Default。
@@ -306,29 +305,23 @@ class ContextCompactor @Inject constructor(
         val eventContext = currentCoroutineContext().minusKey(Job)
         return withContext(backgroundDispatcher) {
             compactOnBackground(
-                messages, aiProvider, sessionId, force, windowProvider, systemPrompt, tools,
-                currentInputTokens
+                messages, aiProvider, sessionId, force || overflowRecovery, windowProvider, systemPrompt, tools,
+                currentInputTokens, overflowRecovery
             ) { event -> withContext(eventContext) { onEvent(event) } }
         }
     }
 
     /** [compactIfNeeded] 的执行体（在 Default 调度器上跑）。 */
     private suspend fun compactOnBackground(
-        messages: List<AgentMessage>,
-        aiProvider: AIProvider,
-        sessionId: String?,
-        force: Boolean,
-        windowProvider: AIProvider?,
-        systemPrompt: String,
-        tools: List<AgentTool>,
-        currentInputTokens: Int,
+        messages: List<AgentMessage>, aiProvider: AIProvider, sessionId: String?,
+        force: Boolean, windowProvider: AIProvider?, systemPrompt: String, tools: List<AgentTool>,
+        currentInputTokens: Int, overflowRecovery: Boolean,
         onEvent: suspend (AgentEvent) -> Unit
     ): CompactionResult {
         val unchanged = CompactionResult(messages, compacted = false)
-        if (messages.isEmpty()) return unchanged
+        if (messages.isEmpty() || stopPending(sessionId)) return unchanged
         val progress = CompactionProgress()
         try {
-            // 规划与整条降级链共用这一个总时长上限：三级串起来也不会把一轮拖成几分钟。
             val timed = withTimeoutOrNull(SUMMARY_DEADLINE_MS) {
                 val windowModel = windowProvider ?: aiProvider
                 val metadata = modelMetadataService.resolve(windowModel.providerId, inferProviderType(windowModel), windowModel.model)
@@ -351,12 +344,18 @@ class ContextCompactor @Inject constructor(
                 val targetTokens = (squeezableBudget * COMPACTION_TARGET_PERCENT / 100.0).toInt()
                 val softThreshold = (inputBudget * generalSettingsRepository.softCompactionThresholdPercent() / 100.0).toInt()
                 val reachedHard = currentTokens >= threshold || currentTokens >= inputBudget
-                // 分级裁剪先试一遍：按成本从低到高逐级裁（清 reasoning → 落盘换引用 → 骨架化），够用就直接返回，
-                // 既不调模型、也不改写历史正文——旧消息的字节与上一轮一致，供应商的前缀缓存仍能命中。
-                if (!force && squeezableBudget > 0 && (reachedHard || currentTokens >= softThreshold)) {
-                    val ladderTarget = if (reachedHard) targetTokens else softThreshold
+                // 上游已经拒绝时，本地估算可能连裁剪目标都没到；按被拒请求再留余量。手动摘要仍跳过这一步。
+                if (squeezableBudget > 0 && (overflowRecovery || !force && (reachedHard || currentTokens >= softThreshold))) {
+                    val ladderTarget = when {
+                        overflowRecovery -> minOf(targetTokens, (estimatedTokens * (COMPACTION_TARGET_PERCENT / 100.0)).toInt())
+                        reachedHard -> targetTokens
+                        else -> softThreshold
+                    }
                     val ladder = withContext(Dispatchers.IO) {
-                        trimPlanner.planTrim(messages, ladderTarget, sendsImages, systemPrompt, tools, ContextTrimPlanner.TRIM_KEEP_RECENT_ITERATIONS)
+                        val scope = TurnScope.forSession(sessionId, windowModel.providerId, windowModel.model)
+                        val reuse = scope?.let { TrimReuse(trimCache, it, inputBudget, hardThresholdPercent, softThreshold, sendsImages) }
+                        trimPlanner.planTrim(messages, ladderTarget, sendsImages, systemPrompt, tools,
+                            ContextTrimPlanner.TRIM_KEEP_RECENT_ITERATIONS, reuse)
                     }
                     if (ladder.changed && ladder.after <= ladderTarget) {
                         FileLogger.i(TAG, "分级裁剪顶替压缩：${ladder.before} → ${ladder.after} tokens（目标 $ladderTarget），${ladder.steps.joinToString(" ")}")
@@ -442,7 +441,14 @@ class ContextCompactor @Inject constructor(
                     headIds, anchorTs, sendsImages, systemPrompt, tools, materialKey)
                 compactWithFallbacks(plan, aiProvider, sessionId, force, windowProvider, progress, onEvent)
             }
-            return timed ?: throw IllegalStateException("Summary timed out after ${SUMMARY_DEADLINE_MS / 1000}s")
+            if (timed != null) return timed
+            currentCoroutineContext().ensureActive()
+            if (stopPending(sessionId)) return unchanged
+            progress.summarizing?.let { plan ->
+                progress.attempts += FORCED_TRIM_LABEL
+                forceTrim(plan)?.let { return it }
+            }
+            throw IllegalStateException("Summary timed out after ${SUMMARY_DEADLINE_MS / 1000}s")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -458,10 +464,7 @@ class ContextCompactor @Inject constructor(
         }
     }
 
-    /**
-     * 降级链：配置的压缩模型 →（与前者不同时）当前聊天模型 → 不调模型的强制精简（issue #23）。
-     * 规划已由调用方算好，这里只反复换模型跑摘要；任一级成功就以它的结果为准，三级都失败才记失败名单并上报。
-     */
+    /** 降级链：压缩模型 → 不同的聊天模型 → 本地强制精简。 */
     private suspend fun compactWithFallbacks(
         plan: CompactionPlan,
         aiProvider: AIProvider,
@@ -476,6 +479,7 @@ class ContextCompactor @Inject constructor(
         // 两级是同一个实例时不必重复跑：同一份材料、同一模型，再试一次结果不变。
         if (chat != null && (chat.providerId != aiProvider.providerId || chat.model != aiProvider.model)) levels += chat
         levels.forEachIndexed { index, provider ->
+            if (stopPending(sessionId)) return CompactionResult(plan.messages, false)
             val label = if (index == 0) "压缩模型" else "聊天模型"
             val key = if (index == 0) plan.materialKey else materialFingerprint(sessionId, provider, plan.head)
             // 第一级的失败名单在规划阶段已查过；后面几级各查自己那份指纹（指纹含模型，换模型就是另一份材料）。
@@ -488,12 +492,17 @@ class ContextCompactor @Inject constructor(
             onEvent(AgentEvent.CompactionStarted(plan.currentTokens))
             try {
                 // 摘要压完不比原来小：不是失败，静默保留原历史，换模型重写一遍也没收益。
+                progress.summarizing = plan
                 val prepared = summarizePlan(plan, provider, sessionId)
-                    ?: return CompactionResult(plan.messages, compacted = false)
+                // 提交可能已写入历史，不能在提交超时时再用旧消息救援。
+                progress.summarizing = null
+                if (prepared == null) return CompactionResult(plan.messages, compacted = false)
                 return commitPreparation(prepared, sessionId)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                progress.summarizing = null
+                if (stopPending(sessionId)) return CompactionResult(plan.messages, false)
                 val reason = friendlyReason(e)
                 recordFailure(key, reason, sessionId)
                 progress.materialKey = key
@@ -502,6 +511,7 @@ class ContextCompactor @Inject constructor(
                 FileLogger.w(TAG, "压缩降级：$label 失败（$reason），继续下一级", e)
             }
         }
+        if (stopPending(sessionId)) return CompactionResult(plan.messages, false)
         progress.attempts += FORCED_TRIM_LABEL
         forceTrim(plan)?.let { return it }
         // 每一级都轮不上（都在失败名单里）：沿用「本轮不再重复尝试」的说法。
