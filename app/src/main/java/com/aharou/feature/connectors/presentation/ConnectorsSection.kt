@@ -112,7 +112,7 @@ internal fun ConnectorsSection(
                 viewModel.beginDeviceAuth(connector)
             }
             else -> scope.launch {
-                val prepared = viewModel.prepareOAuth(connector)
+                val prepared = viewModel.prepareOAuth(connector) ?: return@launch
                 oauthController.open(prepared)
                 oauthController.start("", "", MCP_OAUTH_CUSTOM_SCHEME_REDIRECT)
             }
@@ -239,17 +239,19 @@ internal fun ConnectorsSection(
             onSubmit = { clientId, clientSecret ->
                 clientTarget = null
                 scope.launch {
-                    val prepared = viewModel.prepareOAuth(connector)
+                    val prepared = viewModel.prepareOAuth(connector) ?: return@launch
                     oauthController.open(prepared)
                     oauthController.start(clientId, clientSecret, MCP_OAUTH_CUSTOM_SCHEME_REDIRECT)
                 }
             }
         )
     }
-    manageTarget?.let { (connector, entry) ->
+    manageTarget?.let { (connector, original) ->
+        val entry = installedByConnector[connector.id] ?: original
         ConnectorManageDialog(
             connector = connector,
             entry = entry,
+            error = installError,
             onToggle = { enabled -> viewModel.setEnabled(entry.server.name, enabled, entry.scope) },
             onRemove = {
                 viewModel.remove(entry.server.name)
@@ -552,6 +554,7 @@ private fun ConnectorClientDialog(
 private fun ConnectorManageDialog(
     connector: Connector,
     entry: McpServerEntry,
+    error: String?,
     onToggle: (Boolean) -> Unit,
     onRemove: () -> Unit,
     onReauth: () -> Unit,
@@ -579,6 +582,7 @@ private fun ConnectorManageDialog(
                         )
                         AppSwitch(checked = entry.server.enabled, onCheckedChange = onToggle)
                     }
+                    error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     // 密钥过期 / 授权失效时的唯一出路：不用先移除再重接，点这里直接重走一次接入流程
                     TextButton(onClick = onReauth) {
                         Text(stringResource(connectorReauthLabel(connector.authKind)))

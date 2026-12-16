@@ -365,6 +365,9 @@ class McpConfigRepository @Inject constructor(
         return true
     }
 
+    internal val pluginServerChanges: Flow<List<McpServerConfig>>
+        get() = pluginServers.changes
+
     /** 当前项目生效的合并配置（项目优先覆盖同名），供 [McpManager] 连接使用。 */
     suspend fun getEffectiveServers(): List<McpServerConfig> =
         withPluginServers(getEffectiveEntries().map { it.server })

@@ -25,6 +25,8 @@ class ConnectorInstaller @Inject constructor(
     private val mcpManager: McpManager,
     private val vault: VaultRepository
 ) {
+    class ConfigWriteFailed : Exception()
+
     private companion object {
         const val DEFAULT_HEADER = "Authorization"
     }
@@ -52,7 +54,6 @@ class ConnectorInstaller @Inject constructor(
      * （默认 Authorization，可带 [ConnectorAuth.prefix]）；query 形态拼进 URL。
      */
     suspend fun installWithKey(connector: Connector, key: String): McpServerEntry {
-        vault.set(connector.vaultName, key.trim())
         val placeholder = "{{vault:${connector.vaultName}}}"
         val config = when (connector.authKind) {
             ConnectorAuthKind.KEY_QUERY -> {
@@ -76,7 +77,7 @@ class ConnectorInstaller @Inject constructor(
             }
         }
         // 密钥形态与 OAuth 互斥：覆盖已有的 OAuth 配置时必须清掉旧块
-        return upsert(connector, config, clearOauth = true)
+        return upsert(connector, config, clearOauth = true, credential = key.trim())
     }
 
     /**
@@ -86,7 +87,6 @@ class ConnectorInstaller @Inject constructor(
      * 覆盖写入时清掉旧 oauth 块，否则连接仍会走 OAuth 分支报未授权。
      */
     suspend fun installDevice(connector: Connector, token: String): McpServerEntry {
-        vault.set(connector.vaultName, token.trim())
         val header = connector.auth.header?.takeIf { it.isNotBlank() } ?: DEFAULT_HEADER
         val prefix = connector.auth.prefix ?: "Bearer "
         val config = McpServerConfig(
@@ -95,7 +95,7 @@ class ConnectorInstaller @Inject constructor(
             transport = connector.transport,
             headers = mapOf(header to "$prefix{{vault:${connector.vaultName}}}")
         )
-        return upsert(connector, config, clearOauth = true)
+        return upsert(connector, config, clearOauth = true, credential = token.trim())
     }
 
     /**
@@ -144,7 +144,8 @@ class ConnectorInstaller @Inject constructor(
     private suspend fun upsert(
         connector: Connector,
         config: McpServerConfig,
-        clearOauth: Boolean = false
+        clearOauth: Boolean = false,
+        credential: String? = null
     ): McpServerEntry {
         val scope = configRepository.findEntry(connector.id)?.scope ?: McpScope.GLOBAL
         val ordered = LinkedHashMap<String, McpServerConfig>()
@@ -161,6 +162,7 @@ class ConnectorInstaller @Inject constructor(
         }
         ordered[connector.id] = merged
         write(scope, ordered.values.toList())
+        if (credential != null) vault.set(connector.vaultName, credential)
         mcpManager.reloadServer(connector.id)
         return McpServerEntry(merged, scope)
     }
@@ -170,7 +172,8 @@ class ConnectorInstaller @Inject constructor(
         else configRepository.getProjectServers()
 
     private suspend fun write(scope: McpScope, servers: List<McpServerConfig>) {
-        if (scope == McpScope.GLOBAL) configRepository.setGlobalServers(servers)
+        val saved = if (scope == McpScope.GLOBAL) configRepository.setGlobalServers(servers)
         else configRepository.setProjectServers(servers)
+        if (!saved) throw ConfigWriteFailed()
     }
 }

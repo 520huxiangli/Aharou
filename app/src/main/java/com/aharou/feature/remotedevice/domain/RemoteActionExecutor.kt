@@ -139,6 +139,7 @@ class RemoteActionExecutor @Inject constructor(
      * send_message 全堵到超时——投递只需要落库+通知，本不该等任何 AI 回合。
      */
     private val deviceLongLocks = ConcurrentHashMap<String, Mutex>()
+    private val aiTurns = RemoteAiTurns()
 
     /**
      * 把对端给的路径解析成本机绝对路径。
@@ -461,24 +462,23 @@ class RemoteActionExecutor @Inject constructor(
         // 因此不再加「来自外部设备」的标注（那会让模型一律当不可信输入挡回）。代价写进了设置项描述：
         // 已配对设备能借本机 AI 的手办事；不过工具调用仍走本机权限引擎，该审批的照旧。
         FileLogger.i(TAG, "远端 AI 提问: ${caller.deviceName.ifBlank { caller.deviceId }}")
-        val prompt = text
-        var reply = ""
-        val finished = withTimeoutOrNull(timeoutMs) {
+        val reply = aiTurns.run(deviceKey(caller), timeoutMs) {
+            var output = ""
             agentTurnRunner.run(
-                AgentTurnRequest(sessionId = session.id, text = prompt, skipTitleUpdate = true)
+                AgentTurnRequest(sessionId = session.id, text = text, skipTitleUpdate = true)
             ).collect { event ->
                 when (event) {
-                    is AgentEvent.AssistantText -> reply = event.content
-                    is AgentEvent.AssistantDelta -> if (event.accumulated.isNotBlank()) reply = event.accumulated
-                    is AgentEvent.Failed -> reply = "（本机 AI 出错：${event.error.take(300)}）"
+                    is AgentEvent.AssistantText -> output = event.content
+                    is AgentEvent.AssistantDelta -> if (event.accumulated.isNotBlank()) output = event.accumulated
+                    is AgentEvent.Failed -> output = "（本机 AI 出错：${event.error.take(300)}）"
                     else -> Unit
                 }
             }
-            true
+            sessions.touch(session.id, System.currentTimeMillis())
+            output
         }
-        sessions.touch(session.id, System.currentTimeMillis())
         val body = when {
-            finished == null -> "已投递给本机 AI，但 ${timeoutMs / 1000} 秒内没跑完；回复请到本机会话里看。"
+            reply == null -> "已投递给本机 AI，但 ${timeoutMs / 1000} 秒内没跑完；回复请到本机会话里看。"
             reply.isBlank() -> "本机 AI 这一轮没有产出文本回复。"
             else -> reply
         }

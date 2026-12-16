@@ -3,6 +3,7 @@ package com.aharou.feature.connectors.presentation
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.aharou.R
 import com.aharou.feature.agent.domain.mcp.McpConfigRepository
 import com.aharou.feature.agent.domain.mcp.McpScope
 import com.aharou.feature.agent.domain.mcp.McpServerEntry
@@ -11,6 +12,7 @@ import com.aharou.feature.connectors.domain.Connector
 import com.aharou.feature.connectors.domain.ConnectorLibrary
 import com.aharou.feature.credentials.data.remote.GitHubDeviceFlowClient
 import com.aharou.feature.credentials.data.remote.GitHubTokenPollResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -29,7 +31,7 @@ import javax.inject.Inject
 /** 连接器目录页的状态：清单（本地 assets）+ 已生效的 MCP 条目（判定「已接入」）。 */
 @HiltViewModel
 class ConnectorsViewModel @Inject constructor(
-    @ApplicationContext context: Context,
+    @ApplicationContext private val context: Context,
     private val installer: ConnectorInstaller,
     private val deviceFlowClient: GitHubDeviceFlowClient,
     configRepository: McpConfigRepository
@@ -61,8 +63,8 @@ class ConnectorsViewModel @Inject constructor(
     }
 
     /** OAuth 首步：先落一条配置（授权流程按 server 名更新已有 oauth 块），再把条目交给授权面板。 */
-    suspend fun prepareOAuth(connector: Connector): McpServerEntry =
-        withContext(Dispatchers.IO) { installer.installOAuth(connector) }
+    suspend fun prepareOAuth(connector: Connector): McpServerEntry? =
+        perform { installer.installOAuth(connector) }
 
     /**
      * 设备码登录的界面状态。
@@ -102,10 +104,12 @@ class ConnectorsViewModel @Inject constructor(
                     .getOrNull() ?: continue
                 when (polled) {
                     is GitHubTokenPollResult.Success -> {
-                        val saved = runCatching { installer.installDevice(connector, polled.accessToken) }
+                        val saved = runCatching {
+                            withContext(Dispatchers.IO) { installer.installDevice(connector, polled.accessToken) }
+                        }
                         _deviceAuth.value = saved.fold(
                             onSuccess = { DeviceAuthUi.Success },
-                            onFailure = { DeviceAuthUi.Failed(it.message ?: "") }
+                            onFailure = { DeviceAuthUi.Failed(errorMessage(it)) }
                         )
                         return@launch
                     }
@@ -136,17 +140,26 @@ class ConnectorsViewModel @Inject constructor(
         _deviceAuth.value = DeviceAuthUi.Idle
     }
 
-    fun setEnabled(name: String, enabled: Boolean, scope: McpScope) =
-        viewModelScope.launch(Dispatchers.IO) { installer.setEnabled(name, enabled, scope) }
+    fun setEnabled(name: String, enabled: Boolean, scope: McpScope) = connect {
+        installer.setEnabled(name, enabled, scope)
+    }
 
-    fun remove(name: String) = viewModelScope.launch(Dispatchers.IO) { installer.remove(name) }
+    fun remove(name: String) = connect { installer.remove(name) }
 
-    /** 接入类动作的统一收口：失败把原因留在 [error] 上，由界面提示，不再静默吞掉异常。 */
     private fun connect(block: suspend () -> Unit) {
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching { block() }
-                .onSuccess { _error.value = null }
-                .onFailure { _error.value = it.message ?: it::class.java.simpleName }
-        }
+        viewModelScope.launch { perform(block) }
+    }
+
+    private suspend fun <T> perform(block: suspend () -> T): T? = try {
+        withContext(Dispatchers.IO) { block() }.also { _error.value = null }
+    } catch (e: Exception) {
+        _error.value = errorMessage(e)
+        null
+    }
+
+    private fun errorMessage(error: Throwable): String = when (error) {
+        is CancellationException -> throw error
+        is ConnectorInstaller.ConfigWriteFailed -> context.getString(R.string.file_save_failed_toast)
+        else -> error.message ?: error::class.java.simpleName
     }
 }

@@ -103,6 +103,7 @@ class McpManager @Inject constructor(
     /** 单个工作区的连接与状态。 */
     private class WorkspaceRuntime(val path: String) {
         val clients = mutableMapOf<String, McpClient>()
+        val configs = mutableMapOf<String, McpServerConfig>()
         var statuses: List<McpServerStatus> = emptyList()
 
         /** 每个 server 最后一次被调用的时间：空闲回收按它判定，工作区切换不重置。 */
@@ -169,6 +170,9 @@ class McpManager @Inject constructor(
                 reload()
             }
         }
+        scope.launch {
+            configRepository.pluginServerChanges.collect { refreshPluginServers() }
+        }
         // 空闲回收：非活动工作区放久了就拆连接（保活的 server 除外），避免每个工作区都常驻一批进程。
         scope.launch {
             while (true) {
@@ -199,7 +203,7 @@ class McpManager @Inject constructor(
         }
     }
 
-    private suspend fun onActiveWorkspaceChanged(path: String) = reloadMutex.withLock {
+    internal suspend fun onActiveWorkspaceChanged(path: String) = reloadMutex.withLock {
         if (path.isBlank() || path == activeWorkspace) return@withLock
         FileLogger.i(TAG, "活动工作区切换为 $path，切换 MCP 工具表")
         activeWorkspace = path
@@ -261,6 +265,19 @@ class McpManager @Inject constructor(
         }
     }
 
+    // 插件跨工作区生效，但同名的手写配置可能各不相同。锁内重新取最新值，避免排队期间的旧快照复活已卸载的服务。
+    internal suspend fun refreshPluginServers() = reloadMutex.withLock {
+        val paths = synchronized(runtimes) { runtimes.keys.toList() }
+        for (path in paths) {
+            val next = configRepository.getEffectiveServersFor(path).associateBy { it.name }
+            val previous = synchronized(runtimes) { runtimes.getValue(path).configs.toMap() }
+            for (name in previous.keys - next.keys) removeServerLocked(path, name)
+            for ((name, cfg) in next) {
+                if (previous[name] != cfg) replaceServerLocked(path, cfg)
+            }
+        }
+    }
+
     /** 加载指定工作区的全部 server（先拆该工作区旧连接）。调用方必须已持锁。 */
     private suspend fun loadWorkspaceLocked(path: String) {
         val servers = configRepository.getEffectiveServersFor(path)
@@ -270,7 +287,10 @@ class McpManager @Inject constructor(
             synchronized(runtimes) {
                 runtimes.getOrPut(path) { WorkspaceRuntime(path) }.statuses = emptyList()
             }
-            if (path == activeWorkspace) _statuses.value = emptyList()
+            if (path == activeWorkspace) {
+                _statuses.value = emptyList()
+                registerToolsLocked(path)
+            }
             return
         }
         val initialStatuses = servers.map { cfg ->
@@ -280,7 +300,9 @@ class McpManager @Inject constructor(
             )
         }
         synchronized(runtimes) {
-            runtimes.getOrPut(path) { WorkspaceRuntime(path) }.statuses = initialStatuses
+            val runtime = runtimes.getOrPut(path) { WorkspaceRuntime(path) }
+            runtime.statuses = initialStatuses
+            servers.associateByTo(runtime.configs) { it.name }
         }
         if (path == activeWorkspace) _statuses.value = initialStatuses
 
@@ -323,8 +345,10 @@ class McpManager @Inject constructor(
             // 先挂新的（同名直接覆盖），最后再摘多余的：共用的 server（全局）在切换过程中不会消失，
             // 否则每切一次会话，工具表里那些两份工作区都有的工具都会短暂空窗。
             snapshot.forEach { (serverName, tools) ->
+                val names = tools.map { it.name }
                 tools.forEach { toolRegistry.register(it.name, it) }
-                registeredToolNames[serverName] = tools.map { it.name }
+                (registeredToolNames[serverName].orEmpty() - names.toSet()).forEach(toolRegistry::unregister)
+                registeredToolNames[serverName] = names
                 registeredToolOwner[serverName] = path
                 wanted += serverName
             }
@@ -438,9 +462,7 @@ class McpManager @Inject constructor(
                 // 重连成功时先清同名旧工具再注册新的：旧连接被 close 后，注册表里那些
                 // McpTool 还指着已关闭的 transport，调用时就会报「transport 已关闭」。
                 synchronized(registeredToolNames) {
-                    if (registeredToolOwner[cfg.name] == workspacePath) {
-                        registeredToolNames.remove(cfg.name)?.forEach { toolRegistry.unregister(it) }
-                    }
+                    registeredToolNames.remove(cfg.name)?.forEach { toolRegistry.unregister(it) }
                     enabledTools.forEach { toolRegistry.register(it.name, it) }
                     registeredToolNames[cfg.name] = enabledTools.map { it.name }
                     registeredToolOwner[cfg.name] = workspacePath
@@ -497,13 +519,20 @@ class McpManager @Inject constructor(
         val path = workspacePath.ifBlank { activeWorkspace }.ifBlank { return@withLock false }
         val cfg = configRepository.getEffectiveServersFor(path).firstOrNull { it.name == name }
             ?: return@withLock false
-        withContext(Dispatchers.IO) { teardownServerLocked(path, name) }
-        if (!cfg.enabled) {
-            updateStatus(path, McpServerStatus(name, McpServerStatus.State.DISABLED))
-            return@withLock true
-        }
-        reconnectOne(cfg, path)
+        replaceServerLocked(path, cfg)
         true
+    }
+
+    private suspend fun replaceServerLocked(path: String, cfg: McpServerConfig) {
+        withContext(Dispatchers.IO) { teardownServerLocked(path, cfg.name) }
+        if (cfg.enabled) {
+            reconnectOne(cfg, path)
+        } else {
+            synchronized(runtimes) {
+                runtimes.getOrPut(path) { WorkspaceRuntime(path) }.configs[cfg.name] = cfg
+            }
+            updateStatus(path, McpServerStatus(cfg.name, McpServerStatus.State.DISABLED))
+        }
     }
 
     /** 仅重连活动工作区里未连接的 server（新会话兜底）。 */
@@ -524,6 +553,9 @@ class McpManager @Inject constructor(
     }
 
     private suspend fun reconnectOne(cfg: McpServerConfig, workspacePath: String) {
+        synchronized(runtimes) {
+            runtimes.getOrPut(workspacePath) { WorkspaceRuntime(workspacePath) }.configs[cfg.name] = cfg
+        }
         updateStatus(workspacePath, McpServerStatus(cfg.name, McpServerStatus.State.CONNECTING))
         val result = withContext(Dispatchers.IO) { connectOne(cfg, workspacePath) }
         updateStatus(workspacePath, result)
@@ -549,14 +581,6 @@ class McpManager @Inject constructor(
         return profiles.firstOrNull { it.id == id } ?: ContainerProfile.BUILTIN_ALPINE
     }
 
-    /** 默认容器：设置的 id 且为本地 PRoot 模式；找不到/被删/是远程则回退内置 Alpine。 */
-    private suspend fun resolveDefaultContainerProfile(): ContainerProfile {
-        val id = containerSettingsRepository.defaultContainerIdFlow.first()
-        val profiles = containerSettingsRepository.customProfilesFlow.first()
-        return profiles.firstOrNull { it.id == id && it.mode == ExecutionMode.LOCAL_PROOT }
-            ?: ContainerProfile.BUILTIN_ALPINE
-    }
-
     /**
      * 容器相关配置变化后重建所有工作区的 stdio server（HTTP 不依赖容器，不动）。
      * 旧进程钉在旧容器的 rootfs 上，必须 teardown 后才能用新容器拉起；单个 server 失败不影响其它。
@@ -577,9 +601,19 @@ class McpManager @Inject constructor(
     /** 删除 server 时仅断开活动工作区里该 server 的连接并反注册其工具。 */
     suspend fun removeServer(name: String) = reloadMutex.withLock {
         val path = activeWorkspace.ifBlank { return@withLock }
+        removeServerLocked(path, name)
+    }
+
+    private suspend fun removeServerLocked(path: String, name: String) {
         withContext(Dispatchers.IO) { teardownServerLocked(path, name) }
+        val key = retryKey(path, name)
+        reconnectAttempts.remove(key)
+        synchronized(slowRetries) { slowRetries.remove(key) }?.cancel()
         val updated = synchronized(runtimes) {
             val runtime = runtimes[path]
+            runtime?.configs?.remove(name)
+            runtime?.lastUsed?.remove(name)
+            runtime?.keepAliveNames?.remove(name)
             runtime?.disabledToolsByServer?.remove(name)
             runtime?.statuses = runtime.statuses.filterNot { it.name == name }
             runtime?.statuses.orEmpty()
@@ -623,6 +657,7 @@ class McpManager @Inject constructor(
             val runtime = runtimes[path] ?: return@synchronized emptyList()
             val snapshot = runtime.clients.values.toList()
             runtime.clients.clear()
+            runtime.configs.clear()
             runtime.disabledToolsByServer.clear()
             runtime.statuses = emptyList()
             snapshot
@@ -735,10 +770,9 @@ class McpManager @Inject constructor(
         val delayMs = RECONNECT_DELAYS_MS[(attempt - 1).coerceAtMost(RECONNECT_DELAYS_MS.lastIndex)]
         scope.launch {
             delay(delayMs)
-            val cfg = configRepository.getEffectiveServersFor(workspacePath)
-                .firstOrNull { it.name == serverName } ?: return@launch
-            if (!cfg.enabled) return@launch
             reloadMutex.withLock {
+                val cfg = configRepository.getEffectiveServersFor(workspacePath)
+                    .firstOrNull { it.name == serverName && it.enabled } ?: return@launch
                 val alive = synchronized(runtimes) {
                     runtimes[workspacePath]?.clients?.get(serverName)?.isAlive == true
                 }
@@ -767,10 +801,9 @@ class McpManager @Inject constructor(
         val job = scope.launch {
             delay(SLOW_RETRY_MS)
             synchronized(slowRetries) { slowRetries.remove(key) }
-            val cfg = configRepository.getEffectiveServersFor(workspacePath)
-                .firstOrNull { it.name == serverName } ?: return@launch
-            if (!cfg.enabled) return@launch
             reloadMutex.withLock {
+                val cfg = configRepository.getEffectiveServersFor(workspacePath)
+                    .firstOrNull { it.name == serverName && it.enabled } ?: return@launch
                 val alive = synchronized(runtimes) {
                     runtimes[workspacePath]?.clients?.get(serverName)?.isAlive == true
                 }

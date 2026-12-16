@@ -1,16 +1,25 @@
 package com.aharou.feature.agent.domain.mcp
 
+import com.aharou.feature.plugin.domain.PluginManager
+import dagger.Lazy
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
-/**
- * 旧版插件（`manifest.json` + `mcpEntry`）派生的 MCP server 已随插件系统重做下线：
- * 新版插件在 `plugin.json` 里声明 mcp 配置文件，由插件运行时解析后直接注册进 [McpManager]。
- *
- * 保留本类是让 [McpConfigRepository] 的可选合并入口不必改构造；恒返回空列表。
- */
 @Singleton
-class McpPluginServers @Inject constructor() {
+class McpPluginServers @Inject constructor(
+    private val pluginManager: Lazy<PluginManager>
+) {
+    suspend fun servers(): List<McpServerConfig> = withContext(Dispatchers.IO) {
+        pluginManager.get().activeMcpServers().map { it.config }.distinctBy { it.name }
+    }
 
-    suspend fun servers(): List<McpServerConfig> = emptyList()
+    // 首次快照也要参与比对，避免工作区先加载、订阅建立前恰好停用插件时漏掉注销。
+    val changes: Flow<List<McpServerConfig>> = flow {
+        pluginManager.get().plugins.collect { emit(servers()) }
+    }.distinctUntilChanged()
 }

@@ -26,7 +26,9 @@ import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -35,7 +37,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 免手通话的回合编排：听 → 想 → 说 → 再听，直到挂断。
@@ -111,6 +115,10 @@ internal class VoiceCallSession @Inject constructor(
 
     private var asrSession: StreamingAsrEngine.AsrSession? = null
     private var wakeSession: WakeWordEngine.WakeSession? = null
+    private var pendingListen: State? = null
+    private var listenRequest = 0L
+    private var recordingGeneration = 0L
+    private var startJob: Job? = null
     private var ongoingTurn: Job? = null
     private var ackJob: Job? = null
     private var listenTimeoutJob: Job? = null
@@ -182,14 +190,14 @@ internal class VoiceCallSession @Inject constructor(
      * 工作区为空（还没开过工作区）时直接失败——容器挂载点都没定，跑了也没地方落。
      */
     fun start(workspacePath: String, wakeMode: Boolean = false) {
-        if (_state.value != State.Idle) return
+        if (_state.value != State.Idle || startJob?.isActive == true) return
         this.wakeMode = wakeMode
         connectTonePlayed = false
         bargeIn = BargeInDetector()
         fillersWarmed = false
         turnInterrupted = false
         _error.value = null
-        scope.launch {
+        startJob = scope.launch {
             val path = workspacePath.ifBlank { agentTurnRunner.currentWorkspacePath() }
             if (path.isBlank()) {
                 _error.value = "NO_WORKSPACE"
@@ -197,11 +205,14 @@ internal class VoiceCallSession @Inject constructor(
                 return@launch
             }
             setState(State.Preparing, "start(): 建会话")
-            sessionId = runCatching { agentTurnRunner.ensureSession(path) }
+            val session = runCatching { agentTurnRunner.ensureSession(path) }
                 .getOrElse {
+                    if (!isActive) return@launch
                     FileLogger.e(TAG, "取通话会话失败", it)
                     ""
                 }
+            if (!isActive) return@launch
+            sessionId = session
             if (sessionId.isBlank()) {
                 _error.value = "NO_SESSION"
                 setState(State.Idle, "会话创建失败")
@@ -228,7 +239,7 @@ internal class VoiceCallSession @Inject constructor(
                         FileLogger.i(TAG, "离线识别器预热完成")
                     }.onFailure { FileLogger.w(TAG, "离线识别器预热失败", it) }
                 }
-                beginWakeListening()
+                beginListening(wake = true)
             } else {
                 // 先响一下再接：秒接像那头根本没人
                 soundEffects.play(VoiceSoundEffects.Effect.RING)
@@ -253,19 +264,45 @@ internal class VoiceCallSession @Inject constructor(
      * 取消静音时只有正在聆听才重新开；在说的时候等这一轮结束会自然恢复。
      */
     fun setMuted(on: Boolean) {
-        if (_muted.value == on) return
-        _muted.value = on
-        if (on) {
-            listenTimeoutJob?.cancel()
-            listenTimeoutJob = null
-            stopRecording()
-            releaseAsr()
-            synchronized(audioLock) { _liveText.value = "" }
-        } else if (_state.value == State.Listening || _state.value == State.WakeListening) {
-            scope.launch {
-                if (_state.value == State.WakeListening) beginWakeListening() else beginListening()
+        synchronized(audioLock) {
+            if (_muted.value == on) return
+            _muted.value = on
+            if (on) {
+                pendingListen?.let { setState(it, "静音，暂停启动监听") }
+                clearListening()
+            } else {
+                val target = _state.value
+                if (target != State.Listening && target != State.WakeListening) return
+                queueListening(target)
             }
         }
+        // stop 会等录音线程退出，不能拿着回调也需要的 audioLock 等它。
+        if (on) stopRecording()
+    }
+
+    private fun clearListening() {
+        listenRequest++
+        recordingGeneration++
+        pendingListen = null
+        ackJob?.cancel()
+        ackJob = null
+        listenTimeoutJob?.cancel()
+        listenTimeoutJob = null
+        if (_state.value != State.Speaking) {
+            silenceJob?.cancel()
+            silenceJob = null
+        }
+        releaseAsr()
+        wakeSession?.release()
+        wakeSession = null
+        clearPreRoll()
+        clearUtterance()
+        clearBargeBuffer()
+        synchronized(wakeAudioLock) {
+            wakeAudio.clear()
+            wakeAudioSamples = 0
+        }
+        _liveText.value = ""
     }
 
     /**
@@ -277,12 +314,17 @@ internal class VoiceCallSession @Inject constructor(
             synchronized(audioLock) {
                 ongoingTurn?.cancel()
                 ongoingTurn = null
+                ackJob?.cancel()
+                listenTimeoutJob?.cancel()
+                releaseAsr()
+                clearUtterance()
+                clearPreRoll()
                 _liveText.value = ""
+                queueListening(State.WakeListening)
             }
             playback.stop()
             _error.value = null
             soundEffects.play(VoiceSoundEffects.Effect.HANGUP)
-            scope.launch { beginWakeListening() }
             return
         }
         stop()
@@ -299,26 +341,18 @@ internal class VoiceCallSession @Inject constructor(
         FileLogger.i(TAG, "teardown：停录音/播报/识别（stopSpeech=$stopSpeech）")
         connectTonePlayed = false
         synchronized(audioLock) {
+            startJob?.cancel()
+            startJob = null
             ongoingTurn?.cancel()
             ongoingTurn = null
-            ackJob?.cancel()
-            ackJob = null
-            listenTimeoutJob?.cancel()
-            listenTimeoutJob = null
             silenceJob?.cancel()
             silenceJob = null
-            stopRecording()
-            asrSession?.release()
-            asrSession = null
-            wakeSession?.release()
-            wakeSession = null
-            clearPreRoll()
-            clearUtterance()
-            _liveText.value = ""
+            clearListening()
             setState(State.Idle, "teardown 收尾")
+            _muted.value = false
         }
+        stopRecording()
         if (stopSpeech) playback.stop()
-        _muted.value = false
         audioSession.exitCommunicationMode()
     }
 
@@ -333,7 +367,7 @@ internal class VoiceCallSession @Inject constructor(
         playback.stop()
         ongoingTurn?.cancel()
         ongoingTurn = null
-        scope.launch { beginListening() }
+        queueListening(State.Listening)
     }
 
     /**
@@ -395,9 +429,10 @@ internal class VoiceCallSession @Inject constructor(
      * 手动开始一次聆听（唤醒常驻时点麦克风按钮走这里），语义等同喊了一声唤醒词。
      * 只在正听唤醒词时生效；通话模式下的点按由调用方走挂断。
      */
-    fun triggerListen() {
-        if (_state.value != State.WakeListening) return
-        onWakeDetected()
+    fun triggerListen() = synchronized(audioLock) {
+        if (_state.value != State.WakeListening) return@synchronized
+        // 待命时通话界面已隐藏，手动点按可以找回取消静音按钮，不能替用户开麦。
+        if (_muted.value) setState(State.Listening, "静音，手动进入通话") else onWakeDetected()
     }
 
     /** 整场通话只响一次「接通」音，由首次进入聆听时触发。 */
@@ -407,133 +442,111 @@ internal class VoiceCallSession @Inject constructor(
         soundEffects.play(VoiceSoundEffects.Effect.CONNECT)
     }
 
-    /**
-     * 从识别切回唤醒监听：同样不重启录音，只把消费者换回 KWS。
-     * 必须先把识别结果丢掉（[asrSession] 释放），否则 KWS 会收到被 ASR 消费过的同一批 PCM。
-     */
-    private suspend fun beginWakeListening() {
-        val kwsReady = if (!modelManager.isReady(VoiceModels.KWS_ZH)) {
-            runCatching { modelManager.ensureModel(VoiceModels.KWS_ZH, allowDownload = false) {} }.isSuccess
-        } else {
-            true
+    // 在投递到主线程前就登记目标，静音、挂断或再次切换才能作废尚未执行的回调。
+    private fun queueListening(target: State, acknowledge: Boolean = false) {
+        synchronized(audioLock) {
+            if (_state.value == State.Idle) return
+            if (_muted.value) return setState(target, "静音，等待恢复监听")
+            pendingListen = target
+            val request = ++listenRequest
+            scope.launch { beginListening(target == State.WakeListening, acknowledge, request) }
         }
-        if (!kwsReady) {
-            fail("WAKE_MODEL_UNAVAILABLE")
-            return
-        }
-        val session = wakeEngine.startSession(
-            modelManager.modelDir(VoiceModels.KWS_ZH),
-            VoiceWakeWord.KEYWORDS,
-        )
-        if (session == null) {
-            fail("WAKE_INIT_FAILED")
-            return
-        }
-        val alreadyRecording = synchronized(audioLock) {
-            // 先切状态、再换 session，全部在同一把锁里：回调线程要么看到旧状态配旧 session，
-            // 要么看到新状态配新 session，不会撞上「已 release 的 session 还在被 feed」。
-            asrSession?.let {
-                it.release()
-                asrSession = null
-            }
-            wakeSession = session
-            clearPreRoll()
-            clearUtterance()
-            _liveText.value = ""
-            val wasRecording = recorder.isRecording
-            if (wasRecording) setState(State.WakeListening, "唤醒监听：复用已在跑的录音")
-            wasRecording
-        }
-        if (!alreadyRecording) {
-            when (recorder.start(::onPcmChunk, forCall = true)) {
-                RecordStartResult.Started -> synchronized(audioLock) { setState(State.WakeListening, "唤醒监听：新开录音") }
-                RecordStartResult.NoPermission -> fail("MIC_PERMISSION")
-                RecordStartResult.Failed -> fail("RECORD_FAILED")
-            }
-        }
-        if (_state.value == State.WakeListening) playConnectToneOnce()
     }
 
-    private suspend fun beginListening() {
-        clearBargeBuffer()
-        warmFillersOnce()
-        if (!modelManager.isReady(VoiceModels.ASR_ZH)) {
-            val ok = runCatching { modelManager.ensureModel(VoiceModels.ASR_ZH, allowDownload = false) {} }.isSuccess
-            if (!ok) {
-                fail("MODEL_UNAVAILABLE")
+    private suspend fun beginListening(wake: Boolean = false, acknowledge: Boolean = false, queued: Long? = null) {
+        val target = if (wake) State.WakeListening else State.Listening
+        val owner = currentCoroutineContext()
+        val request = synchronized(audioLock) {
+            if (!owner.isActive || _state.value == State.Idle) return
+            if (queued != null && queued != listenRequest) return
+            if (_muted.value) {
+                // 记下解除静音后要回到哪，不能卡在响铃、思考或播报态。
+                setState(target, "静音，等待恢复监听")
+                return
+            }
+            if (queued == null && pendingListen == target) return
+            pendingListen = target
+            queued ?: ++listenRequest
+        }
+        fun stale() = request != listenRequest || _muted.value || !owner.isActive
+        if (!wake) warmFillersOnce()
+        val model = if (wake) VoiceModels.KWS_ZH else VoiceModels.ASR_ZH
+        val ready = modelManager.isReady(model) ||
+            runCatching { modelManager.ensureModel(model, allowDownload = false) }.isSuccess
+        synchronized(audioLock) {
+            if (stale()) return
+            // 同类引擎的锁由上一个 session 持有，重复进入不能再申请一次。
+            if (if (wake) wakeSession != null else asrSession != null) {
+                pendingListen = null
                 return
             }
         }
-        // 先把识别会话建好再开录音，否则开头几个 PCM 块会丢
-        val session = asrEngine.startSession(modelManager.modelDir(VoiceModels.ASR_ZH))
-        if (session == null) {
-            fail("ASR_INIT_FAILED")
-            return
-        }
-        val alreadyRecording = synchronized(audioLock) {
-            // 先切状态、再换 session（理由同 beginWakeListening）
-            wakeSession?.let {
-                it.release()
-                wakeSession = null
+        if (!ready) return fail(if (wake) "WAKE_MODEL_UNAVAILABLE" else "MODEL_UNAVAILABLE")
+        // 引擎分配后持有互斥锁，取消不能让返回值在切回主线程时丢失。
+        val dir = modelManager.modelDir(model)
+        val kws = if (wake) withContext(NonCancellable) {
+            wakeEngine.startSession(dir, VoiceWakeWord.KEYWORDS)
+        } else null
+        val asr = if (!wake) withContext(NonCancellable) { asrEngine.startSession(dir) } else null
+        val failure = synchronized(audioLock) {
+            if (stale()) {
+                kws?.release()
+                asr?.release()
+                return
             }
-            asrSession = session
-            _liveText.value = ""
+            pendingListen = null
+            if (kws == null && asr == null) {
+                return@synchronized if (wake) "WAKE_INIT_FAILED" else "ASR_INIT_FAILED"
+            }
+            asrSession?.release()
+            wakeSession?.release()
+            asrSession = asr
+            wakeSession = kws
+            clearBargeBuffer()
             clearUtterance()
-            val wasRecording = recorder.isRecording
-            if (wasRecording) setState(State.Listening, "识别：复用已在跑的录音")
-            wasRecording
-        }
-        if (!alreadyRecording) {
-            when (recorder.start(::onPcmChunk, forCall = true)) {
-                RecordStartResult.Started -> synchronized(audioLock) { setState(State.Listening, "识别：新开录音") }
-                RecordStartResult.NoPermission -> fail("MIC_PERMISSION")
-                RecordStartResult.Failed -> fail("RECORD_FAILED")
+            _liveText.value = ""
+            if (!recorder.isRecording) {
+                val generation = ++recordingGeneration
+                when (recorder.start({ onPcmChunk(it, generation) }, forCall = true)) {
+                    RecordStartResult.Started -> Unit
+                    RecordStartResult.NoPermission -> return@synchronized "MIC_PERMISSION"
+                    RecordStartResult.Failed -> return@synchronized "RECORD_FAILED"
+                }
             }
-        }
-        if (_state.value == State.Listening) playConnectToneOnce()
-        // 补喂唤醒词之后、识别引擎启动之前那段音频。
-        // 必须和音频回调一样拿锁：录音线程没停（这就是不回退录音的代价），
-        // 不拿锁两边会同时 feed 同一个 native stream/recognizer，直接 abort
-        // （实测 std::length_error: vector，栈在 OnlineRecognizer.getResult）。
-        if (preRoll.isNotEmpty()) {
-            val blocks = synchronized(audioLock) {
-                val b = preRoll.toList()
-                clearPreRoll()
-                b
-            }
-            synchronized(audioLock) {
-                // 回溯缓存也要进整句缓冲：唤醒词尾与指令开头都在这一小段里
-                blocks.forEach {
-                    session.feed(it)
+            setState(target, "录音就绪")
+            playConnectToneOnce()
+            if (asr != null) {
+                // 唤醒词尾与指令开头都在回溯缓存里，补喂和新 PCM 必须按顺序进入同一个会话。
+                preRoll.forEach {
+                    asr.feed(it)
                     rememberUtterance(it)
                 }
-                val live = session.text
-                if (live.isNotBlank()) _liveText.value = live
+                _liveText.value = asr.text
+                scheduleListenTimeout()
+                scheduleSilenceProbe()
+                if (acknowledge) scheduleWakeAck()
             }
+            clearPreRoll()
+            null
         }
-        scheduleListenTimeout()
-        scheduleSilenceProbe()
+        if (failure != null) fail(failure)
     }
 
     /** 唤醒词命中：只换识别引擎，录音不中断。 */
     private fun onWakeDetected() {
-        if (_state.value != State.WakeListening) return
+        if (_muted.value || _state.value != State.WakeListening || pendingListen != null) return
         FileLogger.i(TAG, "唤醒词命中")
         soundEffects.play(VoiceSoundEffects.Effect.WAKE)
         onWakeDetected?.invoke()
         // 注意：这里不能 release 掉 wakeSession——beginListening 会在锁里接手，
         // 顺手把 KWS session 释放掉。在这里释放会和音频回调撞车（见 audioLock 注释）。
-        scope.launch {
-            beginListening()
-            // 连说时（「小染小染，帮我打开抖音」）识别很快就出字，就不该再插一句应答；
-            // 隔一会儿还没听到内容，才说明只是叫了一声，回一句「我在」等着。
-            scheduleWakeAck()
-        }
+        queueListening(State.Listening, acknowledge = true)
     }
 
     /** 录音线程回调：按当前状态分流——唤醒态喂 KWS，识别态喂 ASR。 */
-    private fun onPcmChunk(samples: FloatArray) {
+    private fun onPcmChunk(samples: FloatArray, generation: Long) {
         synchronized(audioLock) {
+            if (_muted.value || generation != recordingGeneration) return
             when (_state.value) {
             State.WakeListening -> {
                 rememberPreRoll(samples)
@@ -579,7 +592,7 @@ internal class VoiceCallSession @Inject constructor(
 
                 State.Thinking, State.Speaking -> {
                     // 出声期间照常收音，但只做打断检测，绝不喂识别
-                    if (_muted.value || turnInterrupted) return
+                    if (turnInterrupted) return
                     if (SystemClock.elapsedRealtime() - turnStartedAt < BARGE_IN_GRACE_MS) return
                     rememberBargeBuffer(samples)
                     if (bargeIn.feed(samples, expectEcho = playback.isSpeaking.value)) onBargeIn()
@@ -654,7 +667,7 @@ internal class VoiceCallSession @Inject constructor(
             awaitSpeechDone()
             FileLogger.i(TAG, "timing stage=turn_done ms=${SystemClock.elapsedRealtime() - turnStart}")
             if (_state.value == State.Idle) return@launch
-            if (wakeMode) beginWakeListening() else beginListening()
+            beginListening(wake = wakeMode)
         }
     }
 
@@ -823,11 +836,11 @@ internal class VoiceCallSession @Inject constructor(
         if (!wakeMode) return
         listenTimeoutJob = scope.launch {
             delay(LISTEN_TIMEOUT_MS)
-            if (_state.value == State.Listening && _liveText.value.isBlank()) {
+            if (!_muted.value && _state.value == State.Listening && _liveText.value.isBlank()) {
                 FileLogger.i(TAG, "聆听超时，没听到人说话")
                 stopRecording()
                 releaseAsr()
-                beginWakeListening()
+                beginListening(wake = true)
             }
         }
     }
@@ -864,7 +877,7 @@ internal class VoiceCallSession @Inject constructor(
         ackJob?.cancel()
         ackJob = scope.launch {
             delay(WAKE_ACK_DELAY_MS)
-            if (_state.value == State.Listening && _liveText.value.isBlank()) speakWakeAck()
+            if (!_muted.value && _state.value == State.Listening && _liveText.value.isBlank()) speakWakeAck()
         }
     }
 
@@ -875,7 +888,7 @@ internal class VoiceCallSession @Inject constructor(
         stopRecording()
         releaseAsr()
         playback.enqueue(context.getString(R.string.voice_wake_ack), interrupt = true)
-        scope.launch {
+        ongoingTurn = scope.launch {
             awaitSpeechDone()
             if (_state.value == State.Idle) return@launch
             // 应答完继续收音（而不是回听唤醒词）：用户接下来那句就是指令
