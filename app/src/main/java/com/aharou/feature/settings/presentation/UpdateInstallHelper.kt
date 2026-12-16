@@ -13,7 +13,14 @@ internal class UpdateInstallHelper(private val state: MutableStateFlow<UpdateDow
         return request.takeIf { silent }
     }
 
-    suspend fun install(request: UpdateDownloadUiState.Ready, execute: suspend () -> Boolean) {
+    fun beginSilent(request: UpdateDownloadUiState.Ready): Boolean =
+        request.installError == null && state.compareAndSet(request, UpdateDownloadUiState.Installing(request, true))
+
+    suspend fun install(
+        request: UpdateDownloadUiState.Ready,
+        failureCode: () -> String? = { null },
+        execute: suspend () -> Boolean
+    ) {
         val expected = UpdateDownloadUiState.Installing(request, true)
         if (state.value != expected) return
         val succeeded = try {
@@ -24,7 +31,7 @@ internal class UpdateInstallHelper(private val state: MutableStateFlow<UpdateDow
         } catch (_: Exception) {
             false
         }
-        if (!succeeded) state.compareAndSet(expected, request)
+        if (!succeeded) state.compareAndSet(expected, request.copy(installError = failureCode(), autoPending = false))
     }
 
     fun claim(request: UpdateDownloadUiState.Ready): String? =
@@ -32,10 +39,10 @@ internal class UpdateInstallHelper(private val state: MutableStateFlow<UpdateDow
 
     fun returned() {
         val installing = state.value as? UpdateDownloadUiState.Installing ?: return
-        if (!installing.silent) state.compareAndSet(installing, installing.request)
+        if (!installing.silent) state.compareAndSet(installing, installing.request.copy(autoPending = false))
     }
 
     fun failed(request: UpdateDownloadUiState.Ready) {
-        state.compareAndSet(UpdateDownloadUiState.Installing(request, false), request)
+        state.compareAndSet(UpdateDownloadUiState.Installing(request, false), request.copy(autoPending = false))
     }
 }

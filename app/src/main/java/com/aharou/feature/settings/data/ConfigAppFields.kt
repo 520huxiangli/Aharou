@@ -202,7 +202,7 @@ class ConfigAppFields @Inject constructor(
             ClosureField(
                 path = "app.auto_check_update",
                 displayName = "自动检查更新",
-                description = "启动时自动检查有没有新版本。默认开启。",
+                description = "启动或回到前台时自动检查，成功后间隔两小时，失败后五分钟可重试。默认开启。",
                 valueSchema = ConfigSchema.Bool,
                 revertable = true,
                 reader = { ConfigValue.Bool(updateCheckSettings.autoCheckEnabled) },
@@ -233,7 +233,7 @@ class ConfigAppFields @Inject constructor(
             ClosureField(
                 path = "app.auto_download_update",
                 displayName = "自动下载更新包",
-                description = "检测到新版本后在后台自动下好，用户只需点一下安装。默认开启。",
+                description = "发现新版后自动下载，不依赖弹窗。关闭自动安装时由用户点安装。默认开启。",
                 valueSchema = ConfigSchema.Bool,
                 revertable = true,
                 reader = { ConfigValue.Bool(updateCheckSettings.autoDownloadEnabled) },
@@ -248,7 +248,7 @@ class ConfigAppFields @Inject constructor(
             ClosureField(
                 path = "app.auto_install_update",
                 displayName = "自动安装更新",
-                description = "更新包下载完就自动静默安装（需 Shizuku 授权）。覆盖安装会重启 App，且无法回退到旧版。默认关闭。",
+                description = "下载完成并等待任务空闲后，使用已授权的 root 或 Shizuku 安装。覆盖安装会重启 App，失败可手动安装。默认关闭。",
                 valueSchema = ConfigSchema.Bool,
                 revertable = true,
                 reader = { ConfigValue.Bool(updateCheckSettings.autoInstallEnabled) },

@@ -57,12 +57,8 @@ import com.aharou.feature.agent.domain.tool.ToolRegistry
 import com.aharou.feature.settings.data.remote.ModelApiService
 import com.aharou.feature.settings.data.remote.ModelMetadataService
 import com.aharou.feature.settings.data.remote.ModelTestResult
-import com.aharou.feature.agent.domain.shell.HostShellManager
-import com.aharou.feature.settings.data.remote.UpdateApkDownloader
-import com.aharou.feature.settings.data.remote.UpdateCheckResult
-import com.aharou.feature.settings.data.remote.UpdateCheckService
-import com.aharou.feature.settings.data.remote.UpdateDownloadSource
 import com.aharou.feature.settings.data.repository.UpdateCheckSettingsRepository
+import com.aharou.feature.settings.data.repository.UpdatePreferences
 import com.aharou.feature.settings.data.repository.VoiceSttSettingsRepository
 import com.aharou.feature.settings.data.repository.VoiceTtsSettingsRepository
 import com.aharou.feature.settings.data.repository.VoiceWakeSettingsRepository
@@ -124,10 +120,11 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.Dispatchers
-import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
@@ -188,7 +185,10 @@ sealed interface UpdateDownloadUiState {
     ) : UpdateDownloadUiState
 
     /** 下载完成，等交给系统安装器。 */
-    data class Ready(val apkPath: String, val versionTag: String, val requestId: String) : UpdateDownloadUiState
+    data class Ready(
+        val apkPath: String, val versionTag: String, val requestId: String,
+        val installError: String? = null, val autoPending: Boolean = false
+    ) : UpdateDownloadUiState
     data class Installing(val request: Ready, val silent: Boolean) : UpdateDownloadUiState
 
     data class Failed(val message: String? = null) : UpdateDownloadUiState
@@ -260,9 +260,7 @@ class SettingsViewModel @Inject constructor(
     private val remoteSshConnection: RemoteSshConnection,
     private val remoteRepository: RemoteRepository,
     private val updateCheckSettingsRepository: UpdateCheckSettingsRepository,
-    private val updateCheckService: UpdateCheckService,
-    private val updateApkDownloader: UpdateApkDownloader,
-    private val hostShell: HostShellManager,
+    private val updates: AppUpdateController,
     private val providerDashboardRunner: ProviderDashboardRunner,
     private val terminalSettingsRepository: TerminalSettingsRepository,
     private val proxySettingsRepository: ProxySettingsRepository,
@@ -328,8 +326,6 @@ class SettingsViewModel @Inject constructor(
     fun consumeDistillResult() = memorySettings.consumeDistillResult()
 
     private companion object {
-        /** Shizuku 静默安装的超时（大包 pm install 要几十秒）。 */
-        const val SHIZUKU_INSTALL_TIMEOUT_MS = 120_000L
         const val MAX_LOG_LINES = 1200
         /** 背景透明度停止拖动后的落盘延迟。 */
         const val BACKGROUND_ALPHA_WRITE_DEBOUNCE_MS = 80L
@@ -599,26 +595,16 @@ class SettingsViewModel @Inject constructor(
     private val _logViewerState = MutableStateFlow(LogViewerUiState())
     val logViewerState: StateFlow<LogViewerUiState> = _logViewerState.asStateFlow()
 
-    private val _updateCheckState = MutableStateFlow<UpdateCheckUiState>(UpdateCheckUiState.Idle)
-    val updateCheckState: StateFlow<UpdateCheckUiState> = _updateCheckState.asStateFlow()
-
-    private val _updateDownloadState = MutableStateFlow<UpdateDownloadUiState>(UpdateDownloadUiState.Idle)
-    val updateDownloadState: StateFlow<UpdateDownloadUiState> = _updateDownloadState.asStateFlow()
-    private var updateDownloadJob: Job? = null
-    private var shizukuInstallJob: Job? = null
-    private val updateInstall = UpdateInstallHelper(_updateDownloadState)
-
-    private val _updateCheckEnabled = MutableStateFlow(updateCheckSettingsRepository.autoCheckEnabled)
-    val updateCheckEnabled: StateFlow<Boolean> = _updateCheckEnabled.asStateFlow()
-
-    private val _updateCheckChannel = MutableStateFlow(updateCheckSettingsRepository.channel)
-    val updateCheckChannel: StateFlow<UpdateChannel> = _updateCheckChannel.asStateFlow()
-
-    private val _autoDownloadEnabled = MutableStateFlow(updateCheckSettingsRepository.autoDownloadEnabled)
-    val autoDownloadEnabled: StateFlow<Boolean> = _autoDownloadEnabled.asStateFlow()
-
-    private val _autoInstallEnabled = MutableStateFlow(updateCheckSettingsRepository.autoInstallEnabled)
-    val autoInstallEnabled: StateFlow<Boolean> = _autoInstallEnabled.asStateFlow()
+    val updateCheckState = updates.checkState
+    val updateDownloadState = updates.downloadState
+    private fun <T> updatePreference(read: (UpdatePreferences) -> T) =
+        updateCheckSettingsRepository.preferences.map { read(it) }.stateIn(
+            viewModelScope, SharingStarted.Eagerly, read(updateCheckSettingsRepository.preferences.value)
+        )
+    val updateCheckEnabled = updatePreference { it.check }
+    val updateCheckChannel = updatePreference { it.channel }
+    val autoDownloadEnabled = updatePreference { it.download }
+    val autoInstallEnabled = updatePreference { it.install }
     /** 关于页只读展示：最近一次检查结果（含手动检查），初值来自持久化记录。 */
     val lastVersionCheck = updateCheckSettingsRepository.lastCheckSnapshot
 
@@ -725,9 +711,6 @@ class SettingsViewModel @Inject constructor(
 
     private val _mcpReloading = MutableStateFlow(false)
     val mcpReloading: StateFlow<Boolean> = _mcpReloading.asStateFlow()
-
-    private val _fetchState = MutableStateFlow<FetchState>(FetchState.Idle)
-    val fetchState: StateFlow<FetchState> = _fetchState.asStateFlow()
 
     private val _testResults = MutableStateFlow<Map<String, ModelTestResult>>(emptyMap())
     val testResults: StateFlow<Map<String, ModelTestResult>> = _testResults.asStateFlow()
@@ -1248,17 +1231,14 @@ class SettingsViewModel @Inject constructor(
     // ── 技能与技能市场：操作一律转到 [SkillSettingsController] ──
 
     fun refreshMarketSources() = skillController.refreshMarketSources()
-
     fun selectMarketSource(sourceId: String) = skillController.selectMarketSource(sourceId)
-
+    fun closeSkillMarket() = skillController.closeSkillMarket()
+    fun closeMarketDetail() = skillController.closeMarketDetail()
     fun refreshMarket() = skillController.refreshMarket()
-
     fun searchMarket(query: String, address: String) = skillController.searchMarket(query, address)
-
     fun loadMarketFromRepo(input: String) = skillController.loadMarketFromRepo(input)
-
     fun loadMarketSkills(force: Boolean = false) = skillController.loadMarketSkills(force)
-
+    fun setMarketScope(scope: SkillScope) = skillController.setMarketScope(scope)
     fun ensureMarketCategories() = skillController.ensureMarketCategories()
 
     fun openMarketDetail(skill: MarketSkill) = skillController.openMarketDetail(skill)
@@ -1411,214 +1391,18 @@ class SettingsViewModel @Inject constructor(
 
     // ── 检查更新 ──
 
-    /**
-     * 检查更新。手动模式（关于页点击）不受开关与每日限制；自动模式（主页启动）
-     * 需开关开启且当天未检测过，失败时静默（不弹错误窗），无论结果都记录当天已检。
-     */
-    fun checkUpdate(manual: Boolean) {
-        if (!manual) {
-            if (!updateCheckSettingsRepository.autoCheckEnabled) return
-            if (updateCheckSettingsRepository.hasCheckedToday()) return
-        }
-        if (_updateCheckState.value == UpdateCheckUiState.Checking) return
-        viewModelScope.launch {
-            // 手动检查显示「检测中」反馈；自动检查全程无感，仅检测到新版本才弹窗
-            if (manual) {
-                _updateCheckState.value = UpdateCheckUiState.Checking
-            }
-            val result = updateCheckService.checkForUpdate(
-                currentVersion = updateCheckSettingsRepository.currentVersionName(),
-                channel = updateCheckSettingsRepository.channel
-            )
-            _updateCheckState.value = when (result) {
-                is UpdateCheckResult.UpToDate -> {
-                    if (manual) UpdateCheckUiState.UpToDate else UpdateCheckUiState.Idle
-                }
-                is UpdateCheckResult.NewVersion -> {
-                    // 同一版本只自动提示一次：用户点过「稍后」后不该被反复打扰；手动检查不受此限。
-                    if (!manual && result.info.latestTag == updateCheckSettingsRepository.lastNotifiedTag) {
-                        UpdateCheckUiState.Idle
-                    } else {
-                        updateCheckSettingsRepository.lastNotifiedTag = result.info.latestTag
-                        UpdateCheckUiState.NewVersion(
-                            latestTag = result.info.latestTag,
-                            changelog = result.info.changelog,
-                            apkAssetName = result.info.apkAssetName,
-                            apkAssetSize = result.info.apkAssetSize,
-                            apkAssetDigest = result.info.apkAssetDigest
-                        )
-                    }
-                }
-                is UpdateCheckResult.Error -> {
-                    if (manual) UpdateCheckUiState.Error(result.message) else UpdateCheckUiState.Idle
-                }
-            }
-            // 自动下载：检测到新版本就提前把包下好，用户之后只需点一下「立即安装」
-            if (result is UpdateCheckResult.NewVersion && updateCheckSettingsRepository.autoDownloadEnabled) {
-                autoDownloadIfNeeded(result.info.latestTag, result.info.apkAssetDigest)
-            }
-            // 无论结果如何，都刷新 ~/.aharou/update-info.json 供 AI 读取
-            updateCheckSettingsRepository.writeUpdateInfo(
-                currentVersion = updateCheckSettingsRepository.currentVersionName(),
-                channel = updateCheckSettingsRepository.channel,
-                result = result
-            )
-            if (!manual) {
-                updateCheckSettingsRepository.markCheckedToday()
-            }
-        }
-    }
-
-    fun dismissUpdateCheck() {
-        _updateCheckState.value = UpdateCheckUiState.Idle
-        cancelDownload()
-    }
-
-    /**
-     * 应用内下载更新包：候选源依次尝试（cnb 发布仓 → 加速镜像 → GitHub 原链），
-     * 进度与当前来源写入 [updateDownloadState] 供弹窗展示。
-     */
-    fun downloadUpdate() {
-        if (_updateDownloadState.value is UpdateDownloadUiState.Installing) return
-        val state = _updateCheckState.value as? UpdateCheckUiState.NewVersion ?: return
-        if (updateDownloadJob?.isActive == true) return
-        updateDownloadJob = viewModelScope.launch {
-            _updateDownloadState.value = UpdateDownloadUiState.Resolving
-            // 资产可能在「发现新版本」那一刻还没同步到位（发布主源的资产滞后于 release）。
-            // 不能拿状态里那个 null 直接报错：那样用户退出重进、再点下载都是一样的失败。
-            // 这里现场重查一次，拿到资产就用（并回写状态，让后续点击也正常）。
-            var effective = state
-            if (effective.apkAssetName.isNullOrBlank()) {
-                val fresh = runCatching {
-                    updateCheckService.checkForUpdate(
-                        currentVersion = updateCheckSettingsRepository.currentVersionName(),
-                        channel = updateCheckSettingsRepository.channel
-                    )
-                }.getOrNull()
-                val freshInfo = (fresh as? UpdateCheckResult.NewVersion)?.info
-                if (freshInfo?.apkAssetName.isNullOrBlank()) {
-                    _updateDownloadState.value = UpdateDownloadUiState.Failed("no apk asset in release")
-                    return@launch
-                }
-                effective = UpdateCheckUiState.NewVersion(
-                    latestTag = freshInfo!!.latestTag,
-                    changelog = freshInfo.changelog,
-                    apkAssetName = freshInfo.apkAssetName,
-                    apkAssetSize = freshInfo.apkAssetSize,
-                    apkAssetDigest = freshInfo.apkAssetDigest
-                )
-                _updateCheckState.value = effective
-            }
-            val assetName = effective.apkAssetName.orEmpty()
-            val candidates = UpdateDownloadSource.candidates(effective.latestTag, assetName)
-            // 记下实际命中的候选（候选列表失败会静默换下一个源，不记就无从得知走的哪条）
-            var usedSource = ""
-            try {
-                val file = updateApkDownloader.download(
-                    candidates = candidates,
-                    fileName = assetName,
-                    expectedSize = effective.apkAssetSize,
-                    expectedSha256 = effective.apkAssetDigest,
-                    onSource = { url ->
-                        usedSource = url
-                        _updateDownloadState.value = UpdateDownloadUiState.Downloading(
-                            bytesRead = 0L,
-                            totalBytes = effective.apkAssetSize,
-                            sourceUrl = url
-                        )
-                    },
-                    onProgress = { read, total ->
-                        val source = (_updateDownloadState.value as? UpdateDownloadUiState.Downloading)?.sourceUrl.orEmpty()
-                        _updateDownloadState.value = UpdateDownloadUiState.Downloading(read, total, source)
-                    }
-                )
-                updateCheckSettingsRepository.downloadedTag = effective.latestTag
-                updateCheckSettingsRepository.downloadedPath = file.absolutePath
-                updateCheckSettingsRepository.writeDownloadRecord(effective.latestTag, usedSource, file.absolutePath)
-                FileLogger.i("UpdateDownload", "已下载 $effective.latestTag，来源=$usedSource")
-                maybeAutoInstall(file.absolutePath, effective.latestTag)
-            } catch (e: CancellationException) {
-                _updateDownloadState.value = UpdateDownloadUiState.Idle
-                throw e
-            } catch (e: Exception) {
-                FileLogger.w("UpdateDownload", "download failed: ${e.message}")
-                _updateDownloadState.value = UpdateDownloadUiState.Failed(e.message)
-            }
-        }
-    }
-
-    /** 取消进行中的下载（半成品由下载器删除）。 */
-    fun cancelDownload() {
-        if (_updateDownloadState.value is UpdateDownloadUiState.Installing) return
-        updateDownloadJob?.cancel()
-        updateDownloadJob = null
-        _updateDownloadState.value = UpdateDownloadUiState.Idle
-    }
-
-    private fun autoDownloadIfNeeded(tag: String, expectedSha256: String?) {
-        val savedPath = updateCheckSettingsRepository.downloadedPath
-        // 复用上次下好的包同样要校验：它接着就被送去安装，不能因为「上次下过」而免检。
-        if (updateCheckSettingsRepository.downloadedTag == tag && savedPath != null &&
-            File(savedPath).isFile &&
-            runCatching { updateApkDownloader.matchesDigest(File(savedPath), expectedSha256) }
-                .getOrDefault(false)
-        ) {
-            maybeAutoInstall(savedPath, tag)
-            return
-        }
-        downloadUpdate()
-    }
-
-    private fun maybeAutoInstall(path: String, tag: String) {
-        val request = updateInstall.prepare(path, tag, updateCheckSettingsRepository.autoInstallEnabled) ?: return
-        installPreparedUpdate(request)
-    }
-
-    fun claimUpdateSystemInstall(request: UpdateDownloadUiState.Ready): String? = updateInstall.claim(request)
-
-    fun reportUpdateSystemInstallFailed(request: UpdateDownloadUiState.Ready) = updateInstall.failed(request)
-
-    fun onUpdateSystemInstallerReturned() = updateInstall.returned()
-
-    fun installUpdateWithShizuku(path: String, tag: String) {
-        val request = updateInstall.prepare(path, tag, true) ?: return
-        installPreparedUpdate(request)
-    }
-
-    private fun installPreparedUpdate(request: UpdateDownloadUiState.Ready) {
-        shizukuInstallJob = viewModelScope.launch {
-            updateInstall.install(request) {
-                val result = hostShell.run("pm install -r \"${request.apkPath}\"", SHIZUKU_INSTALL_TIMEOUT_MS)
-                val ok = result.exitCode == 0 && !result.output.contains("Failure")
-                FileLogger.i("UpdateInstall", "静默安装 tag=${request.versionTag} exit=${result.exitCode} ok=$ok")
-                ok
-            }
-        }
-    }
-
-    /** 自动检查更新开关（默认开启）。 */
-    fun setUpdateCheckEnabled(enabled: Boolean) {
-        updateCheckSettingsRepository.autoCheckEnabled = enabled
-        _updateCheckEnabled.value = enabled
-    }
-
-    /** 自动下载更新包开关：检测到新版本就用国内源提前下好。 */
-    fun setAutoDownloadEnabled(enabled: Boolean) {
-        updateCheckSettingsRepository.autoDownloadEnabled = enabled
-        _autoDownloadEnabled.value = enabled
-    }
-
-    /** 下载后自动静默安装开关（需 Shizuku 授权；覆盖安装会重启 App）。 */
-    fun setAutoInstallEnabled(enabled: Boolean) {
-        updateCheckSettingsRepository.autoInstallEnabled = enabled
-        _autoInstallEnabled.value = enabled
-    }
-
-    /** 更新通道：正式版 / 测试版。 */
-    fun setUpdateCheckChannel(channel: UpdateChannel) {
-        updateCheckSettingsRepository.channel = channel
-        _updateCheckChannel.value = channel
-    }
+    fun currentAppVersion() = updateCheckSettingsRepository.currentVersionName()
+    fun checkUpdate(manual: Boolean) = updates.check(manual)
+    fun dismissUpdateCheck() = updates.dismiss()
+    fun downloadUpdate() = updates.download()
+    fun cancelDownload() = updates.cancelDownload()
+    fun claimUpdateSystemInstall(request: UpdateDownloadUiState.Ready) = updates.claim(request)
+    fun reportUpdateSystemInstallFailed(request: UpdateDownloadUiState.Ready) = updates.installer.failed(request)
+    fun onUpdateSystemInstallerReturned() = updates.installer.returned()
+    fun setUpdateCheckEnabled(enabled: Boolean) { updateCheckSettingsRepository.autoCheckEnabled = enabled }
+    fun setAutoDownloadEnabled(enabled: Boolean) { updateCheckSettingsRepository.autoDownloadEnabled = enabled }
+    fun setAutoInstallEnabled(enabled: Boolean) { updateCheckSettingsRepository.autoInstallEnabled = enabled }
+    fun setUpdateCheckChannel(channel: UpdateChannel) { updateCheckSettingsRepository.channel = channel }
 
     /**
      * 判断日志行是否属于某个 MCP server：只认 MCP 组件写下的日志（tag 以 `Mcp` 开头，
@@ -2311,22 +2095,19 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch { repository.reorderProviders(reordered) }
     }
 
-    fun fetchModels(provider: AIProviderConfig) {
-        viewModelScope.launch {
-            _fetchState.value = FetchState.Loading
-            modelApiService.fetchModels(provider)
-                .onSuccess { result ->
-                    _fetchState.value = FetchState.Success(result.models, result.debugInfo)
-                    resolveModelMetadata(provider.id, provider.type, result.models)
-                }
-                .onFailure { error ->
-                    val debug = (error as? com.aharou.feature.settings.data.remote.FetchModelsException)?.debugInfo
-                    _fetchState.value = FetchState.Error(
-                        error.message ?: context.getString(R.string.settings_models_fetch_failed),
-                        debug
-                    )
-                }
-        }
+    suspend fun fetchModels(provider: AIProviderConfig): FetchState {
+        val response = modelApiService.fetchModels(provider)
+        currentCoroutineContext().ensureActive()
+        return response.fold(
+            onSuccess = { result ->
+                resolveModelMetadata(provider.id, provider.type, result.models)
+                FetchState.Success(result.models, result.debugInfo)
+            },
+            onFailure = { error ->
+                val debug = (error as? com.aharou.feature.settings.data.remote.FetchModelsException)?.debugInfo
+                FetchState.Error(error.message ?: context.getString(R.string.settings_models_fetch_failed), debug)
+            }
+        )
     }
 
     fun resolveModelMetadata(providerId: String, type: ProviderType, modelIds: List<String>) {
@@ -2366,10 +2147,6 @@ class SettingsViewModel @Inject constructor(
                 _modelMetadata.update { it + resolved }
             }
         }
-    }
-
-    fun resetFetchState() {
-        _fetchState.value = FetchState.Idle
     }
 
     fun testModel(provider: AIProviderConfig, model: String) {

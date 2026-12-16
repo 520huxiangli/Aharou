@@ -105,11 +105,14 @@ class UpdateApkDownloader @Inject constructor(
         onSource: (String) -> Unit = {},
         onProgress: (bytesRead: Long, totalBytes: Long) -> Unit,
     ): File = withContext(Dispatchers.IO) {
-        val dest = File(downloadDir(), fileName)
+        require(fileName == File(fileName).name && fileName.endsWith(".apk", ignoreCase = true))
+        val dir = downloadDir()
+        val dest = File(dir, fileName)
+        require(dest.canonicalFile.parentFile == dir.canonicalFile)
         // 已下完的直接复用：更新弹窗会被反复打开，没必要每次重下。
         // 但复用也要过校验，否则上一次留下的坏包会被直接送去安装。
-        if (expectedSize > 0 && dest.isFile && dest.length() == expectedSize &&
-            matchesDigest(dest, expectedSha256)
+        if (dest.isFile && (expectedSize > 0 || !expectedSha256.isNullOrBlank()) &&
+            (expectedSize <= 0 || dest.length() == expectedSize) && matchesDigest(dest, expectedSha256)
         ) {
             return@withContext dest
         }

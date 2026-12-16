@@ -128,7 +128,8 @@ internal fun AboutSection(
                 trailing = {
                     Text(
                         text = when (latestVersionCheck.state) {
-                            VersionCheckState.NEW_VERSION -> "v${latestVersionCheck.latestVersion}"
+                            VersionCheckState.NEW_VERSION -> latestVersionCheck.latestVersion
+                                ?.let { "v${it.removePrefix("v")}" } ?: stringResource(R.string.about_version_not_checked)
                             VersionCheckState.UP_TO_DATE -> stringResource(R.string.about_up_to_date)
                             VersionCheckState.ERROR -> stringResource(R.string.about_check_failed)
                             VersionCheckState.NONE -> stringResource(R.string.about_version_not_checked)

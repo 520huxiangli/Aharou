@@ -28,11 +28,15 @@ data class VersionCheckSnapshot(
     val latestVersion: String? = null
 )
 
-/**
- * 「自动检查更新」偏好存储：开关、更新通道、上次检测日期统一存 SharedPreferences
- * （键值文件，非数据库）。上次检测日期不写数据库，但也不放 cacheDir——缓存目录可能被
- * 系统清理导致「每天一次」失效，持久化到 SharedPreferences 更可靠。
- */
+internal data class UpdatePreferences(
+    val check: Boolean, val download: Boolean, val install: Boolean, val channel: UpdateChannel
+)
+
+internal fun checkDue(now: Long, last: Long, retry: Boolean): Boolean {
+    val interval = if (retry) 5 * 60_000L else 2 * 60 * 60_000L
+    return last <= 0L || now < last || now - last >= interval
+}
+
 @Singleton
 class UpdateCheckSettingsRepository @Inject constructor(
     @param:ApplicationContext private val context: Context
@@ -44,6 +48,7 @@ class UpdateCheckSettingsRepository @Inject constructor(
         get() = prefs.getBoolean(KEY_ENABLED, true)
         set(value) {
             prefs.edit().putBoolean(KEY_ENABLED, value).apply()
+            _preferences.value = preferencesNow()
         }
 
     /** 更新通道，默认正式版。 */
@@ -52,7 +57,11 @@ class UpdateCheckSettingsRepository @Inject constructor(
             ?.let { runCatching { UpdateChannel.valueOf(it) }.getOrNull() }
             ?: UpdateChannel.STABLE
         set(value) {
-            prefs.edit().putString(KEY_CHANNEL, value.name).apply()
+            if (channel == value) return
+            prefs.edit().putString(KEY_CHANNEL, value.name)
+                .remove(KEY_LAST_RESULT_STATE).remove(KEY_LAST_RESULT_TAG).apply()
+            _lastCheckSnapshot.value = VersionCheckSnapshot()
+            _preferences.value = preferencesNow()
         }
 
     /** 自动下载更新包：检测到新版本就在后台下好，用户只需点一下安装。默认开启。 */
@@ -60,16 +69,18 @@ class UpdateCheckSettingsRepository @Inject constructor(
         get() = prefs.getBoolean(KEY_AUTO_DOWNLOAD, true)
         set(value) {
             prefs.edit().putBoolean(KEY_AUTO_DOWNLOAD, value).apply()
+            _preferences.value = preferencesNow()
         }
 
     /**
-     * 下载完就自动静默安装（需 Shizuku 授权），默认关闭。
+     * 下载后空闲时自动安装（使用已授权的 root 或 Shizuku），默认关闭。
      * 注意：覆盖安装自己会重启 App，且 Android 侧无法回退到上一版。
      */
     var autoInstallEnabled: Boolean
         get() = prefs.getBoolean(KEY_AUTO_INSTALL, false)
         set(value) {
             prefs.edit().putBoolean(KEY_AUTO_INSTALL, value).apply()
+            _preferences.value = preferencesNow()
         }
 
     /** 已下载好的更新包版本 tag（跨进程重启复用，避免重复下载同一版本）。 */
@@ -86,15 +97,25 @@ class UpdateCheckSettingsRepository @Inject constructor(
             prefs.edit().putString(KEY_DOWNLOADED_PATH, value).commit()
         }
 
-    /** 今天是否已检测过（按记录日期判断）。 */
-    fun hasCheckedToday(): Boolean = prefs.getString(KEY_LAST_CHECKED, null) == today()
+    private fun preferencesNow() = UpdatePreferences(autoCheckEnabled, autoDownloadEnabled, autoInstallEnabled, channel)
+    private val _preferences = MutableStateFlow(preferencesNow())
+    internal val preferences = _preferences.asStateFlow()
 
-    /**
-     * 记录今天已检测。用 commit() 同步落盘：apply() 是异步写，进程紧接着被杀（覆盖安装、
-     * 冷启动后被系统回收）会丢掉记录，导致同一天反复自动检查、反复弹窗。
-     */
-    fun markCheckedToday() {
-        prefs.edit().putString(KEY_LAST_CHECKED, today()).commit()
+    fun shouldCheck(now: Long = System.currentTimeMillis()): Boolean =
+        prefs.getString(KEY_CHECK_SCOPE, null) != checkScope() ||
+            checkDue(now, prefs.getLong(KEY_LAST_CHECKED_AT, 0L), prefs.getBoolean(KEY_RETRY, false))
+
+    private fun checkScope() = "${channel.name}:${currentVersionName()}"
+
+    fun markCheck(retry: Boolean) {
+        prefs.edit().putString(KEY_CHECK_SCOPE, checkScope())
+            .putLong(KEY_LAST_CHECKED_AT, System.currentTimeMillis()).putBoolean(KEY_RETRY, retry).apply()
+    }
+
+    // 覆盖安装会立即终止本进程，提交前先落盘，重启时不能再次静默安装同一包。
+    fun claimSilentInstall(digest: String): Boolean {
+        if (prefs.getString(KEY_INSTALL_DIGEST, null) == digest) return false
+        return prefs.edit().putString(KEY_INSTALL_DIGEST, digest).commit()
     }
 
     /**
@@ -107,8 +128,10 @@ class UpdateCheckSettingsRepository @Inject constructor(
             prefs.edit().putString(KEY_LAST_NOTIFIED_TAG, value).commit()
         }
 
-    /** 最近一次检查结果的快照，供设置页只读展示；重启后从持久化记录恢复。 */
-    private val _lastCheckSnapshot = MutableStateFlow(readCheckSnapshot())
+    /** 安装新版后，旧版本记录的“有更新”不能继续显示为当前结果。 */
+    private val _lastCheckSnapshot = MutableStateFlow(
+        if (prefs.getString(KEY_CHECK_SCOPE, null) == checkScope()) readCheckSnapshot() else VersionCheckSnapshot()
+    )
     val lastCheckSnapshot: StateFlow<VersionCheckSnapshot> = _lastCheckSnapshot.asStateFlow()
 
     private fun readCheckSnapshot(): VersionCheckSnapshot = VersionCheckSnapshot(
@@ -199,12 +222,13 @@ class UpdateCheckSettingsRepository @Inject constructor(
         }
     }
 
-    private fun today(): String = java.time.LocalDate.now().toString()
-
     private companion object {
         const val KEY_ENABLED = "auto_check_enabled"
         const val KEY_CHANNEL = "update_channel"
-        const val KEY_LAST_CHECKED = "last_checked_date"
+        const val KEY_CHECK_SCOPE = "check_scope"
+        const val KEY_LAST_CHECKED_AT = "last_checked_at_ms"
+        const val KEY_RETRY = "retry_update"
+        const val KEY_INSTALL_DIGEST = "last_silent_digest"
         const val KEY_LAST_NOTIFIED_TAG = "last_notified_tag"
         const val KEY_AUTO_DOWNLOAD = "auto_download_enabled"
         const val KEY_AUTO_INSTALL = "auto_install_enabled"

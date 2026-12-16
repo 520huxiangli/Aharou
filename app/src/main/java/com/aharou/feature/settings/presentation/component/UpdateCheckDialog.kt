@@ -34,7 +34,7 @@ import java.io.File
 /**
  * 检查更新结果弹窗（全局宿主渲染，自动/手动共用）。
  * 新版本弹窗列出从当前版本到最新版本的更新日志，并支持**应用内下载**安装包：
- * 进度与当前下载来源就地展示，下完自动交给系统安装器；所有来源都失败时才给浏览器兜底出口。
+ * 只有手动点击安装才交给系统安装器，不能抢占正在等待空闲的自动安装请求。
  */
 @Composable
 internal fun UpdateCheckDialog(
@@ -93,7 +93,7 @@ private fun NewVersionDialog(
         downloadState is UpdateDownloadUiState.Downloading
 
     AlertDialog(
-        // 下载中不允许点外部消失，避免误触把进行中的下载丢掉
+        // 关闭弹窗不取消后台下载；取消下载使用单独的按钮。
         onDismissRequest = { if (!busy) onDismiss() },
         title = { Text(stringResource(R.string.about_new_version_found)) },
         text = {
@@ -147,9 +147,19 @@ private fun NewVersionDialog(
                         }
                     }
                     is UpdateDownloadUiState.Ready -> {
+                        downloadState.installError?.let { code ->
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                stringResource(R.string.container_health_tools_install_failed, code),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
                         Spacer(Modifier.height(12.dp))
                         Text(
-                            text = stringResource(R.string.about_download_install_now),
+                            text = if (downloadState.autoPending) {
+                                stringResource(R.string.about_auto_install_update) + " · " + stringResource(R.string.scheduled_tasks_due)
+                            } else stringResource(R.string.about_download_install_now),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -197,7 +207,7 @@ private fun NewVersionDialog(
                 TextButton(onClick = { onOpenRelease(state.latestTag) }) {
                     Text(stringResource(R.string.about_open_in_browser))
                 }
-            } else {
+            } else if (downloadState !is UpdateDownloadUiState.Installing) {
                 TextButton(onClick = onDismiss) { Text(stringResource(R.string.about_later)) }
             }
         }

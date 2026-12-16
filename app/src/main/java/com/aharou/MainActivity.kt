@@ -55,6 +55,7 @@ import dagger.hilt.android.EntryPointAccessors
 import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import com.aharou.core.util.FileLogger
 import com.aharou.core.util.openDocumentOutput
@@ -129,6 +130,7 @@ import com.aharou.feature.terminal.presentation.component.TerminalScreen
 import com.aharou.feature.workspace.presentation.WorkspaceViewModel
 import com.aharou.feature.widget.WidgetActions
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -221,16 +223,12 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION") // 全局更新 application resources locale，createConfigurationContext 无法替代
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        // singleTop 复用本实例时 getIntent() 还指向旧的，必须显式接过来。
+        // singleTask 复用本实例时 getIntent() 还指向旧的，必须显式接过来。
         setIntent(intent)
         handleShareIntent(intent)
         handleLaunchIntent(intent)
     }
 
-    /**
-     * 接收外部送来的文件（ACTION_SEND / SEND_MULTIPLE / VIEW 打开方式）：拷进工作区 attachments，
-     * 投给 [sharedIntakeHolder] 由聊天面板并入输入框附件。失败只记日志，不影响正常启动。
-     */
     @Suppress("DEPRECATION")
     private fun handleShareIntent(intent: Intent?) {
         if (intent == null || com.aharou.deeplink.AharouDeepLinks.isDeepLink(intent)) return
@@ -248,53 +246,39 @@ class MainActivity : ComponentActivity() {
             (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
         }.orEmpty()
         val uris = direct.ifEmpty { fromClip }
-        FileLogger.i(
-            "MainActivity",
-            "分享 intent: action=${intent.action} type=${intent.type} " +
-                "extraKeys=${intent.extras?.keySet()?.joinToString()} " +
-                "clipItems=${intent.clipData?.itemCount ?: 0} data=${intent.data} -> uris=$uris"
-        )
         if (uris.isEmpty()) return
-        lifecycleScope.launch {
-            // 脚本类文件导入 ~/.aharou/scripts/（面板脚本目录），其余当普通附件；
-            // 面板分享包（.json）连同 DIY 参数一起还原。
-            val importedScripts = mutableListOf<String>()
-            val others = mutableListOf<Uri>()
-            uris.forEach { uri ->
-                val name = PanelScriptImporter.queryDisplayName(this@MainActivity, uri)
-                val pkg = if (PanelScriptImporter.maybePanelPackage(name)) {
-                    PanelScriptImporter.parsePackage(this@MainActivity, uri)
-                } else {
-                    null
+        // 切换语言会重建 Activity，正在复制的分享仍需送到同一个待确认队列。
+        val app = applicationContext
+        val intake = sharedIntakeHolder
+        val access = fileAccessProvider
+        ProcessLifecycleOwner.get().lifecycleScope.launch {
+            val scripts = mutableListOf<String>()
+            val attachments = uris.mapNotNull { uri ->
+                try {
+                    val name = withContext(Dispatchers.IO) { PanelScriptImporter.queryDisplayName(app, uri) }
+                    val pkg = if (PanelScriptImporter.maybePanelPackage(name)) PanelScriptImporter.parsePackage(app, uri) else null
+                    val script = when {
+                        pkg != null -> PanelScriptImporter.writePackageScript(app, pkg)
+                        PanelScriptImporter.isPanelScript(name) -> PanelScriptImporter.import(app, uri)
+                        else -> return@mapNotNull copyUriToWorkspace(app, uri, access).toPendingAttachment()
+                    }
+                    if (script != null) scripts += script
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    FileLogger.w("MainActivity", "分享文件导入失败", e)
                 }
-                when {
-                    pkg != null -> PanelScriptImporter.writePackageScript(this@MainActivity, pkg)
-                        ?.let { importedScripts += it }
-
-                    PanelScriptImporter.isPanelScript(name) -> PanelScriptImporter.import(this@MainActivity, uri)
-                        ?.let { importedScripts += it }
-
-                    else -> others += uri
-                }
+                null
             }
-            if (importedScripts.isNotEmpty()) {
-                FileLogger.i("MainActivity", "已导入面板脚本：${importedScripts.joinToString()}")
-                Toast.makeText(
-                    this@MainActivity,
-                    getString(R.string.share_script_imported, importedScripts.joinToString()),
-                    Toast.LENGTH_LONG,
-                ).show()
+            if (scripts.isNotEmpty()) {
+                Toast.makeText(app, app.getString(R.string.share_script_imported, scripts.joinToString()), Toast.LENGTH_LONG).show()
             }
-            val uploaded = others.mapNotNull { uri ->
-                runCatching { copyUriToWorkspace(this@MainActivity, uri, fileAccessProvider) }
-                    .onFailure { FileLogger.w("MainActivity", "分享文件导入失败：$uri", it) }
-                    .getOrNull()
+            val failed = uris.size - scripts.size - attachments.size
+            if (failed > 0) {
+                val message = app.getString(R.string.backup_import_failed) + " ($failed/${uris.size})"
+                Toast.makeText(app, message, Toast.LENGTH_LONG).show()
             }
-            if (uploaded.isNotEmpty()) {
-                // 文件已落地，但先不投给聊天面板：冷启动时面板可能还没组合完，投进去会落空。
-                // 交给用户确认（预览 / 插入输入框 / 取消），点「插入输入框」时再投。
-                sharedIntakeHolder.awaitConfirm(uploaded.map { it.toPendingAttachment() })
-            }
+            intake.awaitConfirm(attachments)
         }
     }
 
@@ -322,11 +306,11 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
-        // 冷启动若由分享拉起，直接导入附件（singleTop 复用时走 [onNewIntent]）。
-        handleShareIntent(intent)
-        // 冷启动若由划词 / 快捷方式拉起，同样在这里接住；recreate（如切语言）时 getIntent() 仍是
-        // 同一个，靠 savedInstanceState 判断，避免每次重建都重复触发。
-        if (savedInstanceState == null) handleLaunchIntent(intent)
+        // 重建沿用旧 Intent；再次主动分享即使 URI 相同，也会经 onNewIntent 单独接收。
+        if (savedInstanceState == null) {
+            handleShareIntent(intent)
+            handleLaunchIntent(intent)
+        }
 
         // 监听语言偏好变化，更新 Application/Activity locale 后重建。
         lifecycleScope.launch {
@@ -540,9 +524,9 @@ fun AppNavigation(
         }
     }
 
-    // 自动检查更新：进入主页时异步检测（开关开启且每天最多一次，失败静默）
-    LaunchedEffect(Unit) {
+    androidx.lifecycle.compose.LifecycleResumeEffect(settingsViewModel) {
         settingsViewModel.checkUpdate(manual = false)
+        onPauseOrDispose { }
     }
 
     // 返回键：抽屉开着先收起；否则退到后台而不是结束任务（理由见 RootBackHandler）。
@@ -1234,11 +1218,7 @@ fun AppNavigation(
     val updateCheckState by settingsViewModel.updateCheckState.collectAsStateWithLifecycle()
     val updateDownloadState by settingsViewModel.updateDownloadState.collectAsStateWithLifecycle()
     if (updateCheckState != UpdateCheckUiState.Idle) {
-        val version = remember {
-            runCatching {
-                context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "unknown"
-            }.getOrDefault("unknown")
-        }
+        val version = remember { settingsViewModel.currentAppVersion() }
         UpdateCheckDialog(
             state = updateCheckState,
             downloadState = updateDownloadState,
