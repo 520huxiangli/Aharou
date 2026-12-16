@@ -6,12 +6,16 @@ import com.aharou.core.util.SecretMasker
 import com.aharou.core.util.TextSanitizer
 import com.aharou.core.util.writeTextSafely
 import dagger.hilt.android.qualifiers.ApplicationContext
-import org.json.JSONArray
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardCopyOption
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -68,12 +72,14 @@ class AharouMemoryStore @Inject constructor(
          */
         private val FILE_LOCK = Any()
 
-        /** 事实库内存快照缓存：避免连续写入或读取时每次全量重读并反序列化 JSONArray。 */
+        private val factsJson = Json { encodeDefaults = true }
+
+        /** 事实库内存快照缓存，避免连续读取时反复解析。 */
         private data class CachedFacts(
             val path: String,
             val lastModified: Long,
             val length: Long,
-            val items: MutableList<FactRecord>,
+            val items: List<FactRecord>,
         )
 
         private var cachedFacts: CachedFacts? = null
@@ -116,7 +122,12 @@ class AharouMemoryStore @Inject constructor(
 
     data class MemoryFileInfo(val name: String, val sizeBytes: Long, val modifiedAt: Long)
 
-    data class FactRecord(val at: Long, val source: String, val text: String)
+    @Serializable
+    data class FactRecord(
+        @SerialName("t") val at: Long = 0L,
+        @SerialName("src") val source: String = "",
+        val text: String,
+    )
 
     /** 列出记忆目录下全部文件（按修改时间倒序）。 */
     fun listFiles(): List<MemoryFileInfo> =
@@ -211,7 +222,8 @@ class AharouMemoryStore @Inject constructor(
         runCatching {
             dir.mkdirs()
             val target = File(dir, "facts.json")
-            val current = loadFactsLocked(target)
+            // 外部编辑或同步替换可能保留长度和时间戳，写回前必须校验磁盘内容。
+            val current = loadFactsLocked(target, allowCache = false)
             val record = FactRecord(
                 at = System.currentTimeMillis(),
                 source = source ?: "",
@@ -221,23 +233,14 @@ class AharouMemoryStore @Inject constructor(
                 addAll(current)
                 add(record)
             }
-            val arr = JSONArray()
-            next.forEach { item ->
-                arr.put(
-                    JSONObject()
-                        .put("t", item.at)
-                        .put("src", item.source)
-                        .put("text", item.text)
-                )
-            }
-            val payload = arr.toString()
+            val payload = factsJson.encodeToString<List<FactRecord>>(next)
             if (!writeAtomically(target, payload) && !target.writeTextSafely(payload, TAG)) {
                 return@synchronized false
             }
             cachedFacts = CachedFacts(target.absolutePath, target.lastModified(), target.length(), next)
             true
         }.getOrElse {
-            FileLogger.w(TAG, "appendFact failed: ${it.message}")
+            FileLogger.w(TAG, "appendFact failed: ${it.javaClass.simpleName}")
             false
         }
     }
@@ -248,35 +251,25 @@ class AharouMemoryStore @Inject constructor(
             val target = File(dir, "facts.json")
             loadFactsLocked(target).toList()
         }.getOrElse {
-            FileLogger.w(TAG, "readFacts failed: ${it.message}")
+            FileLogger.w(TAG, "readFacts failed: ${it.javaClass.simpleName}")
             emptyList()
         }
     }
 
-    private fun loadFactsLocked(target: File): MutableList<FactRecord> {
+    private fun loadFactsLocked(target: File, allowCache: Boolean = true): List<FactRecord> {
         val path = target.absolutePath
-        if (!target.isFile) {
-            if (cachedFacts?.path == path) cachedFacts = null
-            return mutableListOf()
-        }
+        val snap = cachedFacts?.takeIf { it.path == path }
+        if (snap != null) cachedFacts = null
+        if (Files.notExists(target.toPath(), NOFOLLOW_LINKS)) return emptyList()
+        require(Files.isRegularFile(target.toPath(), NOFOLLOW_LINKS)) { "Invalid facts file" }
         val mtime = target.lastModified()
         val len = target.length()
-        val snap = cachedFacts
-        if (snap != null && snap.path == path && mtime > 0L && snap.lastModified == mtime && snap.length == len) {
+        if (allowCache && snap != null && mtime > 0L && snap.lastModified == mtime && snap.length == len) {
+            cachedFacts = snap
             return snap.items
         }
-        val parsed = mutableListOf<FactRecord>()
-        runCatching {
-            val arr = JSONArray(target.readText())
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                parsed += FactRecord(
-                    at = obj.optLong("t"),
-                    source = obj.optString("src"),
-                    text = obj.optString("text")
-                )
-            }
-        }
+        val payload = target.readBytes().decodeToString(throwOnInvalidSequence = true)
+        val parsed = factsJson.decodeFromString<List<FactRecord>>(payload)
         cachedFacts = CachedFacts(path, mtime, len, parsed)
         return parsed
     }

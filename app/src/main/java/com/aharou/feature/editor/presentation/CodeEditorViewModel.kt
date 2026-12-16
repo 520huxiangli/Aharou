@@ -12,6 +12,7 @@ import com.aharou.feature.editor.domain.TextMateSetup
 import com.aharou.feature.editor.lsp.DefinitionTarget
 import com.aharou.feature.editor.lsp.EditorLspManager
 import com.aharou.feature.workspace.domain.FileAccessProvider
+import com.aharou.feature.workspace.domain.FileReadTooLargeException
 import com.aharou.feature.workspace.domain.sha256Fingerprint
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -35,7 +36,15 @@ import javax.inject.Inject
 
 sealed interface EditorUiState {
     data object Loading : EditorUiState
-    data class Success(val content: String, val scopeName: String?, val path: String) : EditorUiState
+    data class Success(val content: String, val scopeName: String?, val path: String, val fingerprint: String) : EditorUiState {
+        fun restore(snapshot: EditorSessionManager.Snapshot?): EditorSessionManager.Snapshot {
+            if (snapshot?.dirty == true) return snapshot
+            return EditorSessionManager.Snapshot(
+                content, false, snapshot?.cursorLine ?: 1, snapshot?.cursorColumn ?: 1,
+                snapshot?.scrollY ?: 0, baselineFingerprint = fingerprint
+            )
+        }
+    }
     data class TooLarge(val sizeBytes: Long) : EditorUiState
     data object Binary : EditorUiState
     data class Error(val detail: String?) : EditorUiState
@@ -122,10 +131,6 @@ class CodeEditorViewModel @Inject constructor(
         _saving.value = false
     }
 
-    fun savedContent(identity: String, path: String): String? =
-        EditorSessionManager.forWorkspace(identity).snapshot(path)?.baselineContent
-            ?: (loadedStates[DocumentKey(identity, path)] as? EditorUiState.Success)?.content
-
     fun isShowing(root: String, identity: String, path: String): Boolean =
         binding?.let { it.root == root && it.identity == identity && currentPath == path } == true
 
@@ -135,6 +140,12 @@ class CodeEditorViewModel @Inject constructor(
     fun createSaveRequest(path: String, content: String): EditorSaveRequest? {
         val bound = binding ?: return null
         return EditorSaveRequest(bound.root, bound.identity, bound.generation, ++requestId, path, content)
+    }
+
+    internal fun savedBaseline(identity: String, path: String): EditorUiState.Success? {
+        val key = DocumentKey(identity, path)
+        // 恢复草稿后，磁盘缓存可能已是别人的新版本，不能拿它替换草稿的保存基准。
+        return (loadedStates[key] as? EditorUiState.Success)?.takeIf { it.fingerprint == loadedFingerprints[key] }
     }
 
     private class DocumentCache {
@@ -180,14 +191,13 @@ class CodeEditorViewModel @Inject constructor(
         val key = DocumentKey(bound.identity, path)
         val loading = ++loadId
         loadedStates[key]?.let { cached ->
-            _uiState.value = cached
-            _documentVersion.value++
+            showDocument(key, cached)
             return
         }
         _uiState.value = EditorUiState.Loading
         viewModelScope.launch {
-            val (state, fingerprint) = withContext(Dispatchers.IO) {
-                val state = try {
+            val state = withContext(Dispatchers.IO) {
+                try {
                     check(workspaceIdentity.matches(bound.root, bound.identity))
                     readDocument(bound.access, path)
                 } catch (e: CancellationException) {
@@ -196,33 +206,40 @@ class CodeEditorViewModel @Inject constructor(
                     FileLogger.w(TAG, "打开文件失败: $path", e)
                     EditorUiState.Error(e.message)
                 }
-                state to if (state is EditorUiState.Success) {
-                    runCatching { bound.access.fingerprint(path) }.getOrNull()
-                } else null
             }
             if (binding !== bound || loading != loadId) return@launch
-            loadedStates[key] = state
-            val draft = EditorSessionManager.forWorkspace(bound.identity).snapshot(path)?.takeIf { it.dirty }
-            loadedFingerprints[key] = draft?.let { sha256Fingerprint(it.baselineContent.toByteArray(Charsets.UTF_8)) }
-                ?: fingerprint
-            fingerprint?.let { versions.recordExternal(bound.access.toDisplayPath(path), it) }
-            if (currentPath == path) {
-                _uiState.value = state
-                _documentVersion.value++
+            if (state is EditorUiState.Success) {
+                loadedStates[key] = state
+                versions.recordExternal(bound.access.toDisplayPath(path), state.fingerprint)
             }
+            showDocument(key, state)
         }
+    }
+
+    private fun showDocument(key: DocumentKey, state: EditorUiState) {
+        if (state is EditorUiState.Success) {
+            val restored = state.restore(EditorSessionManager.forWorkspace(key.root).snapshot(key.path))
+            loadedFingerprints[key] = restored.baselineFingerprint
+                ?: sha256Fingerprint(restored.baselineContent.toByteArray(Charsets.UTF_8))
+        }
+        _uiState.value = state
+        _documentVersion.value++
     }
 
     private fun readDocument(access: FileAccessProvider, path: String): EditorUiState {
         if (!access.exists(path) || !access.isFile(path)) return EditorUiState.Error(null)
         val size = access.fileSize(path)
         if (size > MAX_EDITABLE_BYTES) return EditorUiState.TooLarge(size)
-        val bytes = access.readBytes(path)
+        val bytes = try {
+            access.readBytes(path, MAX_EDITABLE_BYTES)
+        } catch (e: FileReadTooLargeException) {
+            return EditorUiState.TooLarge(maxOf(e.maxBytes + 1, access.fileSize(path)))
+        }
         if (looksBinary(bytes)) return EditorUiState.Binary
         TextMateSetup.ensureInitialized(context)
         val scope = TextMateSetup.scopeNameFor(path)
         if (scope != null) runCatching { TextMateLanguage.create(scope, false).destroy() }
-        return EditorUiState.Success(bytes.toString(Charsets.UTF_8), scope, path)
+        return EditorUiState.Success(bytes.toString(Charsets.UTF_8), scope, path, sha256Fingerprint(bytes))
     }
 
     fun save(request: EditorSaveRequest) = submitSave(request, force = false)
@@ -241,14 +258,16 @@ class CodeEditorViewModel @Inject constructor(
                     val result = withContext(Dispatchers.IO) {
                         try {
                             check(workspaceIdentity.matches(bound.root, bound.identity))
-                            val current = bound.access.fingerprint(request.path)
-                            if (!force && baseline != null && current != baseline) {
-                                SaveResult.Conflict(request, bound.access.readFile(request.path)) to null
+                            val current = if (!force && baseline != null) {
+                                bound.access.readBytes(request.path, MAX_EDITABLE_BYTES)
+                            } else null
+                            if (current != null && sha256Fingerprint(current) != baseline) {
+                                SaveResult.Conflict(request, current.toString(Charsets.UTF_8)) to null
                             } else {
                                 check(workspaceIdentity.matches(bound.root, bound.identity))
                                 bound.access.writeFile(request.path, request.content)
                                 SaveResult.Success(request) to
-                                    runCatching { bound.access.fingerprint(request.path) }.getOrNull()
+                                    sha256Fingerprint(request.content.toByteArray(Charsets.UTF_8))
                             }
                         } catch (e: CancellationException) {
                             throw e
@@ -259,13 +278,15 @@ class CodeEditorViewModel @Inject constructor(
                     }
                     if (result.first is SaveResult.Success) {
                         lastSelfWriteAt = System.currentTimeMillis()
-                        EditorSessionManager.forWorkspace(bound.identity).markSaved(request.path, request.content)
-                        loadedStates[key] = EditorUiState.Success(request.content,
-                            (loadedStates[key] as? EditorUiState.Success)?.scopeName, request.path)
-                        loadedFingerprints[key] = result.second
+                        val fingerprint = checkNotNull(result.second)
+                        EditorSessionManager.forWorkspace(bound.identity).markSaved(request.path, request.content, fingerprint)
+                        val saved = EditorUiState.Success(request.content,
+                            (loadedStates[key] as? EditorUiState.Success)?.scopeName, request.path, fingerprint)
+                        loadedStates[key] = saved
+                        loadedFingerprints[key] = fingerprint
                         if (binding === bound) {
-                            result.second?.let { versions.recordExternal(bound.access.toDisplayPath(request.path), it) }
-                            markSaved(key, request.content)
+                            versions.recordExternal(bound.access.toDisplayPath(request.path), fingerprint)
+                            if (currentPath == key.path) _uiState.value = saved
                         }
                     }
                     _saveEvents.send(result.first)
@@ -286,13 +307,6 @@ class CodeEditorViewModel @Inject constructor(
             currentPath = null
             load(path)
         }
-    }
-
-    private fun markSaved(key: DocumentKey, content: String) {
-        val scope = (loadedStates[key] as? EditorUiState.Success)?.scopeName
-        val saved = EditorUiState.Success(content, scope, key.path)
-        loadedStates[key] = saved
-        if (currentPath == key.path) _uiState.value = saved
     }
 
     private companion object {

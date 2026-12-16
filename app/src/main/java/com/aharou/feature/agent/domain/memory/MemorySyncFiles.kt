@@ -44,9 +44,31 @@ internal class MemorySyncFiles {
         return Files.exists(file.toPath(), NOFOLLOW_LINKS)
     }
 
+    fun fingerprint(file: File): String? {
+        checked(file)
+        if (Files.notExists(file.toPath(), NOFOLLOW_LINKS)) return null
+        return streamDigest(file)
+    }
+
+    private fun streamDigest(file: File, output: FileOutputStream? = null): String {
+        if (!Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS)) throw IOException("invalid_file")
+        val digest = MessageDigest.getInstance("SHA-256")
+        Files.newInputStream(file.toPath(), READ, NOFOLLOW_LINKS).use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+                output?.write(buffer, 0, count)
+            }
+        }
+        checked(file)
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
     fun read(file: File): MemorySyncFile? {
         checked(file)
-        if (!Files.exists(file.toPath(), NOFOLLOW_LINKS)) return null
+        if (Files.notExists(file.toPath(), NOFOLLOW_LINKS)) return null
         if (!Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS)) throw IOException("invalid_file")
         val bytes = Files.newInputStream(file.toPath(), READ, NOFOLLOW_LINKS).use { it.readBytes() }
         checked(file)
@@ -107,14 +129,54 @@ internal class MemorySyncFiles {
         if (read(target)?.hash != replacement?.hash) throw IOException("file_changed")
     }
 
-    fun atomicWrite(target: File, bytes: ByteArray, beforeMove: () -> Unit = {}) {
+    enum class Publication { KEPT, UNCHANGED, WRITTEN }
+
+    fun publishIfUnchanged(target: File, expected: String?, replacement: MemorySyncFile): Publication =
+        publishIfUnchanged(target, expected, replacement.hash) { it.write(replacement.bytes) }
+
+    fun copyIfUnchanged(target: File, expected: String?, source: File): Publication {
+        val hash = fingerprint(source) ?: throw IOException("file_changed")
+        return publishIfUnchanged(target, expected, hash) { copyVerified(source, hash, it) }
+    }
+
+    private fun publishIfUnchanged(target: File, expected: String?, hash: String, write: (FileOutputStream) -> Unit): Publication =
+        synchronized(MemoryFileStorage.lock) {
+            val current = fingerprint(target)
+            if (current != expected) return@synchronized Publication.KEPT
+            if (current == hash) return@synchronized Publication.UNCHANGED
+            try {
+                publish(target, {
+                    // 其他进程不持有本机写锁，临时文件落盘期间也可能有人更新原件。
+                    if (fingerprint(target) != expected) throw LocalChange()
+                }, write)
+            } catch (_: LocalChange) {
+                return@synchronized Publication.KEPT
+            }
+            MemoryFileCache.invalidate(target)
+            Publication.WRITTEN
+        }
+
+    private class LocalChange : IOException()
+
+    fun atomicWrite(target: File, bytes: ByteArray, beforeMove: () -> Unit = {}) =
+        publish(target, beforeMove) { it.write(bytes) }
+
+    fun atomicCopy(source: File, target: File, expectedHash: String) =
+        publish(target, {}) { copyVerified(source, expectedHash, it) }
+
+    private fun copyVerified(source: File, expectedHash: String, output: FileOutputStream) {
+        checked(source)
+        if (streamDigest(source, output) != expectedHash) throw IOException("file_changed")
+    }
+
+    private fun publish(target: File, beforeMove: () -> Unit, write: (FileOutputStream) -> Unit) {
         checked(target)
         directory(target.parentFile ?: throw IOException("invalid_parent"))
         val temporary = checked(target.parentFile, ".sync-${UUID.randomUUID()}.tmp")
         try {
             Files.createFile(temporary.toPath())
             FileOutputStream(temporary).use { output ->
-                output.write(bytes)
+                write(output)
                 output.fd.sync()
             }
             checked(target)

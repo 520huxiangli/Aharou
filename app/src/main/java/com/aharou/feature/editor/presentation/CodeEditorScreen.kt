@@ -130,7 +130,7 @@ fun CodeEditorScreen(
     val loadedState by viewModel.uiState.collectAsStateWithLifecycle()
     val state = if (viewModel.isShowing(workspaceRoot, workspaceIdentity, activePath)) loadedState else EditorUiState.Loading
     // 文档版本：只在装载出新文档时变，用于让编辑器按文档重建（见下面 key(documentVersion)）。
-    val documentVersion by viewModel.documentVersion.collectAsStateWithLifecycle()
+    val documentVersion = viewModel.documentVersion.collectAsStateWithLifecycle().value
 
     val editorRef = remember { mutableStateOf<CodeEditor?>(null) }
     var canUndo by remember { mutableStateOf(false) }
@@ -139,12 +139,13 @@ fun CodeEditorScreen(
     val dirtyState = remember { mutableStateOf(false) }
     var dirty by dirtyState
     // 已保存（或刚加载）的内容。脏标记按与它的差异判定，撤销回原样时才能自行复位。
-    val baselineText = remember(documentVersion) {
-        mutableStateOf(snapshots[activePath]?.baselineContent ?: (state as? EditorUiState.Success)?.content.orEmpty())
+    val restored = remember(activePath, documentVersion, state is EditorUiState.Success) {
+        (state as? EditorUiState.Success)?.restore(session.snapshot(activePath))
     }
+    val baselineText = remember(restored, documentVersion) { mutableStateOf(restored?.baselineContent.orEmpty()) }
     val dirtyTracker = remember(documentVersion) { EditorDirtyTracker() }
     val saveState = remember { EditorSaveState() }
-    LaunchedEffect(documentVersion) { if (state is EditorUiState.Success) dirty = snapshots[activePath]?.dirty == true }
+    LaunchedEffect(documentVersion, restored) { if (restored != null) dirty = restored.dirty }
     val externalReload by viewModel.externalReload.collectAsStateWithLifecycle()
     LaunchedEffect(externalReload, activePath) { if (externalReload > 0 && !dirtyState.value) viewModel.forceReload(activePath) }
     // 待确认的离开动作（关页面 / 大屏右栏换文件），保存成功后执行。
@@ -172,7 +173,7 @@ fun CodeEditorScreen(
     LaunchedEffect(activePath) {
         canUndo = false
         canRedo = false
-        dirty = snapshots[activePath]?.dirty == true
+        dirty = restored?.dirty ?: (session.snapshot(activePath)?.dirty == true)
         pendingLeave = null
         saveState.clearLeave()
         cursorLine = snapshots[activePath]?.cursorLine ?: 1
@@ -263,23 +264,28 @@ fun CodeEditorScreen(
     }
 
     /** 把当前编辑器的内容/光标/滚动存进会话，供切走后再切回来恢复。 */
-    fun persistCurrentTab() {
-        val editor = editorRef.value ?: return
-        val contentStr = editor.text.toString()
-        val baseline = baselineText.value
-        val exactDirty = contentStr != baseline
-        dirty = exactDirty
-        session.saveSnapshot(
-            activePath,
-            EditorSessionManager.Snapshot(
-                content = contentStr,
-                dirty = exactDirty,
-                cursorLine = cursorLine,
-                cursorColumn = cursorColumn,
-                scrollY = editor.scrollY,
-                baselineContent = baseline
-            )
+    fun captureSnapshot(editor: CodeEditor): EditorSessionManager.Snapshot {
+        // 重载完成后旧视图才释放时，不能用新文档的基准把旧正文标成草稿。
+        val saved = if (viewModel.documentVersion.value == documentVersion) {
+            viewModel.savedBaseline(workspaceIdentity, activePath)
+        } else null
+        val baseline = saved?.content ?: baselineText.value
+        val content = editor.text.toString()
+        return EditorSessionManager.Snapshot(
+            content = content,
+            dirty = content != baseline,
+            cursorLine = editor.cursor.leftLine + 1,
+            cursorColumn = editor.cursor.leftColumn + 1,
+            scrollY = editor.offsetY,
+            baselineContent = baseline,
+            baselineFingerprint = saved?.fingerprint ?: restored?.takeIf { it.baselineContent == baseline }?.baselineFingerprint
         )
+    }
+
+    fun persistCurrentTab() {
+        val snapshot = captureSnapshot(editorRef.value ?: return)
+        dirty = snapshot.dirty
+        session.saveSnapshot(activePath, snapshot)
     }
 
     fun switchTab(target: String) {
@@ -467,10 +473,8 @@ fun CodeEditorScreen(
         when (val s = state) {
             is EditorUiState.Loading -> CenterBox(content) { CircularProgressIndicator() }
             is EditorUiState.Success -> Box(modifier = content) {
-                // 有未保存快照时用快照文本而不是磁盘内容——切走再切回来，改动不能消失。
-                val surfaceState = remember(activePath, s.content) {
-                    snapshots[activePath]?.let { s.copy(content = it.content) } ?: s
-                }
+                val document = checkNotNull(restored)
+                val surfaceState = s.copy(content = document.content)
                 // 按「文档」重建编辑器：大屏右栏常驻在聊天页里，切文件时这个组合位置不变，
                 // AndroidView 的 factory 不会重跑，而内容与语法语言只在 factory 里设，
                 // 不重建就会一直显示上一个文件的内容（标题已是新文件）。
@@ -484,24 +488,14 @@ fun CodeEditorScreen(
                     settings = settings,
                     baselineText = baselineText,
                     dirtyTracker = dirtyTracker,
-                    initialLine = jumpTarget?.takeIf { it.first == normalizedActivePath }?.second ?: initialLine,
+                    restored = document,
+                    initialLine = jumpTarget?.takeIf { it.first == normalizedActivePath }?.second
+                        ?: if (activePath == path) initialLine else 0,
                     onAddSelectionToInput = onAddSelectionToInput,
                     onBackgroundResolved = { editorBackground = it },
                     onSnapshot = { editor ->
-                        val baseline = viewModel.savedContent(workspaceIdentity, activePath) ?: baselineText.value
                         if (activePath in session.tabs.value && saveState.retainSnapshot(activePath)) {
-                            val contentStr = editor.text.toString()
-                            session.saveSnapshot(
-                                activePath,
-                                EditorSessionManager.Snapshot(
-                                    contentStr,
-                                    contentStr != baseline,
-                                    editor.cursor.leftLine + 1,
-                                    editor.cursor.leftColumn + 1,
-                                    editor.scrollY,
-                                    baseline
-                                )
-                            )
+                            session.saveSnapshot(activePath, captureSnapshot(editor))
                         }
                     },
                     onCursorChanged = { l, c ->
@@ -715,6 +709,7 @@ private fun EditorSurface(
     baselineText: MutableState<String>,
     dirtyTracker: EditorDirtyTracker,
     onSnapshot: (CodeEditor) -> Unit,
+    restored: EditorSessionManager.Snapshot,
     initialLine: Int = 0,
     onAddSelectionToInput: (String) -> Unit,
     onBackgroundResolved: (Color) -> Unit,
@@ -857,7 +852,10 @@ private fun EditorSurface(
     LaunchedEffect(state.content, initialLine) { scrolledByUser.value = false }
     LaunchedEffect(editor, initialLine, state.content, settings.wordWrap, settings.fontSizeSp) {
         val editorView = editor ?: return@LaunchedEffect
-        if (initialLine <= 0 || scrolledByUser.value) return@LaunchedEffect
+        if (scrolledByUser.value) return@LaunchedEffect
+        if (initialLine <= 0 && restored.cursorLine <= 1 && restored.cursorColumn <= 1 && restored.scrollY == 0) {
+            return@LaunchedEffect
+        }
         var frames = 0
         while ((editorView.width == 0 || editorView.height == 0) &&
             frames < LINE_JUMP_LAYOUT_WAIT_FRAMES
@@ -868,7 +866,15 @@ private fun EditorSurface(
         if (editorView.width == 0 || editorView.height == 0 || scrolledByUser.value) {
             return@LaunchedEffect
         }
-        val line = (initialLine - 1).coerceIn(0, (editorView.lineCount - 1).coerceAtLeast(0))
+        val targetLine = if (initialLine > 0) initialLine else restored.cursorLine
+        val line = (targetLine - 1).coerceIn(0, (editorView.lineCount - 1).coerceAtLeast(0))
+        if (initialLine <= 0) {
+            val column = (restored.cursorColumn - 1).coerceIn(0, editorView.text.getColumnCount(line))
+            editorView.setSelection(line, column)
+            onCursorChanged(line + 1, column + 1)
+            scrollVerticallyTo(editorView, restored.scrollY.coerceIn(0, editorView.scrollMaxY.coerceAtLeast(0)))
+            return@LaunchedEffect
+        }
         // 定位后校验目标行是否真的停在期望位置，没停上就重试：布局重建（设置迟到、语法
         // 分析完成、自动换行重排）会把刚定好的位置冲掉，单次定位不够。
         var attempt = 0

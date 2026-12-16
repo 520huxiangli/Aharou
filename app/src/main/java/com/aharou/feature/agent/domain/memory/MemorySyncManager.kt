@@ -10,7 +10,9 @@ import com.aharou.feature.workspace.data.repository.WorkspaceRepository
 import com.aharou.feature.workspace.domain.model.Workspace
 import kotlinx.coroutines.sync.Mutex
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -139,6 +141,7 @@ class MemorySyncManager private constructor(
      * 对着刚被改过的工作树再跑一遍，徒增一次空转。
      */
     private val syncMutex = Mutex()
+    private val files = MemorySyncFiles()
 
     /** 同步一次：拿锁 → 收集 → 提交 → 拉取合并 → 推送 → 补回本机缺的。 */
     suspend fun sync(): MemorySyncOutcome {
@@ -155,6 +158,9 @@ class MemorySyncManager private constructor(
         val url = settings.repoUrl
         if (url.isBlank()) return finish(MemorySyncOutcome(false, "还没有填记忆仓库地址"))
         val branch = settings.branch
+        var collectDetail = CollectDetail()
+        var distributeDetail = DistributeDetail()
+        var conflicts = 0
         return try {
             val repoDir = repoDir().apply { mkdirs() }
             // 上一次异常中断可能把工作树留在 rebase / merge 中间态；先收干净，
@@ -165,14 +171,15 @@ class MemorySyncManager private constructor(
             // base = 本轮 collect 之前的仓库内容 = 上次提交（上一轮 push 之后、本轮 pull 之前的那一刻），
             // 用来判定「上次提交里存在、本次两边都没有」的疑似删除条目。
             val basePaths = repoPathsUnder(repoDir, GLOBAL_DIR) + repoPathsUnder(repoDir, PROJECTS_DIR)
-            val localPaths = mutableSetOf<String>()
+            // 固定本轮目录映射，避免网络等待期间切换工作区后把旧快照用于另一目录。
+            val roots = localRoots()
             val locallyModified = mutableSetOf<String>()
-            // 本轮确实扫过的本地根（仓库前缀）：只有它们底下才允许判「本机删了」。
-            val scannedRoots = mutableSetOf<String>()
-            val collectDetail = collect(repoDir, localPaths, locallyModified, scannedRoots)
-            var distributeDetail = DistributeDetail()
+            collectDetail = collect(repoDir, roots, locallyModified)
+            if (collectDetail.failed.isNotEmpty()) {
+                return finish(outcomeOf(false, "记忆收集失败：${collectDetail.failed.first()}", collectDetail, distributeDetail))
+            }
+            val localPaths = collectDetail.hashes.values.flatMapTo(mutableSetOf()) { it.keys }
             val collectedCount = collectDetail.copied.size
-
 
             // 本机删掉的条目要同步成仓库里的删除。否则：collect 只收「本机存在」的文件，
             // 仓库里那份一直留着 → addAndCommit 把它当原样提交 → distribute 又照仓库把它写回本机，
@@ -180,12 +187,25 @@ class MemorySyncManager private constructor(
             // basePaths 里没有的不算删除，避免首次同步或换设备时误删。
             // 只在本轮扫过的根下判删除：外置存储未挂载、SAF 授权失效时那几个 root 根本列不出文件，
             // 按 localPaths 求差会把整个 projects/<key>/ 当成「本机删除」，直接删掉仓库那份再推上去。
-            val deletedLocally = basePaths.filter { rel ->
-                rel !in localPaths && scannedRoots.any { rel.startsWith("$it/") }
-            }
-            if (deletedLocally.isNotEmpty()) {
-                deletedLocally.forEach { rel -> runCatching { File(repoDir, rel).delete() } }
-                FileLogger.i(TAG, "本机删除同步到仓库：${deletedLocally.size} 个")
+            val deletedLocally = mutableSetOf<String>()
+            for (rel in basePaths) {
+                if (rel in localPaths || isSoulFile(rel)) continue
+                val sources = roots.filter { rel.startsWith("${it.repoPrefix}/") }
+                if (sources.isEmpty() || !collectDetail.scannedRoots.containsAll(sources)) continue
+                try {
+                    val stillAbsent = sources.all { root ->
+                        val source = files.checked(root.dir, rel.removePrefix("${root.repoPrefix}/"))
+                        Files.isDirectory(root.dir.toPath(), NOFOLLOW_LINKS) && Files.notExists(source.toPath(), NOFOLLOW_LINKS)
+                    }
+                    if (!stillAbsent) continue
+                    Files.delete(files.checked(repoDir, rel).toPath())
+                    deletedLocally += rel
+                    locallyModified += rel
+                } catch (e: Exception) {
+                    val failure = "$rel：${e.message ?: e.javaClass.simpleName}"
+                    collectDetail = collectDetail.copy(failed = listOf(failure))
+                    return finish(outcomeOf(false, "记忆删除同步失败：$failure", collectDetail, distributeDetail))
+                }
             }
 
             ensureRepo()
@@ -206,7 +226,6 @@ class MemorySyncManager private constructor(
                 ?.takeIf { it.isNotEmpty() }
 
             var remotePaths: Set<String> = emptySet()
-            var conflicts = 0
             if (remoteRef != null) {
                 val fetch = run("git fetch --quiet origin ${quote(branch)}")
                 if (fetch.exitCode != 0) {
@@ -225,7 +244,7 @@ class MemorySyncManager private constructor(
                         val reason = rebase.output.trim().takeLast(400).ifBlank { "git 退出码 ${rebase.exitCode}" }
                         return finish(outcomeOf(false, "拉取失败：$reason", collectDetail, distributeDetail))
                     }
-                    val resolution = resolveRebaseConflicts(repoDir, locallyModified)
+                    val resolution = resolveRebaseConflicts(repoDir, locallyModified, collectDetail)
                     conflicts = resolution.conflicts
                     val failure = resolution.failure
                     if (failure != null) {
@@ -236,7 +255,11 @@ class MemorySyncManager private constructor(
 
             // 冲突归档与 rebase 结束后的收尾是在上一步之后写进工作树的，单独补一次提交。
             addAndCommit()
-            distributeDetail = distribute(repoDir, locallyModified)
+            distributeDetail = distribute(repoDir, locallyModified, collectDetail)
+            if (distributeDetail.failed.isNotEmpty()) {
+                val message = "记忆补回失败：${distributeDetail.failed.first()}"
+                return finish(outcomeOf(false, message, collectDetail, distributeDetail, conflicts))
+            }
             val restored = distributeDetail.restored
             val push = run("git push -u origin ${quote(branch)}")
             if (push.exitCode != 0) {
@@ -245,13 +268,13 @@ class MemorySyncManager private constructor(
             }
             // 删除同步：本机真实删除的条目已在 collect 之后从仓库移除（见 deletedLocally）；
             // 这里只报告「base 有、本机与远端都没了」的条目，那是别的设备的删除，本机不跟随。
-            val pending = if (remoteRef != null) pendingDeletions(basePaths, localPaths, remotePaths) else emptyList()
+            val pending = if (remoteRef != null) (deletedLocally - remotePaths).sorted() else emptyList()
             val message = successMessage(collectedCount, restored, conflicts, pending.size)
             finish(outcomeOf(true, message, collectDetail, distributeDetail, conflicts, pending))
         } catch (e: Exception) {
             FileLogger.w(TAG, "记忆同步失败: ${e.message}", e)
             val reason = e.message.orEmpty().take(400).ifBlank { "同步失败" }
-            finish(MemorySyncOutcome(false, reason))
+            finish(outcomeOf(false, reason, collectDetail, distributeDetail, conflicts))
         }
     }
 
@@ -267,7 +290,7 @@ class MemorySyncManager private constructor(
         conflicts: Int = 0,
         pending: List<String> = emptyList(),
     ): MemorySyncOutcome = MemorySyncOutcome(
-        success = success,
+        success = success && collectDetail.failed.isEmpty() && distributeDetail.failed.isEmpty(),
         message = message,
         collected = collectDetail.copied.size,
         conflicts = conflicts,
@@ -282,7 +305,7 @@ class MemorySyncManager private constructor(
     private fun finish(outcome: MemorySyncOutcome): MemorySyncOutcome {
         settings.lastResult = outcome.message
         settings.lastPendingDeletions = outcome.pendingDeletions.joinToString("\n")
-        if (outcome.success) settings.lastSyncAt = System.currentTimeMillis()
+        if (outcome.success && outcome.failedWrites.isEmpty()) settings.lastSyncAt = System.currentTimeMillis()
         return outcome
     }
 
@@ -312,8 +335,8 @@ class MemorySyncManager private constructor(
     private fun writeGitIgnore(repoDir: File) {
         val file = File(repoDir, ".gitignore")
         val expected = ".memory-usage.json\n*.tmp\n"
-        if (runCatching { file.readText() }.getOrNull() != expected) {
-            runCatching { file.writeText(expected) }
+        if (files.read(file)?.bytes?.toString(Charsets.UTF_8) != expected) {
+            files.atomicWrite(file, expected.toByteArray())
         }
     }
 
@@ -321,50 +344,48 @@ class MemorySyncManager private constructor(
      * 收集：把各来源的记忆拷进仓库工作树。
      *
      * 只覆盖内容不同的同名文件、不清理仓库里已有的内容——别的设备推上来的项目目录得留着。
-     * 同时回填两组仓库相对路径：所有本地条目的 [localPaths]，以及本机改动过的 [locallyModified]
-     * （后者决定分发时哪些本地文件绝不被仓库版本覆盖）。
+     * 每个根单独保留采集时的哈希。根目录原本不存在时允许补回，但不从空集推断删除。
      */
     private fun collect(
         repoDir: File,
-        localPaths: MutableSet<String>,
+        roots: List<LocalRoot>,
         locallyModified: MutableSet<String>,
-        scannedRoots: MutableSet<String>,
     ): CollectDetail {
         val copied = mutableListOf<String>()
         var unchanged = 0
         val failed = mutableListOf<String>()
-        localRoots().forEach { root ->
-            // 列不出文件（未挂载 / 无权限）时不算扫过：否则空集会被当成「这个目录本机一个文件都没有」。
-            if (!root.dir.isDirectory || root.dir.listFiles() == null) {
-                FileLogger.w(TAG, "跳过不可读的记忆目录（不参与删除判定）: ${root.dir.absolutePath}")
-                return@forEach
-            }
-            scannedRoots += root.repoPrefix
-            walkFiles(root.dir) { src, relWithin ->
-                // 人格文件有自己的一套 frontmatter（name/icon/style/lang），混进记忆同步就会被
-                // 当成普通条目对待。它只存在于本机，不进仓库。
-                if (isSoulFile(relWithin)) return@walkFiles
-                val rel = "${root.repoPrefix}/$relWithin"
-                localPaths += rel
-                val target = File(repoDir, rel)
-                // 跳过判据只看内容：长度相同不代表内容相同，mtime 跨设备、拷来拷去都不可信。
-                if (sameContent(target, src)) {
-                    unchanged++
-                    return@walkFiles
+        val hashes = mutableMapOf<LocalRoot, Map<String, String>>()
+        val scannedRoots = mutableSetOf<LocalRoot>()
+        for (root in roots) {
+            val snapshot = mutableMapOf<String, String>()
+            var path = root.repoPrefix
+            try {
+                val scanned = walkFiles(root.dir) { src, relWithin ->
+                    if (isSoulFile(relWithin)) return@walkFiles
+                    val rel = "${root.repoPrefix}/$relWithin"
+                    path = rel
+                    val sourceHash = files.fingerprint(src) ?: throw IOException("file_changed")
+                    snapshot[rel] = sourceHash
+                    val target = files.checked(repoDir, rel)
+                    if (files.fingerprint(target) == sourceHash) {
+                        unchanged++
+                    } else {
+                        locallyModified += rel
+                        files.atomicCopy(src, target, sourceHash)
+                        copied += rel
+                    }
+                    path = root.repoPrefix
                 }
-                runCatching {
-                    target.parentFile?.mkdirs()
-                    src.copyTo(target, overwrite = true)
-                    locallyModified += rel
-                    copied += rel
-                }.onFailure {
-                    failed += "$rel：${it.message ?: it.javaClass.simpleName}"
-                    FileLogger.w(TAG, "拷贝失败: ${src.absolutePath}", it)
-                }
+                hashes[root] = snapshot
+                if (scanned) scannedRoots += root
+            } catch (e: Exception) {
+                failed += "$path：${e.message ?: e.javaClass.simpleName}"
+                FileLogger.w(TAG, "收集失败: $path", e)
+                break
             }
         }
-        FileLogger.i(TAG, "收集完成：${copied.size} 个文件（内容未变跳过 $unchanged 个）")
-        return CollectDetail(copied, unchanged, failed)
+        if (failed.isEmpty()) FileLogger.i(TAG, "收集完成：${copied.size} 个文件（内容未变跳过 $unchanged 个）")
+        return CollectDetail(copied, unchanged, failed, hashes, scannedRoots)
     }
 
     /**
@@ -373,31 +394,33 @@ class MemorySyncManager private constructor(
      * 只动**本机没改过**的条目（[locallyModified] 之外）：本机改过的一律保留，冲突条目也在其中。
      * 于是「远端改了、本机没改」会更新本机；「双方都改」保持本机不变（远端版本已在 archive/）。
      */
-    private fun distribute(repoDir: File, locallyModified: Set<String>): DistributeDetail {
+    private fun distribute(repoDir: File, locallyModified: Set<String>, collected: CollectDetail): DistributeDetail {
         var restored = 0
         var localKept = 0
         val failed = mutableListOf<String>()
-        localRoots().forEach { root ->
-            val repoRoot = File(repoDir, root.repoPrefix)
-            walkFiles(repoRoot) { repoFile, relWithin ->
-                // 仓库里即使残留旧的人格文件，也不拿来覆盖本机那份。
-                if (isSoulFile(relWithin)) return@walkFiles
-                val rel = "${root.repoPrefix}/$relWithin"
-                if (rel in locallyModified) {
-                    localKept++
-                    return@walkFiles
+        for ((root, snapshot) in collected.hashes) {
+            var path = root.repoPrefix
+            try {
+                walkFiles(File(repoDir, root.repoPrefix)) { repoFile, relWithin ->
+                    if (isSoulFile(relWithin)) return@walkFiles
+                    val rel = "${root.repoPrefix}/$relWithin"
+                    if (rel in locallyModified) {
+                        localKept++
+                        return@walkFiles
+                    }
+                    path = rel
+                    val target = files.checked(root.dir, relWithin)
+                    when (files.copyIfUnchanged(target, snapshot[rel], repoFile)) {
+                        MemorySyncFiles.Publication.KEPT -> localKept++
+                        MemorySyncFiles.Publication.WRITTEN -> restored++
+                        MemorySyncFiles.Publication.UNCHANGED -> Unit
+                    }
+                    path = root.repoPrefix
                 }
-                val target = File(root.dir, relWithin)
-                if (sameContent(target, repoFile)) return@walkFiles
-                runCatching {
-                    target.parentFile?.mkdirs()
-                    repoFile.copyTo(target, overwrite = true)
-                    MemoryFileCache.invalidate(target)
-                    restored++
-                }.onFailure {
-                    failed += "$rel：${it.message ?: it.javaClass.simpleName}"
-                    FileLogger.w(TAG, "补回失败: ${target.absolutePath}", it)
-                }
+            } catch (e: Exception) {
+                failed += "$path：${e.message ?: e.javaClass.simpleName}"
+                FileLogger.w(TAG, "补回失败: $path", e)
+                break
             }
         }
         return DistributeDetail(restored, localKept, failed)
@@ -408,6 +431,8 @@ class MemorySyncManager private constructor(
         val copied: List<String> = emptyList(),
         val unchanged: Int = 0,
         val failed: List<String> = emptyList(),
+        val hashes: Map<LocalRoot, Map<String, String>> = emptyMap(),
+        val scannedRoots: Set<LocalRoot> = emptySet(),
     )
 
     /** distribute 的明细：[restored] 补回本机的条目数，[localKept] 本机改过而保留本机版本数，[failed] 补回失败项。 */
@@ -428,16 +453,23 @@ class MemorySyncManager private constructor(
     private suspend fun resolveRebaseConflicts(
         repoDir: File,
         locallyModified: MutableSet<String>,
+        collected: CollectDetail,
     ): RebaseResolution {
         var conflicts = 0
         var rounds = 0
         while (rebaseInProgress(repoDir) && rounds++ < MAX_REBASE_ROUNDS) {
             conflictedPaths().forEach { path ->
-                val archived = archiveRemoteVersion(repoDir, path)
-                run("git checkout --theirs -- ${quote(path)}")
-                // 必须在 git add 之前打标：待确认标记要跟着这次 rebase 提交一起进仓库。
-                markConflictPending(repoDir, path, archived)
-                run("git add -- ${quote(path)}")
+                try {
+                    val archived = archiveRemoteVersion(repoDir, path)
+                    val checkout = run("git checkout --theirs -- ${quote(path)}")
+                    if (checkout.exitCode != 0) throw IOException("无法保留本机版本")
+                    // 必须在 git add 之前打标：待确认标记要跟着这次 rebase 提交一起进仓库。
+                    markConflictPending(repoDir, path, archived, collected)
+                    if (run("git add -- ${quote(path)}").exitCode != 0) throw IOException("冲突暂存失败")
+                } catch (e: IOException) {
+                    run("git rebase --abort")
+                    return RebaseResolution(conflicts, "冲突处理失败：$path：${e.message}")
+                }
                 locallyModified += path
                 conflicts++
             }
@@ -455,11 +487,12 @@ class MemorySyncManager private constructor(
     /**
      * 把冲突条目的远端版本写进同目录的 `archive/remote-<名>`（`remote-` 前缀防重名）。
      *
-     * @return 归档文件的仓库相对路径；取不到远端版本或写盘失败时 null。
+     * @return 归档文件的仓库相对路径；没有远端版本时 null。
      */
     private suspend fun archiveRemoteVersion(repoDir: File, path: String): String? {
         val remote = run("git show ${quote(":2:$path")}")
         if (remote.exitCode != 0) return null
+        if (remote.outputTruncated) throw IOException("远端版本不完整")
         val dir = path.substringBeforeLast('/', "")
         val name = path.substringAfterLast('/')
         val archiveRel = if (dir.isEmpty()) {
@@ -467,19 +500,19 @@ class MemorySyncManager private constructor(
         } else {
             "$dir/$ARCHIVE_DIR/$REMOTE_ARCHIVE_PREFIX$name"
         }
-        return runCatching {
-            val target = File(repoDir, archiveRel)
-            target.parentFile?.mkdirs()
-            target.writeText(remote.output)
-            archiveRel
-        }.onFailure { FileLogger.w(TAG, "远端版本归档失败: $archiveRel", it) }.getOrNull()
+        files.atomicWrite(files.checked(repoDir, archiveRel), remote.output.toByteArray())
+        return archiveRel
     }
 
     /** 一条冲突的双方都标待确认；本机那份在仓库工作树与本机记忆目录里各标一次。 */
-    private fun markConflictPending(repoDir: File, path: String, archived: String?) {
+    private fun markConflictPending(repoDir: File, path: String, archived: String?, collected: CollectDetail) {
         markPending(File(repoDir, path), MemoryConflictSide.LOCAL)
         // 仓库副本会被下次 collect 用本机文件覆盖，所以本机原件也得标，否则标记下一轮就丢了。
-        localFileFor(path)?.let { markPending(it, MemoryConflictSide.LOCAL) }
+        for ((root, snapshot) in collected.hashes) {
+            val expected = snapshot[path] ?: continue
+            val target = files.checked(root.dir, path.removePrefix("${root.repoPrefix}/"))
+            markPending(target, MemoryConflictSide.LOCAL, expected)
+        }
         // 归档那份要标成对侧：它不参与生效，别在清单里被当成「本机正在用的约定」。
         archived?.let { markPending(File(repoDir, it), MemoryConflictSide.REMOTE) }
     }
@@ -491,8 +524,10 @@ class MemorySyncManager private constructor(
      * [side] 同时决定说明文案与它代表的那一侧，文案由 [MemoryConflictSide] 统一给出，
      * 渲染端按同一份文案把这一侧认回来。
      */
-    private fun markPending(file: File, side: MemoryConflictSide) {
-        val text = runCatching { file.readText() }.getOrNull() ?: return
+    private fun markPending(file: File, side: MemoryConflictSide, expectedLocal: String? = null) {
+        val current = files.read(file) ?: return
+        if (expectedLocal != null && current.hash != expectedLocal) return
+        val text = current.bytes.toString(Charsets.UTF_8)
         val normalized = text.replace("\r\n", "\n")
         val headEnd = if (normalized.startsWith("---\n")) normalized.indexOf("\n---", startIndex = 4) else -1
         val head = if (headEnd >= 0) normalized.substring(4, headEnd) else ""
@@ -504,10 +539,9 @@ class MemorySyncManager private constructor(
         if (descIndex >= 0) lines[descIndex] = appendMarkerToLine(lines[descIndex], marker)
         lines.add("pending: true")
         val body = if (headEnd >= 0) normalized.substring(headEnd) else "\n---\n$normalized"
-        runCatching {
-            file.writeText("---\n${lines.joinToString("\n")}$body")
-            MemoryFileCache.invalidate(file)
-        }.onFailure { FileLogger.w(TAG, "待确认标记写入失败: ${file.absolutePath}", it) }
+        val bytes = "---\n${lines.joinToString("\n")}$body".toByteArray()
+        if (expectedLocal == null) files.atomicWrite(file, bytes)
+        else files.publishIfUnchanged(file, expectedLocal, MemorySyncFile(bytes, MemorySyncFiles.hash(bytes)))
     }
 
     /** 把标记塞进 description 值：有引号就塞在收尾引号前，没有就整体包成双引号标量。 */
@@ -524,19 +558,6 @@ class MemorySyncManager private constructor(
         }
         return "$prefix $value"
     }
-
-    /** 仓库相对路径对应的本机记忆文件；项目在本机不可用（没有对应目录）时返回 null。 */
-    private fun localFileFor(repoPath: String): File? {
-        localRoots().forEach { root ->
-            val prefix = "${root.repoPrefix}/"
-            if (repoPath.startsWith(prefix)) return File(root.dir, repoPath.removePrefix(prefix))
-        }
-        return null
-    }
-
-    /** 上次提交里存在、本次远端与本机都不存在的条目：疑似在其他设备被删，仅报告不删除。 */
-    private fun pendingDeletions(base: Set<String>, local: Set<String>, remote: Set<String>): List<String> =
-        base.filter { it !in local && it !in remote }.sorted()
 
     /** 上一次异常中断留下的 rebase / merge 中间态，开工前先收干净。 */
     private suspend fun abortInterruptedState(repoDir: File) {
@@ -559,7 +580,7 @@ class MemorySyncManager private constructor(
     /** 远端分支上参与同步的条目（仓库相对路径），供疑似删除判定。 */
     private suspend fun readRemotePaths(ref: String): Set<String> {
         val out = run("git -c core.quotePath=false ls-tree -r --name-only ${quote(ref)}")
-        if (out.exitCode != 0) return emptySet()
+        if (out.exitCode != 0 || out.outputTruncated) throw IOException("读取远端记忆目录失败")
         return out.output.lineSequence()
             .map { it.trim() }
             .filter { it.startsWith("$GLOBAL_DIR/") || it.startsWith("$PROJECTS_DIR/") }
@@ -576,8 +597,12 @@ class MemorySyncManager private constructor(
             .forEach { ws ->
                 roots += LocalRoot("$PROJECTS_DIR/${projectKey(ws)}", File(File(ws.path, ".aharou"), "memory"))
             }
-        remoteProjectsRoot()?.listFiles()?.filter { it.isDirectory }?.forEach { keyDir ->
-            roots += LocalRoot("$PROJECTS_DIR/$REMOTE_PREFIX${keyDir.name}", keyDir)
+        val remote = remoteProjectsRoot()
+        if (remote != null) {
+            val children = remote.listFiles() ?: throw IOException("unreadable_directory: $PROJECTS_DIR")
+            children.filter { Files.isDirectory(it.toPath(), NOFOLLOW_LINKS) }.forEach { keyDir ->
+                roots += LocalRoot("$PROJECTS_DIR/$REMOTE_PREFIX${keyDir.name}", keyDir)
+            }
         }
         return roots
     }
@@ -589,25 +614,25 @@ class MemorySyncManager private constructor(
     }
 
     /** 递归遍历目录下的文件；符号链接一律跳过（详见 [walkInto]）。 */
-    private fun walkFiles(root: File, onFile: (File, String) -> Unit) = walkInto(root, "", onFile)
-
-    private fun walkInto(dir: File, prefix: String, onFile: (File, String) -> Unit) {
-        dir.listFiles()?.forEach { child ->
-            // 跳过符号链接（判断源侧）：循环链接会无限递归，指向目录外的链接会把不该同步的文件收进仓库。
-            if (isIgnored(child.name) || isSymlink(child)) return@forEach
-            val rel = if (prefix.isEmpty()) child.name else "$prefix/${child.name}"
-            if (child.isDirectory) walkInto(child, rel, onFile) else if (child.isFile) onFile(child, rel)
-        }
+    private fun walkFiles(root: File, onFile: (File, String) -> Unit): Boolean {
+        files.checked(root)
+        if (Files.notExists(root.toPath(), NOFOLLOW_LINKS)) return false
+        walkInto(root, "", onFile)
+        return true
     }
 
-    private fun isSymlink(file: File): Boolean =
-        runCatching { Files.isSymbolicLink(file.toPath()) }.getOrDefault(false)
-
-    /** 内容比对：长度或内容不同即视为不同（不用 mtime——它跨设备、拷来拷去都不可信）。 */
-    private fun sameContent(a: File, b: File): Boolean {
-        if (!a.isFile) return false
-        if (a.length() != b.length()) return false
-        return runCatching { a.readBytes().contentEquals(b.readBytes()) }.getOrDefault(false)
+    private fun walkInto(dir: File, prefix: String, onFile: (File, String) -> Unit) {
+        val children = dir.listFiles() ?: throw IOException("unreadable_directory: ${prefix.ifEmpty { dir.name }}")
+        children.forEach { child ->
+            // 跳过符号链接（判断源侧）：循环链接会无限递归，指向目录外的链接会把不该同步的文件收进仓库。
+            if (isIgnored(child.name) || Files.isSymbolicLink(child.toPath())) return@forEach
+            val rel = if (prefix.isEmpty()) child.name else "$prefix/${child.name}"
+            when {
+                Files.isDirectory(child.toPath(), NOFOLLOW_LINKS) -> walkInto(child, rel, onFile)
+                Files.isRegularFile(child.toPath(), NOFOLLOW_LINKS) -> onFile(child, rel)
+                else -> throw IOException("unreadable_entry: $rel")
+            }
+        }
     }
 
     /** 不跟着记忆走的东西：仓库自身的元数据、设备本地统计、临时文件。 */
@@ -636,9 +661,15 @@ class MemorySyncManager private constructor(
     private suspend fun addAndCommit() {
         val add = run("git add -A")
         if (add.exitCode != 0) throw IllegalStateException("暂存失败：${add.output.trim().take(200)}")
-        // 没有改动时 commit 会非零退出，这不是错误，故不判退出码。
+        val diff = run("git diff --cached --quiet --exit-code")
+        when (diff.exitCode) {
+            0 -> return
+            1 -> Unit
+            else -> throw IllegalStateException("检查暂存区失败：${diff.output.trim().take(200)}")
+        }
         // 用 -c 传署名而不是写进仓库配置：这个仓库是用户的，别留下我们的痕迹。
-        run("git -c user.name=$GIT_AUTHOR_NAME -c user.email=$GIT_AUTHOR_EMAIL commit -m ${quote("memory: ${timestamp()}")}")
+        val commit = run("git -c user.name=$GIT_AUTHOR_NAME -c user.email=$GIT_AUTHOR_EMAIL commit -m ${quote("memory: ${timestamp()}")}")
+        if (commit.exitCode != 0) throw IllegalStateException("提交失败：${commit.output.trim().take(200)}")
     }
 
     /** 仓库工作树（宿主路径）。 */

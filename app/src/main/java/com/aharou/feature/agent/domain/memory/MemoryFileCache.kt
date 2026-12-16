@@ -2,6 +2,7 @@ package com.aharou.feature.agent.domain.memory
 
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 进程级共享的记忆文件解析缓存。
@@ -19,6 +20,8 @@ internal object MemoryFileCache {
     )
 
     private val entries = ConcurrentHashMap<String, Entry>()
+    private val invalidations = AtomicLong()
+    internal val revision: Long get() = invalidations.get()
 
     fun listMemories(dir: File, scope: MemoryScope): List<Memory> {
         val dirKey = dir.absolutePath
@@ -59,6 +62,7 @@ internal object MemoryFileCache {
 
     fun invalidate(file: File) {
         entries.remove(file.absolutePath)
+        invalidations.incrementAndGet()
     }
 
     private fun pruneDirectory(dirKey: String, activeKeys: Set<String>) {

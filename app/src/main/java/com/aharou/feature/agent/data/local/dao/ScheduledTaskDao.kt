@@ -8,6 +8,29 @@ import androidx.room.Transaction
 import com.aharou.feature.agent.data.local.entity.ScheduledTaskEntity
 import kotlinx.coroutines.flow.Flow
 
+private const val PENDING_RUN_PREFIX = "aharou:pending-run:v1:"
+// 旧指令也可能以版本前缀开头，只有时间戳能原样转回十进制或为空时才按新格式处理。
+private const val ENCODED_PENDING_RUN =
+    "(pendingRunPrompt GLOB '$PENDING_RUN_PREFIX:*' OR pendingRunPrompt GLOB (" +
+        "'$PENDING_RUN_PREFIX' || CAST(substr(pendingRunPrompt, length('$PENDING_RUN_PREFIX') + 1) AS INTEGER) || ':*'))"
+
+internal data class PendingRun(val prompt: String, val claimedAt: Long?)
+
+internal fun ScheduledTaskEntity.pendingRun(): PendingRun? {
+    val stored = pendingRunPrompt?.takeIf { it.isNotEmpty() } ?: return null
+    if (stored.startsWith(PENDING_RUN_PREFIX)) {
+        val end = stored.indexOf(':', PENDING_RUN_PREFIX.length)
+        if (end >= 0) {
+            val stamp = stored.substring(PENDING_RUN_PREFIX.length, end)
+            val claimedAt = stamp.toLongOrNull()
+            if (stamp.isEmpty() || claimedAt?.toString() == stamp) {
+                return PendingRun(stored.substring(end + 1), claimedAt)
+            }
+        }
+    }
+    return PendingRun(stored, lastRunAt)
+}
+
 @Dao
 interface ScheduledTaskDao {
 
@@ -77,7 +100,10 @@ interface ScheduledTaskDao {
      * 返回受影响行数；0 表示已被别的路径认领，本次放弃——避免同一个到点时刻跑两遍。
      */
     @Query(
+        // 旧版本只存指令，须在覆盖 lastRunAt 的同一次更新中保留它原先的认领时间。
         "UPDATE scheduled_tasks SET nextRunAt = :nextRunAt, lastRunAt = :now, lastOutcome = 'dispatched', " +
+            "pendingRunPrompt = CASE WHEN pendingRunPrompt != '' AND NOT $ENCODED_PENDING_RUN " +
+            "THEN '$PENDING_RUN_PREFIX' || IFNULL(lastRunAt, '') || ':' || pendingRunPrompt ELSE pendingRunPrompt END, " +
             "runCount = runCount + 1, " +
             "updatedAt = :now WHERE id = :id AND nextRunAt = :expectedNextRunAt AND enabled = 1 " +
             "AND (maxRuns = 0 OR runCount < maxRuns)"
@@ -99,7 +125,8 @@ interface ScheduledTaskDao {
 
     /** 服务投递失败时原子落库并停用单次任务；用户已停用时不再挂起。 */
     @Query(
-        "UPDATE scheduled_tasks SET pendingRunPrompt = :prompt, lastOutcome = 'dispatched', " +
+        "UPDATE scheduled_tasks SET pendingRunPrompt = CASE WHEN :prompt = '' THEN '' " +
+            "ELSE '$PENDING_RUN_PREFIX' || :now || ':' || :prompt END, lastOutcome = 'dispatched', " +
             "enabled = CASE WHEN :disableOnce THEN 0 ELSE enabled END, updatedAt = :now " +
             "WHERE id = :id AND enabled = 1 AND lastRunAt = :now"
     )
@@ -112,10 +139,11 @@ interface ScheduledTaskDao {
     )
     suspend fun pendingRuns(): List<ScheduledTaskEntity>
 
-    /** 捡走：清掉挂起标记，避免下次启动再跑一遍。 */
+    /** 新格式直接比对挂起轮次和指令，旧格式仍需用 lastRunAt 区分同文的两轮。 */
     @Query(
-        "UPDATE scheduled_tasks SET pendingRunPrompt = NULL, updatedAt = :now " +
-            "WHERE id = :id AND pendingRunPrompt = :expectedPrompt AND lastRunAt IS :claimedAt"
+        "UPDATE scheduled_tasks SET pendingRunPrompt = NULL, updatedAt = :now WHERE id = :id AND (" +
+            "pendingRunPrompt = '$PENDING_RUN_PREFIX' || IFNULL(:claimedAt, '') || ':' || :expectedPrompt " +
+            "OR (pendingRunPrompt = :expectedPrompt AND lastRunAt IS :claimedAt AND NOT $ENCODED_PENDING_RUN))"
     )
     suspend fun clearPendingRun(id: String, expectedPrompt: String, claimedAt: Long?, now: Long): Int
 

@@ -4,6 +4,7 @@ import com.aharou.core.memory.MemoryUsageStore
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.container.ContainerInstaller
 import com.aharou.feature.agent.domain.memory.MemoryType
+import com.aharou.feature.agent.domain.model.isExplicitContinuation
 import com.aharou.feature.settings.data.repository.ExecutionModeHolder
 import com.aharou.feature.workspace.domain.ProjectAharouRoot
 import javax.inject.Inject
@@ -224,12 +225,12 @@ class MemoryRepository @Inject constructor(
      * 用于注入清单的缓存失效：清单按会话缓存（保 KV 缓存），但话题换掉后旧清单就该让位，
      * 否则上一话题算出来的记忆会长期占着位置，新话题相关的条目永远进不来。
      * 判据是切词后的重叠系数（交集 / 较短一侧），对「任务从改 A 变成改 B」这类换题敏感。
-     * [current] 为空或只有一个词（「继续」「嗯」这类延续性输入）时一律当作没换题，避免误重排。
+     * 空输入和明确的延续语不换题，单独一个实义词也可能是新的主题。
      */
     fun isTopicDrift(previous: String, current: String): Boolean {
-        if (current.isBlank()) return false
+        if (current.isBlank() || isExplicitContinuation(current)) return false
         val next = termsOf(current).toHashSet()
-        if (next.size <= 1) return false
+        if (next.isEmpty()) return false
         if (previous.isBlank()) return true
         val prev = termsOf(previous).toHashSet()
         if (prev.isEmpty()) return true

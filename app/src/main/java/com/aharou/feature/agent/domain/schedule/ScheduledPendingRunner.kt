@@ -2,6 +2,7 @@ package com.aharou.feature.agent.domain.schedule
 
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.data.local.dao.ScheduledTaskDao
+import com.aharou.feature.agent.data.local.dao.pendingRun
 
 /**
  * 把「已认领但没跑起来」的定时任务捡起来跑。
@@ -16,16 +17,16 @@ class ScheduledPendingRunner(
 ) {
     suspend fun drain() {
         dao.pendingRuns().forEach { task ->
-            val prompt = task.pendingRunPrompt?.takeIf { it.isNotEmpty() } ?: return@forEach
-            if (dao.clearPendingRun(task.id, prompt, task.lastRunAt, System.currentTimeMillis()) == 0) return@forEach
+            val pending = task.pendingRun() ?: return@forEach
+            if (dao.clearPendingRun(task.id, pending.prompt, pending.claimedAt, System.currentTimeMillis()) == 0) return@forEach
             runScheduledTask(
                 ScheduledRunRequest(
                     taskId = task.id,
                     taskName = task.name,
-                    prompt = prompt,
+                    prompt = pending.prompt,
                     targetSessionId = task.targetSessionId,
                     workspacePath = task.workspacePath,
-                    claimedAt = task.lastRunAt,
+                    claimedAt = pending.claimedAt,
                 )
             )
         }

@@ -76,7 +76,6 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
-import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -115,7 +114,7 @@ class BackupManagerImpl @Inject constructor(
 
     private val importStaging = BackupImportStaging(context.cacheDir)
     private val importMutex = Mutex()
-    private val rollbacksRecovered = AtomicBoolean(false)
+    private val rollbacksRecovered by lazy { BackupRestoreChanges.recoverPendingRollbacks(context.filesDir) }
     private lateinit var restoreChanges: BackupRestoreChanges
     private lateinit var restoreArchiveStore: MessageArchiveStore
 
@@ -127,12 +126,6 @@ class BackupManagerImpl @Inject constructor(
         writeRestoreStream = { target, stream -> restoreChanges.write(target, stream) },
         checkRestoreTarget = { restoreChanges.checkTarget(it) }
     )
-
-    private fun ensurePendingRollbacksRecovered() {
-        if (rollbacksRecovered.compareAndSet(false, true)) {
-            BackupRestoreChanges.recoverPendingRollbacks(context.filesDir)
-        }
-    }
 
     private fun currentSchemaVersion(): Int = AgentDatabase.SCHEMA_VERSION
 
@@ -150,7 +143,7 @@ class BackupManagerImpl @Inject constructor(
         pluginIds: Set<String>
     ) {
         withContext(Dispatchers.IO) {
-            ensurePendingRollbacksRecovered()
+            rollbacksRecovered
             val pw = password?.takeIf { it.isNotEmpty() }
             val effectivePlugins = pluginIds.ifEmpty {
                 if (options.appSettings) pluginArchive.eligibleExportPluginIds() else emptySet()
@@ -182,7 +175,7 @@ class BackupManagerImpl @Inject constructor(
 
     override suspend fun cleanupStaleStagingFiles() =
         withContext(Dispatchers.IO) {
-            ensurePendingRollbacksRecovered()
+            rollbacksRecovered
             importStaging.cleanupStale()
         }
 
@@ -247,7 +240,7 @@ class BackupManagerImpl @Inject constructor(
             FileLogger.i(TAG, "导入备份开始（${if (pw != null) "加密" else "明文"}${if (selectedWorkspaces != null) "，勾选工作区=${selectedWorkspaces.size}个" else "，全量"}，供应商冲突处置=$providerConflict）")
             runCatching {
                 importMutex.withLock {
-                    ensurePendingRollbacksRecovered()
+                    rollbacksRecovered
                     val directory = restoreDirectory()
                     val changes = BackupRestoreChanges(directory)
                     val pluginTracker = PluginRestoreTracker(pluginArchive)
@@ -275,7 +268,11 @@ class BackupManagerImpl @Inject constructor(
                                     importContext.ensureActive()
                                     result.copy(secretsUnavailable = unreadableSecrets.getAndSet(0))
                                 }
-                            }.also { committed = true }
+                            }.also {
+                                committed = true
+                                runCatching { changes.markCommitted() }
+                                    .onFailure { FileLogger.w(TAG, "导入已提交，停用回滚清单失败", it) }
+                            }
                         }
                         pluginTracker.finish(stats)
                         runCatching { workspaceRepository.refreshAfterBackupRestore() }
@@ -307,6 +304,7 @@ class BackupManagerImpl @Inject constructor(
         return withContext(Dispatchers.IO) {
             FileLogger.i(TAG, "导入预览开始（${if (pw != null) "加密" else "明文"}）")
             runCatching {
+                rollbacksRecovered
                 openTar(input, pw).use { source ->
                     val directory = restoreDirectory()
                     try {

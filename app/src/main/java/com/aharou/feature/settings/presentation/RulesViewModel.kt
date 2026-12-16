@@ -71,8 +71,8 @@ class RulesViewModel @Inject constructor(
             val projectRoot = workspaceRepository.currentPath()
             val loaded = withContext(Dispatchers.IO) {
                 RulesUiState(
-                    global = rules.readGlobal(),
-                    project = rules.readProject(projectRoot),
+                    global = runCatching { rules.readGlobal() }.getOrNull(),
+                    project = runCatching { rules.readProject(projectRoot) }.getOrNull(),
                     builtin = ruleRepository.listAllRules(),
                     hasWorkspace = projectRoot.isNotBlank(),
                     loading = false
@@ -182,10 +182,14 @@ class RulesViewModel @Inject constructor(
         val dir = dirOf(target.scope) ?: return
         val fragment = target.fragment
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
+            val deleted = withContext(Dispatchers.IO) {
                 runCatching {
                     if (fragment != null) rules.deleteFragment(dir, fragment) else rules.deleteRuleFile(dir)
-                }
+                }.getOrDefault(false)
+            }
+            if (!deleted) {
+                _state.update { it.copy(failedScope = target.scope) }
+                return@launch
             }
             _state.update { it.copy(editing = null, editingContent = "", editingName = "") }
             refresh()
@@ -251,21 +255,19 @@ class RulesViewModel @Inject constructor(
         viewModelScope.launch {
             val saved = withContext(Dispatchers.IO) {
                 runCatching {
-                    rules.saveFragment(dir, normalized, content)
-                    val previous = target.fragment
-                    if (!target.isNew && previous != null && previous != normalized) {
-                        rules.deleteFragment(dir, previous)
-                    }
+                    rules.saveFragment(dir, normalized, content, previousName = target.fragment)
                 }.isSuccess
             }
             _state.update {
+                if (it.editing != target) return@update it.copy(saving = false)
                 it.copy(
                     saving = false,
                     savedScope = if (saved) target.scope else null,
                     failedScope = if (saved) null else target.scope,
                     fragmentError = if (saved) null else FragmentError.IO,
                     editing = if (saved) it.editing?.copy(fragment = normalized, isNew = false) else it.editing,
-                    editingName = if (saved) normalized else it.editingName
+                    editingName = if (saved) normalized else it.editingName,
+                    editingContent = if (saved && normalized != target.fragment) content else it.editingContent
                 )
             }
             if (saved) refresh()
