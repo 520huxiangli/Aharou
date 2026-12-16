@@ -24,7 +24,7 @@ class ConfigModelTestActionTest {
         assertTrue(action.execute(emptyMap()) is ToolResult.Error)
         coEvery { providers.getProviderById("missing") } returns null
         assertTrue(action.execute(mapOf("provider_id" to JsonPrimitive("missing"), "model" to JsonPrimitive("model"))) is ToolResult.Error)
-        coVerify(exactly = 0) { service.testModel(any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { service.testModel(any<AIProviderConfig>(), any()) }
     }
 
     @Test fun resultDoesNotReflectCredentialsOrRawResponseAndNeverSaves() = runTest {
@@ -33,7 +33,7 @@ class ConfigModelTestActionTest {
         io.mockk.every { provider.firstUsableApiKey } returns "fixture-secret"
         io.mockk.every { provider.type } returns ProviderType.OPENAI
         coEvery { providers.getProviderById("provider") } returns provider
-        coEvery { service.testModel(any(), any(), any(), any(), any(), any(), any()) } returns ModelTestResult(
+        coEvery { service.testModel(provider, "model") } returns ModelTestResult(
             false, 12, "fixture-secret", responseCode = 200, responseBody = "fixture-secret")
         val result = action.execute(mapOf("provider_id" to JsonPrimitive("provider"), "model" to JsonPrimitive("model")))
         assertTrue(result is ToolResult.Success)

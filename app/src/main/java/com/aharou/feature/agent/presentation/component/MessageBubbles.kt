@@ -23,7 +23,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.LocalTextSelectionColors
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.text.selection.TextSelectionColors
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -32,7 +31,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -49,7 +47,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
-import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -944,20 +941,3 @@ private fun linkifyUserText(text: String, linkColor: Color): AnnotatedString =
         }
         if (index < text.length) append(text.substring(index))
     }
-
-/**
- * 消息正文的选择容器。
- *
- * Compose 在选区所在的 Selectable 被卸载时不会收起浮动菜单：菜单留在屏上，重建时选区已空，
- * 「复制」因 enabled=false 被整项丢弃，只剩「全选」，且反复长按也刷不回来。
- * 消息列表回收、分块重组、Markdown 兑底换真渲染都会走到这个分支，
- * 所以容器离场时主动把工具条收掉，让用户重新选，而不是留一个死菜单。
- */
-@Composable
-private fun SelectableMessageContainer(content: @Composable () -> Unit) {
-    val toolbar = LocalTextToolbar.current
-    DisposableEffect(Unit) {
-        onDispose { runCatching { toolbar.hide() } }
-    }
-    SelectionContainer(content = content)
-}

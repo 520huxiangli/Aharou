@@ -262,10 +262,9 @@ class OpenAIAdapter @Inject constructor(
         }
     }
 
-    /**
-     * Responses 请求体。system prompt 作为首个 message item 进 `input`（与顶层 `instructions` 等价，
-     * 服务端同样按首条 system 消息处理），因此不再单独发 `instructions`。
-     */
+    // Codex 账号端点用顶层 instructions；普通 Responses 保留原有消息布局。
+    internal val usesAccountInstructions: Boolean
+        get() = credentialMode == CredentialMode.OAUTH && useResponseApi
     internal fun buildResponsesRequest(
         systemPrompt: String,
         messages: List<AgentMessage>,
@@ -282,7 +281,7 @@ class OpenAIAdapter @Inject constructor(
             // 官方 Responses 默认会在服务端留存会话上下文；显式关掉，避免服务端存储对话。
             "store" to false,
             "input" to buildResponsesInput(
-                systemPrompt = systemPrompt,
+                systemPrompt = if (usesAccountInstructions) "" else systemPrompt,
                 systemRole = systemRoleForModel(),
                 messages = messages,
                 // DeepSeek 思考模式：带 tools 的请求必须把历史每轮的思考内容回传（同 Chat
@@ -290,6 +289,7 @@ class OpenAIAdapter @Inject constructor(
                 includeReasoningItems = isDeepSeek
             )
         )
+        if (usesAccountInstructions) request["instructions"] = systemPrompt
         buildResponsesTools(tools)?.let {
             request["tools"] = it
             request["tool_choice"] = "auto"
@@ -406,11 +406,11 @@ class OpenAIAdapter @Inject constructor(
     // Flow 异常透明性违规（IllegalStateException），channel 的 send 不受该检查约束。
     ): Flow<AIStreamChunk> = gatedStream(channelFlow {
         if (useResponseApi) {
-            if (useResponseWebSocket) {
-                this@OpenAIAdapter.streamViaResponsesWebSocket(this, systemPrompt, messages, tools, reasoningEffort, fastMode)
-            } else {
-                streamViaResponses(systemPrompt, messages, tools, reasoningEffort, fastMode)
-            }
+            if (useResponseWebSocket && this@OpenAIAdapter.streamViaResponsesWebSocket(
+                    this, systemPrompt, messages, tools, reasoningEffort, fastMode
+                )) return@channelFlow
+            coroutineContext.ensureActive()
+            streamViaResponses(systemPrompt, messages, tools, reasoningEffort, fastMode)
             return@channelFlow
         }
 
@@ -462,7 +462,7 @@ class OpenAIAdapter @Inject constructor(
                     } else false
                 },
                 attemptOnce = { onContent ->
-                    withFirstContentTimeout(firstByteTimeoutMs) { firstContent ->
+                    withTimedSse(firstByteTimeoutMs, "chat") { firstContent, timing ->
             val textBuilder = StringBuilder()
             val budget = StreamBudget()
             // tool_call index -> 累积中的工具调用（保序）。
@@ -476,7 +476,7 @@ class OpenAIAdapter @Inject constructor(
             var streamCacheCreationTokens = 0
 
             val body = withOAuthRefreshRetry {
-                firstContent.awaitBody(
+                timing.awaitBody(firstContent,
                     api.streamChatCompletion(
                         url = resolveApiUrl(),
                         authorization = openAIAuthorizationHeader(),
@@ -506,9 +506,7 @@ class OpenAIAdapter @Inject constructor(
                             throw IOException(interruptedMessage("未收到 [DONE] 结束标记", rawHead.text()))
                         }
                         idleWatchdog.touch()
-                        if (rawHead.noteIfOther(line)) continue
-                        val data = line.removePrefix("data:").trim()
-                        if (data.isEmpty()) continue
+                        val data = timing.data(line, rawHead) ?: continue
                         sseLog.append(line)
                         if (data == "[DONE]") break
                         val obj = runCatching { JsonParser.parseString(data).asJsonObject }.getOrNull() ?: continue
@@ -543,7 +541,7 @@ class OpenAIAdapter @Inject constructor(
                                     textBuilder.append(c)
                                     firstContent.receivedContent()
                                     onContent()
-                                    send(AIStreamChunk.TextDelta(c))
+                                    send(timing.output(AIStreamChunk.TextDelta(c)))
                                 }
                             }
                             // 思考过程增量：标准 OpenAI 走 reasoning_content，部分第三方兼容服务
@@ -560,7 +558,7 @@ class OpenAIAdapter @Inject constructor(
                                 budget.add(reasoningText)
                                 firstContent.receivedContent()
                                 onContent()
-                                send(AIStreamChunk.ReasoningDelta(reasoningText))
+                                send(timing.output(AIStreamChunk.ReasoningDelta(reasoningText)))
                             }
                             // 工具调用增量：按 index 聚合 id/name/arguments 片段。
                             // 有些模型（如 DeepSeek）在后续增量 chunk 中只传 arguments 片段，
@@ -580,7 +578,7 @@ class OpenAIAdapter @Inject constructor(
                                     fn.get("name")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotEmpty() }?.let { name ->
                                         // 首次拿到工具名（后续增量只给 arguments 片段）：通知 UI
                                         // 「模型准备调什么」，免得长参数流式期间一直停在「正在思考」
-                                        if (acc.name.isEmpty()) send(AIStreamChunk.ToolCallDeclared(name))
+                                        if (acc.name.isEmpty()) send(timing.output(AIStreamChunk.ToolCallDeclared(name)))
                                         acc.name = name
                                     }
                                     fn.get("arguments")?.takeIf { !it.isJsonNull }?.asString?.let { piece ->
@@ -617,7 +615,10 @@ class OpenAIAdapter @Inject constructor(
             val toolCalls = toolAccs.values
                 .filter { it.id.isNotEmpty() || it.name.isNotEmpty() }
                 .map { acc -> ToolCall(id = acc.id, name = acc.name, arguments = parseToolArguments(acc.args.toString())) }
-            send(AIStreamChunk.Final(sanitizeTruncatedToolCalls(AIResponse(content = textBuilder.toString(), toolCalls = toolCalls, stopReason = finishReason, inputTokens = streamInputTokens, outputTokens = streamOutputTokens, cachedInputTokens = streamCachedInputTokens, cacheCreationTokens = streamCacheCreationTokens, images = streamedImages))))
+            val response = AIResponse(content = textBuilder.toString(), toolCalls = toolCalls, stopReason = finishReason,
+                inputTokens = streamInputTokens, outputTokens = streamOutputTokens, cachedInputTokens = streamCachedInputTokens,
+                cacheCreationTokens = streamCacheCreationTokens, images = streamedImages)
+            send(timing.output(AIStreamChunk.Final(sanitizeTruncatedToolCalls(response))))
                     }
             },
             onRetry = { attempt, max, error -> send(AIStreamChunk.Retrying(attempt, max, error)) }
@@ -665,12 +666,12 @@ class OpenAIAdapter @Inject constructor(
                     } else false
                 },
                 attemptOnce = { onContent ->
-                    withFirstContentTimeout(firstByteTimeoutMs) { firstContent ->
+                    withTimedSse(firstByteTimeoutMs, "responses") { firstContent, timing ->
                     val acc = ResponsesStreamAccumulator()
                     val argProgress = ToolArgProgressSampler()
 
                     val body = withOAuthRefreshRetry {
-                        firstContent.awaitBody(
+                        timing.awaitBody(firstContent,
                             api.streamResponses(
                                 url = resolveApiUrl(),
                                 authorization = openAIAuthorizationHeader(),
@@ -695,9 +696,7 @@ class OpenAIAdapter @Inject constructor(
                                     interruptedMessage("未收到 response.completed 结束事件", rawHead.text())
                                 )
                                 idleWatchdog.touch()
-                                if (rawHead.noteIfOther(line)) continue
-                                val data = line.removePrefix("data:").trim()
-                                if (data.isEmpty()) continue
+                                val data = timing.data(line, rawHead) ?: continue
                                 sseLog.append(line)
                                 // 官方 Responses 不发 [DONE]，但部分兼容服务会补发，收到即视为流结束。
                                 if (data == "[DONE]") break
@@ -730,19 +729,19 @@ class OpenAIAdapter @Inject constructor(
                                     is ResponsesDelta.Text -> {
                                         firstContent.receivedContent()
                                         onContent()
-                                        send(AIStreamChunk.TextDelta(delta.text))
+                                        send(timing.output(AIStreamChunk.TextDelta(delta.text)))
                                     }
                                     // 思考增量仅用于 UI 展示，不计入正文；收到即说明连接已活，取消首字节超时。
                                     is ResponsesDelta.Reasoning -> {
                                         firstContent.receivedContent()
                                         onContent()
-                                        send(AIStreamChunk.ReasoningDelta(delta.text))
+                                        send(timing.output(AIStreamChunk.ReasoningDelta(delta.text)))
                                     }
                                     // 工具名先于参数到达：通知 UI 提前把状态换成具体场景
                                     is ResponsesDelta.ToolCallDeclared -> {
                                         firstContent.receivedContent()
                                         onContent()
-                                        send(AIStreamChunk.ToolCallDeclared(delta.name))
+                                        send(timing.output(AIStreamChunk.ToolCallDeclared(delta.name)))
                                     }
                                     null -> {}
                                 }
@@ -753,7 +752,7 @@ class OpenAIAdapter @Inject constructor(
                         }
                     }
 
-                    send(AIStreamChunk.Final(sanitizeTruncatedToolCalls(acc.toResponse())))
+                    send(timing.output(AIStreamChunk.Final(sanitizeTruncatedToolCalls(acc.toResponse()))))
                     }
                 },
                 onRetry = { attempt, max, error -> send(AIStreamChunk.Retrying(attempt, max, error)) }

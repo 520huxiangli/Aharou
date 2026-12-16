@@ -470,10 +470,8 @@ suspend fun AIProvider.oauthAccessToken(forceRefresh: Boolean = false): String? 
         ?: throw OAuthLoginRequiredException("OAuth 凭据提供者未装配，请重新登录")
     return try {
         provider(forceRefresh)
-    } catch (e: OAuthLoginRequiredException) {
-        throw e
-    } catch (e: Exception) {
-        throw OAuthLoginRequiredException("OAuth 凭据已失效，请重新登录：${e.message ?: e.javaClass.simpleName}", e)
+    } catch (e: com.aharou.feature.auth.domain.OAuthReauthRequiredException) {
+        throw OAuthLoginRequiredException(e.message.orEmpty(), e)
     }
 }
 

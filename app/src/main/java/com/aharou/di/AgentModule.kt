@@ -230,6 +230,7 @@ object AgentModule {
             .eventListenerFactory(EventListener.Factory { call ->
                 object : EventListener() {
                     private val callId = Integer.toHexString(System.identityHashCode(call))
+                    private val requestId = Integer.toHexString(System.identityHashCode(call.request()))
                     private val host = call.request().url.host
                     private var callStartNanos = 0L
                     private var exchange: HttpExchangeTiming? = null
@@ -249,7 +250,7 @@ object AgentModule {
                             "call=$callId host=$host connection=$connectionId protocol=$protocol " +
                                 "stage=$stage lastStage=$lastStage totalMs=$totalMs" +
                                 (connectMs?.let { " connectMs=$it" } ?: "") +
-                                exchange?.logFields(callStartNanos).orEmpty() + details
+                                exchange?.logFields(callStartNanos).orEmpty() + " requestId=$requestId" + details
                         )
                     }
 
@@ -315,12 +316,12 @@ object AgentModule {
                     }
 
                     override fun requestBodyEnd(call: Call, byteCount: Long) {
-                        exchange?.requestBodyEnd(System.nanoTime())
+                        exchange?.requestBodyEnd(System.nanoTime(), byteCount)
                         lastStage = "requestBodyEnd"
                     }
 
                     override fun responseHeadersEnd(call: Call, response: Response) {
-                        exchange?.responseHeadersEnd(System.nanoTime())
+                        exchange?.responseHeadersEnd(System.nanoTime(), response.headers("Accept-Encoding"))
                         lastStage = "responseHeadersEnd"
                     }
 

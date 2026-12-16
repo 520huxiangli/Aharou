@@ -3,7 +3,16 @@ package com.aharou.feature.settings.data.remote
 import android.content.Context
 import com.aharou.R
 import com.aharou.feature.agent.domain.provider.joinUrl
+import com.aharou.feature.auth.domain.OAuthReauthRequiredException
+import com.aharou.feature.auth.domain.ProviderOAuthKind
+import com.aharou.feature.auth.domain.ProviderOAuthService
+import com.aharou.feature.auth.domain.accountHeaders
+import com.aharou.feature.auth.domain.accountRoute
+import com.aharou.feature.auth.domain.isOpenRouterLogin
+import com.aharou.feature.settings.domain.model.AIProviderConfig
+import com.aharou.feature.settings.domain.model.ProviderCredentialType
 import com.aharou.feature.settings.domain.model.ProviderType
+import kotlinx.coroutines.CancellationException
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.InterruptedIOException
 import java.net.ConnectException
@@ -73,6 +82,94 @@ class ModelApiService @Inject constructor(
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
+    @Inject lateinit var oauthService: ProviderOAuthService
+
+    /** 只在用户选择账号时走授权服务，不能把旧中转地址或旧 Key 混进账号请求。 */
+    private suspend fun <T> withAccount(
+        provider: AIProviderConfig,
+        execute: suspend (ProviderOAuthKind, Map<String, String>) -> T,
+        unauthorized: (T) -> Boolean
+    ): T {
+        val source = if (provider.isOpenRouterLogin) null else oauthService.tokenSource(provider.id)
+        val kind = if (source == null) ProviderOAuthKind.OPENROUTER else requireNotNull(source.oauthKind())
+        require(kind.providerType == provider.type)
+        suspend fun attempt(force: Boolean): T {
+            val token = source?.accessToken(force) ?: provider.apiKey
+            require(token.isNotBlank())
+            val headers = provider.accountHeaders().toMutableMap()
+            if (kind == ProviderOAuthKind.CLAUDE) {
+                headers["anthropic-version"] = "2023-06-01"
+                headers["anthropic-beta"] = "oauth-2025-04-20"
+            }
+            if (source != null) headers.putAll(source.extraHeaders())
+            headers["Authorization"] = "Bearer $token"
+            return execute(kind, headers)
+        }
+        val first = attempt(false)
+        return if (source != null && unauthorized(first)) attempt(true) else first
+    }
+
+    private fun accountFailure(error: Throwable): ModelTestResult {
+        if (error is CancellationException) throw error
+        val message = when (error) {
+            is OAuthReauthRequiredException -> R.string.provider_oauth_reauth_required
+            is java.io.IOException -> R.string.about_network_error
+            else -> R.string.provider_test_response_error
+        }
+        return ModelTestResult(false, 0, context.getString(message))
+    }
+
+    // 不把账号响应中可能回显的个人信息、授权头或服务端原文传给测试面板或插件。
+    private fun ModelTestResult.accountSummary(): ModelTestResult = ModelTestResult(
+        success, latencyMs,
+        when {
+            success -> message
+            responseCode == 0 -> context.getString(R.string.about_network_error)
+            responseCode !in 200..299 -> context.getString(R.string.provider_fetch_http_error, responseCode, latencyMs)
+            else -> context.getString(R.string.provider_test_response_invalid)
+        }, requestUrl = requestUrl, responseCode = responseCode
+    )
+
+    suspend fun fetchModels(provider: AIProviderConfig): Result<FetchModelsResult> {
+        if (provider.credentialType != ProviderCredentialType.OAUTH && !provider.isOpenRouterLogin) {
+            val key = provider.firstUsableApiKey
+            return fetchModels(provider.baseUrlForKey(key), key, provider.type, provider.useFullUrl, provider.customHeaders)
+        }
+        return try {
+            val result = withAccount(provider, { kind, headers ->
+                fetchModels(kind.accountRoute().modelsUrl, "", provider.type, true, headers)
+            }, { (it.exceptionOrNull() as? FetchModelsException)?.debugInfo?.responseCode == 401 })
+            result.fold(
+                onSuccess = { Result.success(it.copy(debugInfo = it.debugInfo.accountSummary())) },
+                onFailure = { error ->
+                    val info = (error as? FetchModelsException)?.debugInfo?.accountSummary() ?: accountFailure(error)
+                    Result.failure(FetchModelsException(info.message, info))
+                }
+            )
+        } catch (e: Exception) {
+            val info = accountFailure(e)
+            Result.failure(FetchModelsException(info.message, info))
+        }
+    }
+
+    suspend fun testModel(provider: AIProviderConfig, model: String): ModelTestResult {
+        if (provider.credentialType != ProviderCredentialType.OAUTH && !provider.isOpenRouterLogin) {
+            val key = provider.firstUsableApiKey
+            return testModel(provider.baseUrlForKey(key), key, provider.type, provider.useFullUrl, provider.useResponseApi, model, provider.customHeaders)
+        }
+        return try {
+            withAccount(provider, { kind, headers ->
+                val route = kind.accountRoute()
+                withContext(Dispatchers.IO) {
+                    testModelOnce(System.nanoTime(), route.baseUrl, "", provider.type, route.fullUrl,
+                        kind.forcesResponsesApi, model, headers).result.accountSummary()
+                }
+            }, { it.responseCode == 401 })
+        } catch (e: Exception) {
+            accountFailure(e)
+        }
+    }
+
     /** 拉取提供商可用模型列表（OpenAI 兼容 / Anthropic 均为 GET /v1/models，Gemini 为 GET /v1beta/models）。 */
     suspend fun fetchModels(
         baseUrl: String,
@@ -127,7 +224,11 @@ class ModelApiService @Inject constructor(
                 // 直接 jsonArray 会抛序列化异常把真实原因盖掉，故先判定类型再取。
                 val jsonObj = runCatching { json.parseToJsonElement(body) }.getOrNull() as? JsonObject
                 val data = jsonObj?.let { obj ->
-                    if (type == ProviderType.GEMINI) obj["models"] as? JsonArray else obj["data"] as? JsonArray
+                    when {
+                        type == ProviderType.GEMINI -> obj["models"] as? JsonArray
+                        url == ProviderOAuthKind.OPENAI_CODEX.accountRoute().modelsUrl -> (obj["models"] ?: obj["data"]) as? JsonArray
+                        else -> obj["data"] as? JsonArray
+                    }
                 } ?: run {
                     val serverError = jsonObj?.let { serverErrorMessage(it) }
                     val message = if (serverError != null) {
@@ -155,8 +256,10 @@ class ModelApiService @Inject constructor(
                     throw FetchModelsException(message, debug)
                 }
 
-                val modelList = data.mapNotNull { 
-                        it.jsonObject[if (type == ProviderType.GEMINI) "name" else "id"]?.jsonPrimitive?.contentOrNull 
+                val modelList = data.mapNotNull { item ->
+                        val entry = item as? JsonObject ?: return@mapNotNull null
+                        val id = if (type == ProviderType.GEMINI) entry["name"] else entry["id"] ?: entry["slug"]
+                        (id as? JsonPrimitive)?.contentOrNull
                     }
                     .map { if (type == ProviderType.GEMINI) it.removePrefix("models/") else it }
                     .filter { it.isNotBlank() }
@@ -255,7 +358,9 @@ class ModelApiService @Inject constructor(
                 // 仍打到 chat/completions 会被服务端以「missing field `messages`」拒绝。
                 val path = if (protocol == ModelTestProtocol.RESPONSES) "v1/responses" else "v1/chat/completions"
                 val u = if (useFullUrl) baseUrl else joinUrl(baseUrl, path)
-                if (protocol == ModelTestProtocol.RESPONSES) {
+                if (u == ProviderOAuthKind.OPENAI_CODEX.accountRoute().baseUrl && protocol == ModelTestProtocol.RESPONSES) {
+                    u to """{"model":${model.jsonStr()},"instructions":"Reply briefly.","input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}],"stream":true,"store":false}"""
+                } else if (protocol == ModelTestProtocol.RESPONSES) {
                     // 有的网关（如 Jarvis）只接受流式 Responses，非流式直接 400 stream_required。
                     u to """{"model":${model.jsonStr()},"input":[{"role":"user","content":"hi"}],"stream":true}"""
                 } else {

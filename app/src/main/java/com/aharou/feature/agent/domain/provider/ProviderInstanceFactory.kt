@@ -7,6 +7,9 @@ import com.aharou.feature.agent.domain.middleware.applyProviderMiddleware
 import com.aharou.feature.agent.domain.middleware.applyProviderParamOverrides
 import com.aharou.feature.auth.domain.ProviderOAuthKind
 import com.aharou.feature.auth.domain.ProviderOAuthService
+import com.aharou.feature.auth.domain.accountHeaders
+import com.aharou.feature.auth.domain.accountRoute
+import com.aharou.feature.auth.domain.isOpenRouterLogin
 import com.aharou.feature.settings.data.remote.ModelMetadataService
 import com.aharou.feature.settings.data.repository.GeneralSettingsRepository
 import com.aharou.feature.settings.data.repository.ProviderKeyRotator
@@ -63,10 +66,13 @@ class ProviderInstanceFactory @Inject constructor(
             provider.keyEntry = null
             provider.keySwitcher = null
             val tokenSource = oauthService.tokenSource(config.id)
-            oauthKind = tokenSource.oauthKind()
+            oauthKind = requireNotNull(tokenSource.oauthKind()).also { require(it.providerType == config.type) }
             provider.oauthTokenProvider = { forceRefresh -> tokenSource.accessToken(forceRefresh) }
             provider.oauthHeaderProvider = { tokenSource.extraHeaders() }
-            provider.baseUrl = config.baseUrl
+        } else if (config.isOpenRouterLogin) {
+            require(config.type == ProviderType.OPENAI)
+            provider.apiKey = config.apiKey
+            oauthKind = ProviderOAuthKind.OPENROUTER
         } else {
             // 多 Key 由轮换器决定本次用哪个（同一作用域内粘住）；无 Key 供应商（免鉴权本地网关等）置空照发。
             val activeKeys = config.effectiveApiKeys
@@ -113,35 +119,16 @@ class ProviderInstanceFactory @Inject constructor(
         provider.model = applyProviderMiddleware(
             config.requestMiddleware, config.id, config.type.name, config.effectiveModel, ""
         ).actualModel
-        provider.useFullUrl = config.useFullUrl
-        // OAuth 各家的聊天端点不是同一套版本路径：Codex 是 /backend-api/codex/responses（无 /v1），
-        // Copilot 是 /chat/completions；这里用完整 URL 覆盖，避免 OpenAIAdapter 再拼 v1。
-        if (oauthKind != null && provider.baseUrl.isBlank()) {
-            provider.baseUrl = oauthKind.suggestedBaseUrl
-        }
-        when (oauthKind) {
-            ProviderOAuthKind.OPENAI_CODEX -> {
-                provider.useFullUrl = true
-                provider.baseUrl = "https://chatgpt.com/backend-api/codex/responses"
-            }
-            ProviderOAuthKind.GITHUB_COPILOT -> {
-                provider.useFullUrl = true
-                provider.baseUrl = "https://api.githubcopilot.com/chat/completions"
-            }
-            else -> Unit
-        }
-        // OpenAI 系 OAuth（Codex）只能走 Responses API；xAI / Kimi / Copilot 等仍用 Chat Completions。
-        provider.useResponseApi = when {
-            oauthKind == ProviderOAuthKind.GITHUB_COPILOT -> false
-            oauthKind != null -> oauthKind.forcesResponsesApi
-            else -> config.useResponseApi
-        }
+        val route = oauthKind?.accountRoute()
+        if (route != null) provider.baseUrl = route.baseUrl
+        provider.useFullUrl = route?.fullUrl ?: config.useFullUrl
+        provider.useResponseApi = oauthKind?.forcesResponsesApi ?: config.useResponseApi
         provider.useResponseWebSocket = provider.useResponseApi && config.useResponseWebSocket
         provider.providerId = config.id
         provider.requestConcurrencyLimiter = requestConcurrencyLimiter
         provider.maxConcurrentRequests = config.maxConcurrentRequests
         provider.logSessionId = scopeId?.takeIf { it.isNotBlank() }
-        provider.customHeaders = config.customHeaders
+        provider.customHeaders = if (route == null) config.customHeaders else config.accountHeaders()
         val metadata = modelMetadataService.resolve(config.id, config.type, config.effectiveModel)
         // 模型元数据的输出上限（models.dev limit.output）：不传时 Anthropic 会把输出卡在 adapter 兜底值上。
         provider.maxOutputTokens = metadata.outputTokens

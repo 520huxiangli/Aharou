@@ -82,12 +82,24 @@ abstract class DeviceCodeFlow(
         OAuthBrowserLauncher.launch(context, Uri.parse(verificationComplete ?: verificationUri))
         FileLogger.i(TAG, "${kind.name} 设备码已打开，user_code=${OAuthLogRedaction.secret(userCode)}")
 
-        // 用户在浏览器里授权期间 App 在后台，系统会拒绝其网络请求；等回前台再开始轮询。
-        OAuthForegroundGate.awaitForeground()
-
         while (System.currentTimeMillis() < deadline) {
             delay(interval * 1000)
-            val response = http.postForm(tokenUrl, pollParams(deviceCode), requestHeaders())
+            // 浏览器启动与应用切后台不是同步的，每轮发请求前重新判断，并遵守设备码有效期。
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0 || kotlinx.coroutines.withTimeoutOrNull(remaining) {
+                    OAuthForegroundGate.awaitForeground()
+                } == null || System.currentTimeMillis() >= deadline) break
+            val response = try {
+                http.postForm(tokenUrl, pollParams(deviceCode), requestHeaders())
+            } catch (e: OAuthException) {
+                if (e.code != OAuthErrorCode.NETWORK) throw e
+                interval += 5
+                continue
+            }
+            if (response.statusCode == 429 || response.statusCode in 500..599) {
+                interval += 5
+                continue
+            }
             val json = response.jsonOrNull() ?: continue
             // GitHub 的 device flow 对 pending / denied 也返回 HTTP 200 + error 字段，不能只看状态码。
             if (response.isSuccess && json.optString("error", "").isEmpty()) {

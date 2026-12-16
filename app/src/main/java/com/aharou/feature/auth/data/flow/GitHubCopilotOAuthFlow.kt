@@ -74,8 +74,7 @@ class GitHubCopilotOAuthFlow(
     private data class SessionToken(val token: String, val expiresAtEpochSeconds: Long)
 
     private suspend fun exchangeSession(githubToken: String): SessionToken? {
-        val response = runCatching {
-            http.getJson(
+        val response = http.getJson(
                 COPILOT_TOKEN_URL,
                 mapOf(
                     // 注意是 `token` 前缀，不是 Bearer；api.github.com 拒收 Bearer 账号 token。
@@ -86,14 +85,17 @@ class GitHubCopilotOAuthFlow(
                     "X-GitHub-Api-Version" to API_VERSION
                 )
             )
-        }.getOrNull() ?: return null
-        if (!response.isSuccess) return null
-        val json = response.jsonOrNull() ?: return null
-        val token = json.optString("token", "").takeIf { it.isNotEmpty() } ?: return null
+        if (response.statusCode == 401) return null
+        if (!response.isSuccess) {
+            throw OAuthException(OAuthErrorCode.PROVIDER_REJECTED, "Copilot HTTP ${response.statusCode}")
+        }
+        val json = response.requireJson("Copilot")
+        val token = json.optString("token", "").takeIf { it.isNotBlank() && it != "null" }
+            ?: throw OAuthException(OAuthErrorCode.INVALID_RESPONSE, "Copilot: token")
         val expiresAt = json.optLong("expires_at", 0)
             .takeIf { it > 0 }
             ?: json.optLong("refresh_in", 0).takeIf { it > 0 }?.let { System.currentTimeMillis() / 1000 + it }
-            ?: return null
+            ?: throw OAuthException(OAuthErrorCode.INVALID_RESPONSE, "Copilot: expires_at")
         return SessionToken(token, expiresAt)
     }
 

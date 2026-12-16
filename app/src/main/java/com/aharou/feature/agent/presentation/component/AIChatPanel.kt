@@ -761,6 +761,7 @@ fun AIChatPanel(
     var followBottom by rememberSaveable { mutableStateOf(true) }
     var userScrollGesture by remember { mutableStateOf(false) }
     var pointerDown by remember { mutableStateOf(false) }
+    val selectionPause = remember(listState) { MessageSelectionPause() }
     var nestedFling by remember { mutableStateOf(false) }
     // 手势起点快照（见 [ScrollGestureStart]）：嵌套列表（工具输出面板、长文内滚）里的拖动不会移动外层
     // 视口，靠锚点没变就能认出来，据此不和「用户上滑看历史」混为一谈。
@@ -827,12 +828,12 @@ fun AIChatPanel(
             // 否则贴底那一下会把视口拽回底部（嵌套拖动后弹回）。
             val movedOuter = start == null || start.index != listState.firstVisibleItemIndex ||
                 start.offset != listState.firstVisibleItemScrollOffset
+            selectionPause.onScrollSettled(movedOuter, isAtBottom)
             followBottom = if (movedOuter) isAtBottom else start?.following == true
         }
     }
 
-    // 回底按钮的显示门槛：只用「不在底部」会让流式增长的那一两帧（校准循环还没把视口拉回）
-    // 也算离底，按钮跟着闪。要求离底超过半个视口，用户真的翻上去看历史时才出现。
+    // 选字暂停跟随后只要离底就可主动恢复；正常跟随仍用半屏门槛避免逐帧闪烁。
     // messagesReady / messages.isEmpty() 与 totalItemsCount 是同一枚硬币的两面：layoutInfo 是
     // 「最后一次布局 pass」的产物，LazyColumn 卸载（空会话 WelcomeState、加载占位）后不会自动
     // 清空——旧会话翻历史后切到空会话，残留布局会让按钮悬在新会话上。totalItemsCount 再拦截
@@ -866,10 +867,7 @@ fun AIChatPanel(
     }
 
     HideKeyboardOnListDrag(listState, keyboardController, androidx.compose.ui.platform.LocalFocusManager.current)
-    // 用户开始拖拽：停止跟随。松手时若已到底则恢复跟随。
-    // 额外：流式输出时内容持续增长，用户可能松手后又被「顶」离底部——
-    // 用 snapshotFlow { isAtBottom } 持续监测，只要滑到底部就恢复跟随，
-    // 满足「流式中滚到底部自动继续跟随」。
+    // 选字后由主动滚回底部恢复跟随，不以松手或菜单收起作为恢复信号。
     LaunchedEffect(listState) {
         listState.interactionSource.interactions.collect { interaction ->
             when (interaction) {
@@ -879,7 +877,7 @@ fun AIChatPanel(
                     // 避免「松手在底部但惯性上滑」被立即拉回。
                     scope.launch {
                         delay(150)
-                        if (!userScrollGesture) followBottom = isAtBottom
+                        if (!userScrollGesture && selectionPause.canFollow(pointerDown)) followBottom = isAtBottom
                     }
                 }
             }
@@ -889,7 +887,7 @@ fun AIChatPanel(
     // 否则每回合上百次 pin 会把正在上翻的视口来回抖。
     LaunchedEffect(listState) {
         snapshotFlow {
-            isAtBottom && !userScrollGesture && !pointerDown && !nestedFling && !listState.isScrollInProgress
+            isAtBottom && !userScrollGesture && selectionPause.canFollow(pointerDown) && !nestedFling && !listState.isScrollInProgress
         }.collect { settledAtBottom ->
             if (settledAtBottom) followBottom = true
         }
@@ -922,9 +920,7 @@ fun AIChatPanel(
     val busyState = rememberUpdatedState(isBusy)
     val calibrateToAnchor: suspend () -> Unit = remember(listState) {
         {
-            // 无向下滚动空间（内容不满屏或已滚到锚点）：最后内容必然在安全区上方，无需校准。
-            // 用户正在拖动或惯性未停时不抢：此刻 pin 会与手势拉铲（手指只是按住不动不算，不影响贴底）。
-            if (followBottom && !userScrollGesture && !nestedFling && listState.canScrollForward) {
+            if (followBottom && selectionPause.canFollow(pointerDown) && !userScrollGesture && !nestedFling && listState.canScrollForward) {
                 val layout = listState.layoutInfo
                 val lastIndex = layout.totalItemsCount - 1
                 if (lastIndex >= 0) {
@@ -946,11 +942,10 @@ fun AIChatPanel(
         }
     }
 
-    // 只在「跟随中且内容可能还在动」时逐帧校准。原来是无条件 while(true)，followBottom
-    // 为 false 也只 continue、帧回调照旧注册，等于让主线程全程每帧醒一次（空闲也在耗电）。
+    // 不跟随时停止逐帧校准。
     LaunchedEffect(listState, messagesReady) {
         if (!messagesReady) return@LaunchedEffect
-        snapshotFlow { followBottom && (busyState.value || listState.isScrollInProgress) }
+        snapshotFlow { followBottom && !selectionPause.paused && (busyState.value || listState.isScrollInProgress) }
             .collectLatest { active ->
                 if (active) {
                     while (true) {
@@ -998,6 +993,7 @@ fun AIChatPanel(
                 inputAttachments = prepared.attachments
             )
             viewModel.clearInputDraft(); viewModel.setPendingAttachments(emptyList())
+            selectionPause.resume()
             followBottom = true
             scope.launch {
                 kotlinx.coroutines.delay(0)
@@ -1014,7 +1010,7 @@ fun AIChatPanel(
             // 不能只按 message.id 找：超长正文被拆成 `${id}#chunk$idx` 多条 item。
             val index = findChatMessageIndex(chatItems, pending.second)
             if (index >= 0) {
-                // 等一帧让 LazyColumn 按新会话完成重组，再瞬移到目标消息。
+                selectionPause.resume()
                 withFrameNanos { }
                 followBottom = false
                 listState.scrollToItem(index)
@@ -1033,7 +1029,7 @@ fun AIChatPanel(
             return@LaunchedEffect
         }
         if (positionedSession != currentSessionId) {
-            // 等一帧让 LazyColumn 按新会话完成重组，再滚到锚点（maxScroll）。
+            selectionPause.resume()
             withFrameNanos { }
             snapToBottom()
             positionedSession = currentSessionId
@@ -1196,6 +1192,7 @@ fun AIChatPanel(
     }
 
     CompositionLocalProvider(
+        LocalMessageSelectionPause provides selectionPause,
         LocalMarkdownImageTransformer provides markdownImageTransformer,
         LocalImageViewer provides imageViewerState,
         LocalAttachmentOpener provides attachmentOpener,
@@ -1637,7 +1634,7 @@ fun AIChatPanel(
             // 滚动到底部按钮：悬浮在输入框右上角上方（避让底栏及可能悬浮的授权弹窗），离底超过半屏时
             // 显示，不看滚动方向——往上翻历史后停住恰恰是最需要一键回底的时刻；滚动时跟随输入框淡出。
             androidx.compose.animation.AnimatedVisibility(
-                visible = isFarFromBottom,
+                visible = isFarFromBottom || (selectionPause.paused && messagesReady && messages.isNotEmpty() && !isAtBottom),
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(end = Spacing.lg)
@@ -1648,6 +1645,7 @@ fun AIChatPanel(
             ) {
                 ScrollToBottomButton(
                     onClick = {
+                        selectionPause.resume()
                         followBottom = true
                         scope.launch { snapToBottom() }
                     }

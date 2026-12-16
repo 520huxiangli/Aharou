@@ -398,12 +398,21 @@ internal fun MarkdownContent(
             if (cacheEnabled) cache?.put(parsedState)
         }
 
-        val renderState: MarkdownParseState.Success? = when (parsedState) {
+        val candidate: MarkdownParseState.Success? = when (parsedState) {
             is MarkdownParseState.Success -> parsedState
             is MarkdownParseState.Loading -> if (retainState) lastSuccessState ?: prefixFallback else null
             is MarkdownParseState.Error -> null
             null -> if (retainState) lastSuccessState ?: prefixFallback else null
         }
+
+        // 选字时沿用上一帧实际显示的节点（包括纯文本占位），避免异步解析替换掉选区锚点。
+        val selectionFocus = LocalMessageSelectionFocus.current
+        val renderState = if (selectionFocus != null && cacheEnabled && !lazyScroll) {
+            val held = remember(processed) { SelectionSnapshot(candidate) }
+            val focused = selectionFocus()
+            androidx.compose.runtime.SideEffect { if (!focused) held.displayed = candidate }
+            if (focused) held.displayed else candidate
+        } else candidate
 
         if (renderState != null) {
             // 长文本用 LazyColumn 逐块渲染时，animations（文本尺寸动画等）不适用，属预期。

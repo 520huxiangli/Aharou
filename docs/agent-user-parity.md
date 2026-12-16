@@ -74,7 +74,8 @@
 | 设全局角色模型（默认/标题/压缩/视觉/生图） | `component/DefaultModelsSection.kt:93`、挂载 `SettingsScreen.kt:1024` | 有 | `config` `model.roles.default` / `.default_effort` / `.title` / `.compaction` / `.vision` / `.image_gen`（`feature/settings/data/ConfigModelRoleFields.kt:41`、`:51`、`:82`、`:92`、`:102`、`:112`） | 无 |
 | 改采样温度 | 未找到（用户界面也没有） | 无 | 未找到 | 双方都没有：温度由固定表决定（`feature/agent/domain/provider/AIProvider.kt:251` `fixedTemperature`），不是可配置项 |
 | 改思考强度（reasoning effort） | `ChatModelSheet.kt:107`（`ReasoningEffortSelector`）→ `AIChatPanel.kt:1511` | 有 | `sessions` `action=set_reasoning_effort`（`SessionTool.kt`） | 无；校验枚举并写入当前或指定会话 |
-| 测试模型/供应商连通性 | `component/ProviderModelComponents.kt`、`DefaultModelsSection.kt` | 有 | `config action=test_model provider_id=<id> model=<model>`，复用 `ModelApiService` | 极短真实请求，可能计费；不改配置、不返回凭据 |
+| 测试模型/供应商连通性 | `component/ProviderModelComponents.kt`、`DefaultModelsSection.kt` | 有 | `config action=test_model provider_id=<id> model=<model>`，与设置页共用 `ModelApiService.testModel(provider, model)` | 按配置使用账号或 API Key，真实请求可能计费；不返回凭据。只测 HTTP，不验证 WebSocket |
+| 账号授权与 Responses 传输 | `ProviderPages.kt`、`ProviderEditorScreen.kt` | 部分 | `config` 可读写 `use_response_api`、`use_response_websocket`，首次握手不兼容时自动转 HTTP Responses | 账号授权与退出由用户在设置页完成；协议回退不改开关，不重放已发送的任务 |
 
 ## 5. 技能
 

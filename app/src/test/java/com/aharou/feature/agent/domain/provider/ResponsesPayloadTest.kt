@@ -141,7 +141,7 @@ class ResponsesPayloadTest {
         val tool = AgentMessage.ToolResultMessage(id = "call_1", toolName = "readFile", result = "结果")
         val prior = listOf(first, assistant)
         val result = prepareResponsesContinuationInput(
-            fullInput = listOf(mapOf("role" to "user", "content" to "完整历史")),
+            fullInput = lazy { error("incremental request must not convert history") },
             messages = prior + tool,
             submittedMessages = prior,
             previousResponseId = "resp_prev"
@@ -156,7 +156,7 @@ class ResponsesPayloadTest {
     @Test
     fun continuation_falls_back_to_full_input_when_compaction_changes_history() {
         val result = prepareResponsesContinuationInput(
-            fullInput = listOf(mapOf("role" to "user", "content" to "压缩后的上下文")),
+            fullInput = lazy { listOf(mapOf("role" to "user", "content" to "压缩后的上下文")) },
             messages = listOf(AgentMessage.UserMessage(id = "new", content = "压缩后的上下文")),
             submittedMessages = listOf(AgentMessage.UserMessage(id = "old", content = "旧上下文")),
             previousResponseId = "resp_old"
@@ -164,6 +164,26 @@ class ResponsesPayloadTest {
         assertFalse(result.canContinue)
         assertNull(result.previousResponseId)
         assertEquals("压缩后的上下文", result.input.single()["content"])
+    }
+
+    @Test
+    fun repeated_fallback_reuses_the_full_snapshot_and_keeps_the_original_delta() {
+        var builds = 0
+        val full = lazy {
+            builds++
+            listOf(mapOf("role" to "system", "content" to "system"))
+        }
+        val state = ResponsesSocketRequestState(full, mutableMapOf(
+            "input" to emptyList<Any>(), "previous_response_id" to "previous", "instructions" to "system",
+            "type" to "response.create"
+        ), emptyList(), "previous")
+        assertFalse(full.isInitialized())
+        val fallback = state.asFullRequest().asFullRequest()
+        assertEquals(1, builds)
+        assertNull(fallback.previousResponseId)
+        assertEquals(mapOf("input" to full.value, "type" to "response.create"), fallback.request)
+        assertEquals("previous", state.request["previous_response_id"])
+        assertEquals("system", state.request["instructions"])
     }
 
     @Test

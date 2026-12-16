@@ -76,8 +76,14 @@ class OAuthLoopbackServer(
                     continue
                 }
                 socket.use { client ->
-                    val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.UTF_8))
-                    val requestLine = reader.readLine().orEmpty()
+                    // 浏览器可能先预连一个空 socket，不能让它占住唯一的回调读取循环。
+                    val requestLine = try {
+                        client.soTimeout = (deadline - System.currentTimeMillis()).coerceIn(1L, 1_000L).toInt()
+                        BufferedReader(InputStreamReader(client.getInputStream(), Charsets.UTF_8)).readLine()
+                    } catch (_: java.io.IOException) {
+                        null
+                    } ?: return@use
+                    coroutineContext.ensureActive()
                     val result = parse(requestLine)
                     when (result) {
                         is CallbackResult.Code -> {

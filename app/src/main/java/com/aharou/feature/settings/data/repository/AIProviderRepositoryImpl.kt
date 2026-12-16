@@ -3,6 +3,7 @@ package com.aharou.feature.settings.data.repository
 import com.aharou.core.security.KeystoreCipher
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.data.local.database.AgentDatabase
+import com.aharou.feature.auth.domain.ProviderOAuthKind
 import com.aharou.feature.settings.data.local.dao.AIProviderDao
 import com.aharou.feature.settings.data.local.entity.AIProviderEntity
 import com.aharou.feature.settings.domain.model.AIProviderConfig
@@ -24,6 +25,32 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import javax.inject.Inject
 import javax.inject.Singleton
+
+internal fun storedCredentialType(value: String): ProviderCredentialType =
+    if (value.equals(AIProviderEntity.CREDENTIAL_OAUTH, ignoreCase = true)) ProviderCredentialType.OAUTH
+    else ProviderCredentialType.API_KEY
+
+internal fun AIProviderEntity.canStoreOpenRouterLogin(): Boolean =
+    type == ProviderType.OPENAI.name && apiKey.isEmpty() && apiKeys.isEmpty() && oauthCredentialsCipher.isEmpty()
+
+internal fun AIProviderEntity.mergeAccountSnapshot(
+    saved: AIProviderEntity, originalKeyChanged: Boolean
+): AIProviderEntity {
+    val wasRouter = oauthAccountLabel == "OpenRouter" && oauthCredentialsCipher.isEmpty()
+    val isRouter = saved.oauthAccountLabel == "OpenRouter" && saved.oauthCredentialsCipher.isEmpty()
+    // 登录前或退出前排队的旧表单不能覆盖刚完成的账号操作。
+    if (wasRouter != isRouter) return copy(
+        apiKey = saved.apiKey, baseUrl = saved.baseUrl, useFullUrl = saved.useFullUrl,
+        multiKeyEnabled = saved.multiKeyEnabled, credentialType = saved.credentialType,
+        oauthAccountLabel = saved.oauthAccountLabel, oauthCredentialsCipher = saved.oauthCredentialsCipher
+    )
+    val detach = isRouter && originalKeyChanged
+    return copy(
+        credentialType = saved.credentialType,
+        oauthCredentialsCipher = saved.oauthCredentialsCipher,
+        oauthAccountLabel = if (detach) "" else saved.oauthAccountLabel
+    )
+}
 
 @Singleton
 class AIProviderRepositoryImpl @Inject constructor(
@@ -87,27 +114,14 @@ class AIProviderRepositoryImpl @Inject constructor(
     override suspend fun saveProvider(provider: AIProviderConfig): Unit = withContext(Dispatchers.IO) {
         agentDatabase.withTransaction {
             val current = aiProviderDao.getProviderById(provider.id)
-            // 设置页/配置通道保存的是 API Key 形态的配置；旧行是 OAuth 登录时不能把凭据顺手洗掉，
-            // 除非调用方显式传了新的 OAuth 值（退出登录/重新登录走 updateOAuthCredential）。
-            val merged = if (
-                provider.credentialType == ProviderCredentialType.API_KEY &&
-                provider.oauthCredentialsCipher.isEmpty() &&
-                current?.credentialType == AIProviderEntity.CREDENTIAL_OAUTH
-            ) {
-                provider.copy(
-                    credentialType = ProviderCredentialType.OAUTH,
-                    oauthCredentialsCipher = current.oauthCredentialsCipher,
-                    oauthAccountLabel = current.oauthAccountLabel
-                )
-            } else {
-                provider
-            }
+            // 凭据由专用更新方法写入。表单可能早于刷新、切换或退出，不能回写其旧快照。
             val sortOrder = current?.sortOrder ?: (aiProviderDao.getMaxSortOrder() + 1)
+            val form = provider.copy(sortOrder = sortOrder).sanitized()
+            val entity = form.toEntity(preservedCiphertextOf(provider, current))
+            val changedKey = current?.oauthAccountLabel == "OpenRouter" && current.oauthCredentialsCipher.isEmpty() &&
+                KeystoreCipher.decryptStringOrNull(current.apiKey)?.let { it != form.apiKey } == true
             FileLogger.i(TAG, "保存提供商 id=${provider.id} name=${provider.name} sortOrder=$sortOrder")
-            aiProviderDao.insertProvider(
-                merged.copy(sortOrder = sortOrder).sanitized()
-                    .toEntity(preservedCiphertextOf(provider, current))
-            )
+            aiProviderDao.insertProvider(if (current == null) entity else entity.mergeAccountSnapshot(current, changedKey))
         }
     }
 
@@ -231,8 +245,7 @@ class AIProviderRepositoryImpl @Inject constructor(
             fallbackProviderId = fallbackProviderId,
             fallbackModel = fallbackModel,
             requestMiddleware = requestMiddleware,
-            credentialType = runCatching { ProviderCredentialType.valueOf(credentialType) }
-                .getOrDefault(ProviderCredentialType.API_KEY),
+            credentialType = storedCredentialType(credentialType),
             oauthCredentialsCipher = oauthCredentialsCipher,
             oauthAccountLabel = oauthAccountLabel
         ).sanitized()
@@ -280,6 +293,36 @@ class AIProviderRepositoryImpl @Inject constructor(
             oauthCredentialsCipher = oauthCredentialsCipher,
             oauthAccountLabel = oauthAccountLabel
         )
+    }
+
+    override suspend fun switchCredentialType(id: String, type: ProviderCredentialType) {
+        agentDatabase.withTransaction {
+            val row = aiProviderDao.getProviderById(id) ?: return@withTransaction
+            if (type == ProviderCredentialType.OAUTH && row.oauthCredentialsCipher.isBlank()) return@withTransaction
+            aiProviderDao.updateOAuthCredential(id, type.name, row.oauthCredentialsCipher, row.oauthAccountLabel)
+        }
+    }
+
+    override suspend fun saveOpenRouterLogin(id: String, key: String?) {
+        agentDatabase.withTransaction {
+            val row = checkNotNull(aiProviderDao.getProviderById(id))
+            if (key == null) {
+                if (row.oauthAccountLabel != "OpenRouter" || row.oauthCredentialsCipher.isNotEmpty() ||
+                    storedCredentialType(row.credentialType) != ProviderCredentialType.API_KEY) return@withTransaction
+                aiProviderDao.insertProvider(row.copy(apiKey = "", oauthAccountLabel = ""))
+            } else {
+                // 浏览器授权期间配置仍可能被修改，写入前以事务里的最新行作准。
+                require(key.isNotBlank() && row.canStoreOpenRouterLogin())
+                val cipher = KeystoreCipher.encryptString(key)
+                check(cipher.isNotBlank())
+                aiProviderDao.insertProvider(row.copy(
+                    apiKey = cipher, multiKeyEnabled = false,
+                    baseUrl = ProviderOAuthKind.OPENROUTER.suggestedBaseUrl, useFullUrl = false,
+                    credentialType = ProviderCredentialType.API_KEY.name,
+                    oauthCredentialsCipher = "", oauthAccountLabel = "OpenRouter"
+                ))
+            }
+        }
     }
 
     override suspend fun updateOAuthCredential(

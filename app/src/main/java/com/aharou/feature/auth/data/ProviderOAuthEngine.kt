@@ -33,6 +33,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -102,40 +103,28 @@ class ProviderOAuthEngine @Inject constructor(
                 null
             } ?: credential.accountLabel
             val labeled = credential.copy(accountLabel = label, flow = kind.name)
-            if (kind == ProviderOAuthKind.OPENROUTER) {
-                // OpenRouter 换回的是永久 API Key，按普通 api_key 存，不进 OAuth 凭据列。
-                val config = repository.getProviderById(providerId)
-                    ?: throw OAuthException(OAuthErrorCode.INTERNAL, "供应商 $providerId 不存在")
-                repository.saveProvider(
-                    config.copy(
-                        apiKey = labeled.accessToken,
-                        credentialType = ProviderCredentialType.API_KEY,
-                        oauthCredentialsCipher = "",
-                        oauthAccountLabel = label.orEmpty()
-                    )
-                )
-                // 覆盖旧 OAuth 登录时，上面的整行保存会被仓库的「保留 OAuth」逻辑拉回 oauth；
-                // 这里再显式采平三列，确保 OpenRouter 的永久 API Key 按普通 api_key 生效。
-                repository.updateOAuthCredential(
-                    id = providerId,
-                    credentialType = ProviderCredentialType.API_KEY,
-                    credentialsCipher = "",
-                    accountLabel = label.orEmpty()
-                )
-            } else {
-                store.save(providerId, labeled)
+            refreshMutexes.getOrPut(providerId) { Mutex() }.withLock {
+                coroutineContext.ensureActive()
+                if (kind == ProviderOAuthKind.OPENROUTER) {
+                    repository.saveOpenRouterLogin(providerId, labeled.accessToken)
+                } else {
+                    store.save(providerId, labeled)
+                }
             }
+            coroutineContext.ensureActive()
             state.value = OAuthLoginState.Success(label)
             FileLogger.i(TAG, "${kind.name} 登录完成 provider=$providerId")
         } catch (e: CancellationException) {
-            state.value = OAuthLoginState.Idle
+            if (loginJobs[providerId] === job) state.value = OAuthLoginState.Idle
             throw e
         } catch (e: OAuthException) {
-            FileLogger.w(TAG, "${kind.name} 登录失败 provider=$providerId: ${e.code} ${e.message}")
+            coroutineContext.ensureActive()
+            FileLogger.w(TAG, "${kind.name} 登录失败 provider=$providerId: ${e.code}")
             state.value = OAuthLoginState.Failure(e.code, e.message)
         } catch (e: Exception) {
-            FileLogger.w(TAG, "${kind.name} 登录异常 provider=$providerId: ${e.message}")
-            state.value = OAuthLoginState.Failure(OAuthErrorCode.INTERNAL, e.message)
+            coroutineContext.ensureActive()
+            FileLogger.w(TAG, "${kind.name} 登录异常 provider=$providerId: ${e.javaClass.simpleName}")
+            state.value = OAuthLoginState.Failure(OAuthErrorCode.INTERNAL, e.javaClass.simpleName)
         } finally {
             if (job != null) loginJobs.remove(providerId, job)
         }
@@ -146,9 +135,24 @@ class ProviderOAuthEngine @Inject constructor(
         stateFor(providerId).value = OAuthLoginState.Idle
     }
 
+    override suspend fun switchCredentialType(providerId: String, type: ProviderCredentialType) {
+        if (type == ProviderCredentialType.API_KEY) cancelLogin(providerId)
+        // 等在途刷新写完再切换，避免它把已切回的 API Key 模式覆盖掉。
+        refreshMutexes.getOrPut(providerId) { Mutex() }.withLock {
+            repository.switchCredentialType(providerId, type)
+        }
+    }
+
     override suspend fun signOut(providerId: String) {
         cancelLogin(providerId)
-        store.clear(providerId)
+        refreshMutexes.getOrPut(providerId) { Mutex() }.withLock {
+            val config = repository.getProviderById(providerId)
+            if (config?.credentialType == ProviderCredentialType.API_KEY && config.oauthAccountLabel == "OpenRouter" && config.oauthCredentialsCipher.isEmpty()) {
+                repository.saveOpenRouterLogin(providerId, null)
+            } else {
+                store.clear(providerId)
+            }
+        }
         stateFor(providerId).value = OAuthLoginState.Idle
     }
 
@@ -195,7 +199,7 @@ class ProviderOAuthEngine @Inject constructor(
         return mutex.withLock {
             val stored = store.load(providerId)
                 ?: throw OAuthReauthRequiredException("供应商 $providerId 的 OAuth 凭据不存在")
-            if (stored.needsReauth) {
+            if (stored.needsReauth || stored.flow != kind.name || stored.accessToken.isBlank()) {
                 throw OAuthReauthRequiredException("供应商 $providerId 的 OAuth 登录已失效，需要重新登录")
             }
             // 并发合并：等锁期间别的协程已刷新过，直接用新 token。
@@ -215,16 +219,14 @@ class ProviderOAuthEngine @Inject constructor(
                     "供应商 $providerId 的 OAuth 登录已失效，需要重新登录：${e.message}",
                     e
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: OAuthException) {
-                throw OAuthReauthRequiredException(
-                    "刷新 OAuth 凭据失败：${e.message ?: e.code.name}",
-                    e
-                )
-            } catch (e: Exception) {
-                throw OAuthReauthRequiredException(
-                    "刷新 OAuth 凭据失败：${e.message ?: e.javaClass.simpleName}",
-                    e
-                )
+                // 续期窗口内短暂断网不等于授权撤销。401 强刷时绝不回送已被拒绝的旧值。
+                if (!forceRefresh && e.code == OAuthErrorCode.NETWORK && stored.expiresAtMillis > System.currentTimeMillis()) {
+                    return@withLock stored.accessToken
+                }
+                throw e
             }
             val merged = refreshed.copy(
                 flow = kind.name,
@@ -236,8 +238,9 @@ class ProviderOAuthEngine @Inject constructor(
     }
 
     private suspend fun requestHeaders(providerId: String, kind: ProviderOAuthKind): Map<String, String> {
-        val credential = store.load(providerId) ?: return emptyMap()
-        return runCatching { createFlow(kind).extraHeaders(credential) }.getOrDefault(emptyMap())
+        val credential = store.load(providerId)?.takeIf { it.flow == kind.name && !it.needsReauth }
+            ?: throw OAuthReauthRequiredException("供应商 $providerId 尚未完成 OAuth 登录")
+        return createFlow(kind).extraHeaders(credential)
     }
 
     private fun createFlow(kind: ProviderOAuthKind): OAuthFlow = when (kind) {

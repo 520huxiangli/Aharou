@@ -165,6 +165,7 @@ import com.aharou.feature.auth.domain.OAuthErrorCode
 import com.aharou.feature.auth.domain.OAuthLoginState
 import com.aharou.feature.auth.domain.ProviderOAuthKind
 import com.aharou.feature.auth.domain.ProviderOAuthService
+import com.aharou.feature.auth.domain.isOpenRouterLogin
 import com.aharou.feature.settings.domain.model.ProviderCredentialType
 import com.aharou.feature.settings.domain.repository.AIProviderRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -507,6 +508,9 @@ private fun oauthErrorText(failure: OAuthLoginState.Failure): String = when (fai
     OAuthErrorCode.CANCELLED -> stringResource(R.string.provider_oauth_cancelled)
     OAuthErrorCode.MISSING_CLIENT_SECRET -> stringResource(R.string.provider_oauth_client_secret_hint)
     OAuthErrorCode.NEEDS_REAUTH -> stringResource(R.string.provider_oauth_reauth_required)
+    OAuthErrorCode.NOT_SUPPORTED -> if (failure.detail == "OpenRouter") {
+        stringResource(R.string.provider_oauth_login_failed, "OpenRouter: ${stringResource(R.string.provider_add)}")
+    } else stringResource(R.string.provider_oauth_login_failed, failure.detail ?: failure.code.name)
     else -> stringResource(R.string.provider_oauth_login_failed, failure.detail ?: failure.code.name)
 }
 
@@ -557,6 +561,8 @@ class ProviderOAuthViewModel @Inject constructor(
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     private var observeJob: Job? = null
+    private var refreshJob: Job? = null
+    private var modeJob: Job? = null
     private var boundKey: String? = null
     private var modeInitialized = false
 
@@ -578,35 +584,33 @@ class ProviderOAuthViewModel @Inject constructor(
     }
 
     private fun refresh() {
-        viewModelScope.launch {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             val current = _state.value
             val providerId = current.providerId
             if (providerId.isEmpty()) return@launch
             val status = service.status(providerId)
             val kinds = service.descriptors().filter { it.providerType == current.providerType }
-            val selected = current.selectedKind?.takeIf { it in kinds }
-                ?: status.kind?.takeIf { it in kinds }
-                ?: kinds.firstOrNull()
             val config = repository.getProviderById(providerId)
-            val mode = if (modeInitialized) {
-                current.mode
-            } else {
-                modeInitialized = true
-                config?.credentialType ?: ProviderCredentialType.API_KEY
+            val latest = _state.value
+            if (latest.providerId != providerId || latest.providerType != current.providerType) return@launch
+            val apiKeyLogin = config?.isOpenRouterLogin == true && current.providerType == ProviderType.OPENAI
+            val activeKind = if (apiKeyLogin) ProviderOAuthKind.OPENROUTER else status.kind?.takeIf { it in kinds }
+            val selected = activeKind ?: latest.selectedKind?.takeIf { it in kinds } ?: kinds.firstOrNull()
+            val mode = when {
+                modeInitialized -> latest.mode
+                apiKeyLogin -> ProviderCredentialType.OAUTH
+                else -> config?.credentialType ?: ProviderCredentialType.API_KEY
             }
-            // OpenRouter 登录换来的是永久 API Key，不进 OAuth 凭据列；账号标签能区分它和手动切换。
-            val apiKeyLogin = config != null &&
-                config.credentialType == ProviderCredentialType.API_KEY &&
-                config.oauthCredentialsCipher.isEmpty() &&
-                config.oauthAccountLabel.isNotBlank()
+            modeInitialized = true
             _state.update {
                 it.copy(
                     mode = mode,
-                    connected = status.connected || apiKeyLogin,
-                    needsReauth = status.needsReauth,
+                    connected = activeKind != null && (status.connected || apiKeyLogin),
+                    needsReauth = status.needsReauth && activeKind != null,
                     accountLabel = status.accountLabel
                         ?: config?.oauthAccountLabel?.takeIf { it.isNotBlank() },
-                    kind = status.kind,
+                    kind = activeKind,
                     kinds = kinds,
                     selectedKind = selected,
                     clientSecretConfigured = selected?.let(service::clientSecretConfigured) ?: false,
@@ -621,35 +625,15 @@ class ProviderOAuthViewModel @Inject constructor(
      * 切回 OAuth 时若本地仍有凭据，直接恢复为可用状态，无需重新登录。
      */
     fun selectMode(mode: ProviderCredentialType) {
+        modeInitialized = true
         _state.update { it.copy(mode = mode) }
         val providerId = _state.value.providerId
         if (providerId.isEmpty()) return
-        viewModelScope.launch {
-            if (mode == ProviderCredentialType.API_KEY) service.cancelLogin(providerId)
-            val config = repository.getProviderById(providerId) ?: return@launch
-            val target = when (mode) {
-                ProviderCredentialType.API_KEY ->
-                    if (config.credentialType == ProviderCredentialType.OAUTH) {
-                        ProviderCredentialType.API_KEY
-                    } else {
-                        return@launch
-                    }
-                ProviderCredentialType.OAUTH ->
-                    if (config.credentialType == ProviderCredentialType.API_KEY &&
-                        config.oauthCredentialsCipher.isNotEmpty()
-                    ) {
-                        ProviderCredentialType.OAUTH
-                    } else {
-                        return@launch
-                    }
-            }
-            repository.updateOAuthCredential(
-                id = providerId,
-                credentialType = target,
-                credentialsCipher = config.oauthCredentialsCipher,
-                accountLabel = config.oauthAccountLabel
-            )
-            refresh()
+        val previous = modeJob
+        modeJob = viewModelScope.launch {
+            previous?.join()
+            service.switchCredentialType(providerId, mode)
+            if (_state.value.providerId == providerId) refresh()
         }
     }
 
@@ -679,17 +663,30 @@ class ProviderOAuthViewModel @Inject constructor(
     fun startLogin(ensureProviderSaved: () -> AIProviderConfig) {
         val snapshot = _state.value
         val kind = snapshot.selectedKind ?: return
-        if (snapshot.clientSecretMissing) return
+        if (!snapshot.canStartLogin) return
+        val form = ensureProviderSaved()
+        if (form.id != snapshot.providerId || form.type != kind.providerType) return
         viewModelScope.launch {
-            if (repository.getProviderById(snapshot.providerId) == null) {
-                repository.saveProvider(ensureProviderSaved())
-            }
             try {
+                modeJob?.join()
+                val stored = repository.getProviderById(form.id)
+                val current = _state.value
+                if (current.providerId != form.id || current.mode != ProviderCredentialType.OAUTH || current.selectedKind != kind) return@launch
+                if (kind == ProviderOAuthKind.OPENROUTER && listOfNotNull(form, stored).any {
+                        it.apiKey.isNotBlank() || it.oauthCredentialsCipher.isNotEmpty() || it.apiKeys.isNotEmpty()
+                    }) {
+                    _state.update { it.copy(loginState = OAuthLoginState.Failure(OAuthErrorCode.NOT_SUPPORTED, "OpenRouter")) }
+                    return@launch
+                }
+                if (stored == null || stored.type != form.type) repository.saveProvider(form)
+                if (_state.value.providerId != form.id || _state.value.mode != ProviderCredentialType.OAUTH) return@launch
                 service.startLogin(snapshot.providerId, kind)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                // 失败原因由服务通过 observe 推送，这里不再重复记录。
+                if (_state.value.providerId == form.id) {
+                    _state.update { it.copy(loginState = OAuthLoginState.Failure(OAuthErrorCode.INTERNAL, null)) }
+                }
             }
         }
     }
@@ -704,6 +701,7 @@ class ProviderOAuthViewModel @Inject constructor(
         if (providerId.isEmpty()) return
         viewModelScope.launch {
             service.signOut(providerId)
+            if (_state.value.providerId != providerId) return@launch
             _state.update { it.copy(mode = ProviderCredentialType.OAUTH) }
             refresh()
         }

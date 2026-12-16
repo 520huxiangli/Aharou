@@ -9,6 +9,8 @@ internal class HttpExchangeTiming {
     private var headersEnd: Long? = null
     private var bodyStart: Long? = null
     private var hasBodyBytes = false
+    private var requestBytes: Long? = null
+    private var gzipAdvertised = false
 
     fun requestHeadersEnd(now: Long) {
         requestEnd = now
@@ -19,12 +21,21 @@ internal class HttpExchangeTiming {
         requestEnd = null
     }
 
-    fun requestBodyEnd(now: Long) {
+    fun requestBodyEnd(now: Long, byteCount: Long) {
         requestEnd = now
+        requestBytes = byteCount.takeIf { it >= 0 }
     }
 
-    fun responseHeadersEnd(now: Long) {
+    fun responseHeadersEnd(now: Long, acceptEncoding: List<String> = emptyList()) {
         headersEnd = now
+        // 只有响应中的 Accept-Encoding 表示请求编码偏好，不能从响应的 Content-Encoding 推断。
+        gzipAdvertised = acceptEncoding.any { header ->
+            header.split(',').any encoding@{ item ->
+                val match = GZIP_PREFERENCE.matchEntire(item.trim()) ?: return@encoding false
+                val weight = match.groups[1]?.value ?: "1"
+                weight.toDouble() > 0.0
+            }
+        }
     }
 
     fun responseBodyStart(now: Long) {
@@ -43,10 +54,16 @@ internal class HttpExchangeTiming {
             if (nanos >= 0) append(' ').append(key).append('=').append(TimeUnit.NANOSECONDS.toMillis(nanos))
         }
         duration("uploadMs", uploadStart, requestEnd)
+        requestBytes?.let { append(" requestBytes=").append(it) }
+        if (gzipAdvertised) append(" requestGzipAdvertised=true")
         duration("headersWaitMs", requestEnd, headersEnd)
         if (hasBodyBytes) {
             duration("bodyWaitMs", headersEnd, bodyStart)
             duration("firstBodyMs", callStart, bodyStart)
         }
+    }
+
+    private companion object {
+        val GZIP_PREFERENCE = Regex("""gzip(?:\s*;\s*q\s*=\s*(1(?:\.0{0,3})?|0(?:\.[0-9]{0,3})?))?""", RegexOption.IGNORE_CASE)
     }
 }

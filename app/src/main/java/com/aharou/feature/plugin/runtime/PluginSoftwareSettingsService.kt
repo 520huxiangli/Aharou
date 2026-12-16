@@ -221,13 +221,7 @@ class PluginSoftwareSettingsService @Inject constructor(
             val provider = providers.getProviderById(id) ?: throw configNotFound(id)
             val requestedIndex = params.int("model_index")?.coerceAtLeast(0) ?: 0
             val testedModel = provider.models.getOrNull(requestedIndex) ?: provider.effectiveModel
-            val outcome = modelApi.fetchModels(
-                baseUrl = provider.baseUrlForKey(provider.firstUsableApiKey),
-                apiKey = provider.firstUsableApiKey,
-                type = provider.type,
-                useFullUrl = provider.useFullUrl,
-                customHeaders = provider.customHeaders,
-            )
+            val outcome = modelApi.fetchModels(provider)
             buildJsonObject {
                 put("configId", provider.id)
                 put("configName", provider.name)

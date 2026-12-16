@@ -1,5 +1,6 @@
 package com.aharou.feature.auth.domain
 
+import com.aharou.feature.settings.domain.model.ProviderCredentialType
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -20,6 +21,8 @@ interface ProviderOAuthService {
     suspend fun startLogin(providerId: String, kind: ProviderOAuthKind)
 
     fun cancelLogin(providerId: String)
+
+    suspend fun switchCredentialType(providerId: String, type: ProviderCredentialType)
 
     /** 显式退出登录：清掉加密凭据并把凭据类型改回 api_key。 */
     suspend fun signOut(providerId: String)

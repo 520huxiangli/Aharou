@@ -27,11 +27,13 @@ import okhttp3.Request
  */
 internal class ResponsesWebSocketState {
     var enabled = false
+    var unsupportedEndpoint: String? = null
     var socket: ResponsesWebSocketConnection? = null
     var previousResponseId: String? = null
     var submittedMessages: List<AgentMessage> = emptyList()
 
     fun reset() {
+        unsupportedEndpoint = null
         socket?.close()
         socket = null
         previousResponseId = null
@@ -39,13 +41,23 @@ internal class ResponsesWebSocketState {
     }
 }
 
-/** 一次 WS 请求的状态：整段历史、实际发出的请求体、提交快照与续传依据。 */
+/** 全量输入仅在首次发送或续传失效时构造，同一次请求的所有回退复用同一份。 */
 internal data class ResponsesSocketRequestState(
-    val fullInput: List<Map<String, Any?>>,
+    val fullInput: Lazy<List<Map<String, Any?>>>,
     val request: MutableMap<String, Any?>,
     val sentMessages: List<AgentMessage>,
-    val previousResponseId: String?
-)
+    val previousResponseId: String?,
+    val keepInstructions: Boolean = false
+) {
+    fun asFullRequest(): ResponsesSocketRequestState = copy(
+        request = request.toMutableMap().apply {
+            remove("previous_response_id")
+            if (!keepInstructions) remove("instructions")
+            put("input", fullInput.value)
+        },
+        previousResponseId = null
+    )
+}
 
 internal fun OpenAIAdapter.prepareResponsesSocketRequest(
     systemPrompt: String,
@@ -54,10 +66,14 @@ internal fun OpenAIAdapter.prepareResponsesSocketRequest(
     reasoningEffort: String?,
     fastMode: Boolean
 ): ResponsesSocketRequestState {
-    val fullInput = rebuildResponsesFullInput(systemPrompt, messages)
+    val snapshot = messages.toList()
+    val accountInstructions = usesAccountInstructions
+    val fullInput = lazy(LazyThreadSafetyMode.NONE) {
+        rebuildResponsesFullInput(if (accountInstructions) "" else systemPrompt, snapshot)
+    }
     val continuation = prepareResponsesContinuationInput(
         fullInput = fullInput,
-        messages = messages,
+        messages = snapshot,
         submittedMessages = responsesWebSocket.submittedMessages,
         previousResponseId = responsesWebSocket.previousResponseId
     )
@@ -65,18 +81,20 @@ internal fun OpenAIAdapter.prepareResponsesSocketRequest(
     // 此时 system prompt 也不能再当首条 input（那会变成一条新的用户侧消息），改走 instructions。
     val request = buildResponsesRequest(
         "",
-        if (continuation.canContinue) emptyList() else messages,
+        emptyList(),
         tools,
         reasoningEffort,
         stream = false,
         fastMode = fastMode
     ).toMutableMap()
-    if (continuation.canContinue && systemPrompt.isNotBlank()) request["instructions"] = systemPrompt
+    if (accountInstructions || (continuation.canContinue && systemPrompt.isNotBlank())) {
+        request["instructions"] = systemPrompt
+    }
     request["type"] = "response.create"
     request.remove("stream")
     request["input"] = continuation.input
     continuation.previousResponseId?.let { request["previous_response_id"] = it }
-    return ResponsesSocketRequestState(fullInput, request, messages.toList(), continuation.previousResponseId)
+    return ResponsesSocketRequestState(fullInput, request, snapshot, continuation.previousResponseId, accountInstructions)
 }
 
 /** 复用 HTTP 端点拼出的地址：Responses WS 就挂在同一个路径上，只是换个 scheme。 */
@@ -89,11 +107,12 @@ internal fun OpenAIAdapter.responsesWebSocketUrl(): String {
     }
 }
 
-internal fun OpenAIAdapter.webSocketRequest(): Request {
+internal suspend fun OpenAIAdapter.webSocketRequest(): Request {
     val headers = linkedMapOf<String, String>()
     // 免鉴权的中转站不发空 Bearer，否则会被当成错误的凭据直接拒掉。
-    bearerTokenOrNull(apiKey)?.let { headers["Authorization"] = it }
-    extraHeaders().forEach { (name, value) ->
+    openAIAuthorizationHeader()?.let { headers["Authorization"] = it }
+    openAIRequestHeaders(extraHeaders()).forEach { (name, value) ->
+        if (credentialMode == CredentialMode.OAUTH && name.equals("Authorization", true)) return@forEach
         headers.keys.firstOrNull { it.equals(name, ignoreCase = true) }?.let(headers::remove)
         headers[name] = value
     }
@@ -114,6 +133,7 @@ private suspend fun ProducerScope<AIStreamChunk>.openResponsesSocket(
     triedKeys: MutableSet<String>
 ): ResponsesWebSocketConnection {
     var attempt = 0
+    var refreshed = false
     while (true) {
         val connection = ResponsesWebSocketConnection(
             client = adapter.okHttpClient,
@@ -124,10 +144,18 @@ private suspend fun ProducerScope<AIStreamChunk>.openResponsesSocket(
             connection.awaitOpen()
             return connection
         } catch (e: CancellationException) {
+            connection.cancel()
             throw e
         } catch (e: Exception) {
             connection.cancel()
+            coroutineContext.ensureActive()
             if (e is WebSocketHandshakeException) {
+                if (e.unsupportedUpgrade()) throw e
+                if (e.statusCode == 401 && adapter.credentialMode == CredentialMode.OAUTH && !refreshed) {
+                    refreshed = true
+                    adapter.oauthAccessToken(forceRefresh = true)
+                    continue
+                }
                 val switched = adapter.switchKeyOnFailure(e, triedKeys)
                 if (switched != null) {
                     send(AIStreamChunk.KeySwitched(switched.newIndex, switched.total))
@@ -144,13 +172,19 @@ private suspend fun ProducerScope<AIStreamChunk>.openResponsesSocket(
     }
 }
 
-/**
- * Responses WebSocket 流式请求。
- *
- * 两条回退必须保留：服务端判定连接轮次超限（`websocket_connection_limit_reached`）或续传凭据
- * 失效（`previous_response_not_found`）时，都要重建连接并整段重发——否则用户会看到一连串
- * 无法恢复的失败。
- */
+internal fun WebSocketHandshakeException.unsupportedUpgrade(): Boolean =
+    statusCode == 404 || statusCode == 405 || statusCode == 426 || statusCode == 501
+
+// 只包围初次握手。发送或重连阶段即使收到相同状态码也不能转 HTTP 重放。
+internal suspend fun <T : Any> initialResponsesSocket(open: suspend () -> T): T? = try {
+    open()
+} catch (e: WebSocketHandshakeException) {
+    coroutineContext.ensureActive()
+    if (!e.unsupportedUpgrade()) throw e
+    null
+}
+
+/** 仅在本次任务尚未发送且明确不支持升级时返回 false。 */
 internal suspend fun OpenAIAdapter.streamViaResponsesWebSocket(
     scope: ProducerScope<AIStreamChunk>,
     systemPrompt: String,
@@ -158,15 +192,25 @@ internal suspend fun OpenAIAdapter.streamViaResponsesWebSocket(
     tools: List<AgentTool>,
     reasoningEffort: String?,
     fastMode: Boolean
-) {
+): Boolean {
+    val endpoint = responsesWebSocketUrl()
+    if (responsesWebSocket.unsupportedEndpoint == endpoint) return false
     val triedKeys = mutableSetOf(currentKeyId())
+    val existing = responsesWebSocket.socket?.takeIf { it.isOpen }
+    if (existing == null) responsesWebSocket.reset()
     var state = prepareResponsesSocketRequest(systemPrompt, messages, tools, reasoningEffort, fastMode)
+    var socket = existing ?: initialResponsesSocket { scope.openResponsesSocket(this, triedKeys) }
+        ?: run {
+            responsesWebSocket.reset()
+            responsesWebSocket.unsupportedEndpoint = responsesWebSocketUrl()
+            return false
+        }
+    responsesWebSocket.socket = socket
     val seq = AILogger.logRequest(logSessionId, "OpenAI", model, "WS", responsesWebSocketUrl(), state.request)
     var contentReceived = false
     val watchdog = launchStreamIdleWatchdog(streamIdleTimeoutMs) { responsesWebSocket.socket?.cancel() }
     try {
-        var socket = responsesWebSocket.socket?.takeIf { it.isOpen }
-            ?: scope.openResponsesSocket(this, triedKeys).also { responsesWebSocket.socket = it }
+        coroutineContext.ensureActive()
         socket.send(state.request)
         var accumulator = ResponsesStreamAccumulator()
         var argProgress = ToolArgProgressSampler()
@@ -193,14 +237,7 @@ internal suspend fun OpenAIAdapter.streamViaResponsesWebSocket(
                     val replacement = scope.openResponsesSocket(this, triedKeys).also { responsesWebSocket.socket = it }
                     responsesWebSocket.previousResponseId = null
                     responsesWebSocket.submittedMessages = emptyList()
-                    state = state.copy(
-                        request = state.request.toMutableMap().apply {
-                            remove("previous_response_id")
-                            remove("instructions")
-                            put("input", rebuildResponsesFullInput(systemPrompt, messages))
-                        },
-                        previousResponseId = null
-                    )
+                    state = state.asFullRequest()
                     accumulator = ResponsesStreamAccumulator()
                     argProgress = ToolArgProgressSampler()
                     requestStartedAt = System.nanoTime()
@@ -215,14 +252,7 @@ internal suspend fun OpenAIAdapter.streamViaResponsesWebSocket(
                     val replacement = scope.openResponsesSocket(this, triedKeys).also { responsesWebSocket.socket = it }
                     responsesWebSocket.previousResponseId = null
                     responsesWebSocket.submittedMessages = emptyList()
-                    state = state.copy(
-                        request = state.request.toMutableMap().apply {
-                            remove("previous_response_id")
-                            remove("instructions")
-                            put("input", state.fullInput)
-                        },
-                        previousResponseId = null
-                    )
+                    state = state.asFullRequest()
                     accumulator = ResponsesStreamAccumulator()
                     argProgress = ToolArgProgressSampler()
                     requestStartedAt = System.nanoTime()
@@ -234,20 +264,11 @@ internal suspend fun OpenAIAdapter.streamViaResponsesWebSocket(
                 if (e.code == "previous_response_not_found" && state.previousResponseId != null && !contentReceived) {
                     responsesWebSocket.previousResponseId = null
                     responsesWebSocket.submittedMessages = emptyList()
-                    val fullRequest = state.request.toMutableMap().apply {
-                        remove("previous_response_id")
-                        remove("instructions")
-                    }
-                    state = state.copy(
-                        fullInput = rebuildResponsesFullInput(systemPrompt, messages),
-                        request = fullRequest,
-                        previousResponseId = null
-                    )
-                    fullRequest["input"] = state.fullInput
+                    state = state.asFullRequest()
                     accumulator = ResponsesStreamAccumulator()
                     argProgress = ToolArgProgressSampler()
                     requestStartedAt = System.nanoTime()
-                    socket.send(fullRequest)
+                    socket.send(state.request)
                     continue
                 }
                 throw e
@@ -265,7 +286,10 @@ internal suspend fun OpenAIAdapter.streamViaResponsesWebSocket(
         responsesWebSocket.submittedMessages = state.sentMessages
         AILogger.logResponse(logSessionId, "OpenAI WebSocket", response, seq)
         scope.send(AIStreamChunk.Final(response))
+        return true
     } catch (e: CancellationException) {
+        socket.cancel()
+        responsesWebSocket.reset()
         throw e
     } catch (e: Exception) {
         // 连接一旦出错就不再可信（可能半开）：直接丢弃，下一轮重新握手。

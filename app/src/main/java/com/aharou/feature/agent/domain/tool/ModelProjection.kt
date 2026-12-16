@@ -100,6 +100,7 @@ private val projectionJson = Json { ignoreUnknownKeys = true }
  * 注意：此文本仅喂模型，UI 与持久化仍走 result 的完整 diff。
  */
 fun modelToolResultText(toolName: String, transportJson: String): String? {
+    if (toolName != "editFile" && toolName != "writeFile" && toolName != "task") return null
     val raw = transportJson.trim()
     if (raw.isEmpty()) return null
     // 解析前先限长：超长结果直接降级成「不投影」，由调用方回退用原文，比先造树再说安全。

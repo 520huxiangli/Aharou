@@ -189,7 +189,6 @@ fun ProviderEditorScreen(
         mutableStateOf(presetPrefill?.type?.let { runCatching { ProviderType.valueOf(it) }.getOrNull() })
     }
     var name by remember { mutableStateOf(initialProvider?.name ?: presetPrefill?.name ?: "") }
-    var apiKey by remember { mutableStateOf(initialProvider?.apiKey ?: "") }
     var apiKeyVisible by remember { mutableStateOf(false) }
     var multiKeyEnabled by remember { mutableStateOf(initialProvider?.multiKeyEnabled ?: false) }
     val apiKeys = remember { mutableStateListOf<ProviderKey>().apply { addAll(initialProvider?.apiKeys ?: emptyList()) } }
@@ -307,7 +306,16 @@ fun ProviderEditorScreen(
     val autoRemoveStaleModels by viewModel.autoRemoveStaleModels.collectAsStateWithLifecycle()
     val testResults by viewModel.testResults.collectAsStateWithLifecycle()
     val allProviders by viewModel.providers.collectAsStateWithLifecycle()
-    val liveProvider = allProviders.firstOrNull { it.id == providerId }
+    val liveProvider = allProviders.firstOrNull { it.id == providerId } ?: initialProvider
+    val router = liveProvider?.takeIf { it.oauthAccountLabel == "OpenRouter" && it.oauthCredentialsCipher.isEmpty() }
+    var apiKey by remember(router?.apiKey) { mutableStateOf(liveProvider?.apiKey.orEmpty()) }
+    LaunchedEffect(router?.apiKey) {
+        if (router != null) {
+            baseUrl = router.baseUrl
+            useFullUrl = false
+            multiKeyEnabled = false
+        }
+    }
     val testing by viewModel.testing.collectAsStateWithLifecycle()
     val proxyTestState by viewModel.proxyTestState.collectAsStateWithLifecycle()
     val dashboardTestState by viewModel.dashboardTestState.collectAsStateWithLifecycle()
@@ -379,18 +387,10 @@ fun ProviderEditorScreen(
         oauthAccountLabel = liveProvider?.oauthAccountLabel.orEmpty()
     ).sanitized()
 
-    // 新建场景下判断用户是否填写了实质内容：名称、API Key、Base URL 任一非空白，或已添加模型 / DIY 脚本参数。
-    // 全空白时退出编辑页（防止新建一个名为「默认供应商」的空记录）。
     fun hasSubstantiveInput(): Boolean =
-        initialProvider != null ||
-            name.isNotBlank() ||
-            apiKey.isNotBlank() ||
-            apiKeys.any { it.value.isNotBlank() } ||
-            baseUrl.isNotBlank() ||
-            dashboardScriptPath.isNotBlank() ||
-            scriptParams.any { it.first.isNotBlank() } ||
-            customHeaders.any { it.first.isNotBlank() } ||
-            models.isNotEmpty()
+        initialProvider != null || name.isNotBlank() || apiKey.isNotBlank() ||
+        apiKeys.any { it.value.isNotBlank() } || baseUrl.isNotBlank() || dashboardScriptPath.isNotBlank() ||
+        scriptParams.any { it.first.isNotBlank() } || customHeaders.any { it.first.isNotBlank() } || models.isNotEmpty()
 
     // 与上次提交内容完全相同则跳过保存（改了又改回原值、或原样返回都不应触发 DB 写入）；编辑场景以进入时配置为基线，新建场景为 null 保证首次填写必存。
     var lastSubmittedConfig by remember {

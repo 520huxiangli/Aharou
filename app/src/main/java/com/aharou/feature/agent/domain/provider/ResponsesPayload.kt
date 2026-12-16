@@ -166,7 +166,7 @@ internal data class ResponsesContinuationInput(
  * 故逐项比对 [submittedMessages] 与 [messages] 的前缀，不一致就整段重发。
  */
 internal fun prepareResponsesContinuationInput(
-    fullInput: List<Map<String, Any?>>,
+    fullInput: Lazy<List<Map<String, Any?>>>,
     messages: List<AgentMessage>,
     submittedMessages: List<AgentMessage>,
     previousResponseId: String?
@@ -176,7 +176,7 @@ internal fun prepareResponsesContinuationInput(
     val input = if (canContinue) {
         buildResponsesContinuationInput(messages.drop(submittedMessages.size))
     } else {
-        fullInput
+        fullInput.value
     }
     return ResponsesContinuationInput(input = input, canContinue = canContinue, previousResponseId = previousResponseId.takeIf { canContinue })
 }

@@ -163,6 +163,14 @@ class ModelProjectionTest {
         assertNull(modelToolResultText("bash", bash))
     }
 
+    @Test
+    fun projection_keeps_unhandled_tool_output_for_the_caller() {
+        val raw = editResult("[$backgroundNotification]")
+        for (name in listOf("readFile", "search", "Bash", "loadRule")) {
+            assertNull(modelToolResultText(name, raw))
+        }
+    }
+
     /** 成功但 data 里取不到路径（投影无法生成）也返回 null，同样回退完整 result。 */
     @Test
     fun projection_returnsNullWhenProjectionCannotBeBuilt() {
