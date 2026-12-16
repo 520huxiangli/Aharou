@@ -8,7 +8,10 @@
 - MCP 工具在连接时动态注册（`feature/agent/domain/mcp/McpManager.kt:266`，卸载见 `:272` / `:354`）。
 - 每轮注入：`StatefulAgentWorkflow.kt:315` 取全部工具，`:566` 只过滤 `deferredLoading`（当前只有 MCP 工具延迟）；所以**内置的 42 个工具都在第一轮索引里**，MCP 工具要靠 `tool_search` 展开（`ToolSearchTool.kt:48`）。
 - `config`（`di/AgentModule.kt:501`，实现 `feature/agent/domain/tool/config/ConfigTool.kt`）是一层**通用配置接口**：agent 能改什么，取决于 `ConfigRegistry` 里注册了哪些字段，注册入口集中在 `AIEditorApp.kt:334-360`（26 个 `Config*Fields`）。下文写“config `path`”即指这条路径。
+- `config get providers.<id>.credential_status` 返回本机静态认证方式、填写状态与正权重候选数，不执行网络验证，也不授予远端服务使用权。读取 `api_key`、`api_keys`、`proxy_password` 可从 `configured` 判断是否填写，原 `value` 仍为掩码。授权读取明文及审计机制不变。
+- 关于页的 `app.auto_check_update`、`app.auto_download_update`、`app.auto_install_update`、`app.update_channel` 由 `ConfigAppFields` 和界面共同写入 `UpdateCheckSettingsRepository`。`AppUpdateController` 监听同一份状态，下载不依赖弹窗，自动安装等待主会话、斜杠命令、子代理与后台终端空闲。
 - 权限档只影响“执行时要不要弹确认”（`ToolPermissionPolicyEngine`），**不影响工具有没有**；本表只统计有没有。
+- 同任务明确续接时，未完待办下无新结果的相同只读查询复用现有停滞提示，不跨轮累计熔断。`turn_end` 提醒只依据本轮输入后的工具结果，未解除才续行一次。
 - `todo` 全部完成后自动清空当前会话清单；`search` 的 `symbols` 可配 `context_lines` 合查多处上下文。重复搜索仅在请求投影中引用相同结果，工具卡保留原始输出。
 - 按需规则：已启用的八类专项规则可按本轮请求本地匹配；沿用同名覆盖和区块开关，未自动加载的启用条目仍可用 `loadRule` 读取。
 
@@ -82,8 +85,8 @@
 | 用户能做什么 | 界面入口（file:line） | Agent 有对应工具吗 | 工具名与入口（file:line） | 差距说明 |
 |---|---|---|---|---|
 | 从本机导入/安装技能 | `SettingsScreen.kt:830-838`（`showSkillAddSheet`），导入解析在 `feature/agent/domain/skill/SkillImport.kt` | 部分 | 无安装工具；按 `feature/agent/data/ConfigSkillFields.kt:22-24` 的注释，“新建/删除技能该走文件工具”——用 `writeFile` 在 `~/.aharou/skills/<名>/SKILL.md` 建目录（全局技能根见 `SkillRepository.kt:14`） | 没有“解析 zip/md 并校验 frontmatter”的能力，agent 只能手写文件，格式错了不会报 |
-| 从技能市场搜索/安装 | `SettingsScreen.kt:1121`、`:1139`（`installFromMarket`） | 无 | 未找到（只能 `webfetch` 市场页面） | **缺口** |
-| 启用/停用 | `component/SkillDetailSection.kt:70`、`:72` → `SettingsScreen.kt:1148` | 有 | `config` `action=set path=skill.skills.<名>.disabled`（`ConfigSkillFields.kt:54`） | 写入只改全局禁用名单，项目级名单不动（`ConfigSkillFields.kt:66`） |
+| 从技能市场搜索/安装 | `SettingsScreen.kt` → `SkillSettingsController.installFromMarket`，按目标环境、作用域及来源核对安装状态，单项更新失败尝试恢复旧包 | 无 | 未找到（只能 `webfetch` 市场页面） | **缺口** |
+| 启用/停用 | `component/SkillDetailSection.kt` → `SkillConfigRepository.setDisabled`，下一轮重新计算可用技能清单 | 有 | `config` `action=set path=skill.skills.<名>.disabled`（`ConfigSkillFields.kt:54`） | 写入只改全局禁用名单，项目级名单不动（`ConfigSkillFields.kt:66`） |
 | 读取技能正文 | `SkillDetailSection.kt:39`、`:121`（详情页正文） | 有 | `loadSkill`（`AgentModule.kt:461`；`domain/tool/skill/LoadSkillTool.kt:30`） | 无 |
 | 编辑技能正文 | `SettingsScreen.kt:845`（编辑入口 → `SkillEditor`） | 有 | `writeFile` / `editFile`（`AgentModule.kt:453`、`:454`） | 无专用技能编辑器，但文件工具等价 |
 | 删除技能 | `component/SkillsSection.kt:158`（批量删除确认） | 部分 | 无专用工具；`Bash` `rm -r` | 无目录合法性校验，容易误删（`SkillRepository.kt:247` 有“仅当目录含 SKILL.md 才删”的保护，agent 侧没有） |
@@ -106,7 +109,7 @@
 |---|---|---|---|---|
 | 编辑全局规则 | `component/RulesSection.kt:56`（列表）、`:71`（保存）、`:187-193`（停笔自动保存） | 有 | `config` `rules.global`（`feature/agent/data/ConfigRuleFields.kt:33`，写回生效那份 AGENTS.md/CLAUDE.md）；或用 `writeFile` 直写 `~/.aharou/AGENTS.md` | 无 |
 | 编辑项目规则 | `RulesSection.kt:56`、作用域切换 `:96` | 有 | `config` `rules.project`（`ConfigRuleFields.kt:47`）+ `writeFile` 写 `<工作区>/AGENTS.md` | 无工作区时写入会报错（`ConfigRuleFields.kt:53`） |
-| 新建 / 编辑 `rules.d` 片段 | `RulesSection.kt:106`、`:152`（新建）、`:187`（编辑自动存） | 部分 | 无专用工具；`config rules.fragments` 是只读清单（`ConfigRuleFields.kt:57`），写入靠 `writeFile` 到 `~/.aharou/rules.d/` 或 `<工作区>/rules.d/` | 片段命名规则（`RuleFileRepository.kt:122` 正则）要自己遵守，写错不报 |
+| 新建 / 编辑 `rules.d` 片段 | `RulesSection.kt:106`、`:152`（新建）、`:187`（编辑自动存） | 部分 | 无专用工具；`config rules.fragments` 是只读清单（`ConfigRuleFields.kt:57`），写入靠 `writeFile` 到 `~/.aharou/rules.d/` 或 `<工作区>/rules.d/` | 片段命名规则见 `RuleFiles.fragmentPattern`。后台整理落盘前核对快照，过期结果不覆盖编辑 |
 | 删除规则片段 / 清空主规则 | `RulesSection.kt:221`（删）、`:304`（确认） | 部分 | 主规则清空可用 `config set rules.global ""`；片段删除只能 `Bash rm` | 无专用删除动作 |
 | 读取生效规则正文 | `RulesSection.kt:56`（列表展示摘要与路径） | 有 | `loadRule`（`AgentModule.kt:462`；`domain/tool/rule/LoadRuleTool.kt:29`） | 无 |
 
@@ -149,6 +152,8 @@
 ## 10. 会话
 
 聊天外观的「紧凑消息布局」由 `ChatAppearanceSheet.kt` 提供，`config` 可读写 `chat.compact_messages`，默认关闭。
+
+外部分享由 `MainActivity.handleShareIntent` 接收，同一启动请求在界面重建时不重复导入，部分失败会显示失败数。重新生成保留原提问和新旧回答，轻点停止后不再派发下一轮动作。后台命令的结束通知归属发起会话。这些行为沿用现有入口，不增加工具或配置项。
 
 侧栏「推荐」对应英文 **Recommended**，支持打开真实产物和发布公告、发回原会话、反馈和手动刷新。推荐开关 `chat.suggestions.<sessionId>.enabled` 通过 `config` 读写，仅限发起调用的会话及其所属工作区，参见 `ConfigSessionSuggestionFields.kt`。
 
