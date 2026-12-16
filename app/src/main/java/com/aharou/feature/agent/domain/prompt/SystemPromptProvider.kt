@@ -179,38 +179,16 @@ class SystemPromptProvider @Inject constructor(
         }
     }
 
-    /**
-     * 按需规则块清单（仅注入主代理）：低频规则不进常驻片段，只给名称 + 摘要，
-     * AI 需要时用 `loadRule` 取正文。会话级缓存，避免每轮扫盘抖动 system prompt。
-     */
+    // 同一会话的任务、规则开关和覆盖内容都可能变化，不能按会话缓存渲染后的正文。
     private inner class AvailableRulesSource : PromptSource {
-        private val cachedByKey = ConcurrentHashMap<SourceCacheKey, String>()
-
         override fun build(ctx: AgentContext): String? {
-            val key = SourceCacheKey(ctx.sessionId, ctx.projectRoot)
-            val cached = cachedByKey[key]
-            if (cached != null) return cached.ifEmpty { null }
             val rules = try {
                 ruleRepository.listRules()
             } catch (e: Exception) {
                 FileLogger.w(TAG, "扫描按需规则失败: ${e.message}", e)
                 return null
             }
-            if (rules.isEmpty()) {
-                cachedByKey[key] = ""
-                return null
-            }
-
-            val list = rules.joinToString("\n") { "- ${it.name}: ${it.description.ifBlank { "（无摘要）" }}" }
-            val content = "按需规则 (rules)（格式为 名称: 何时使用；相关时用 `loadRule` 传入名称取完整正文）：\n" +
-                "当清单里有与当前任务对口的规则时，先 `loadRule` 加载它，再按其正文行事。\n$list"
-            cachedByKey[key] = content
-            trimIfNeeded()
-            return content
-        }
-
-        private fun trimIfNeeded() {
-            if (cachedByKey.size > SOURCE_CACHE_LIMIT) cachedByKey.clear()
+            return TaskRuleMatcher.render(rules, ctx.currentUserText)
         }
     }
 
@@ -803,7 +781,9 @@ class SystemPromptProvider @Inject constructor(
         // 与主代理同一套区块开关：设置里关掉的区块，子代理不能照样带全（并发多个时成倍消耗）。
         val skills = gate(InjectionBlock.SKILLS, offBlocks) { activeSkillsSource.build(agentContext) }
         // 按需规则清单：子代理只在自身提示词写了 {{AICODE_RULES}} 时才看得到，同样受区块开关控制。
-        val rules = gate(InjectionBlock.RULES, offBlocks) { availableRulesSource.build(agentContext) }
+        val rules = if (RULES_VAR in raw) gate(InjectionBlock.RULES, offBlocks) {
+            availableRulesSource.build(agentContext)
+        } else null
         return buildString {
             append(
                 renderVariables(
@@ -877,8 +857,7 @@ class SystemPromptProvider @Inject constructor(
         out = out.replace(PROJECT_RULES_VAR, projectRules.orEmpty())
         out = out.replace(WORKSPACE_VAR, workspace)
         out = out.replace(DATE_VAR, date)
-        // 仅当调用方传了规则清单才展开；未传时保留占位符原样（与其它未出现的占位符一致）。
-        if (rules != null) out = out.replace(RULES_VAR, rules)
+        out = MemoryPromptRenderer.expandOnce(out, RULES_VAR, rules)
         return out
     }
 

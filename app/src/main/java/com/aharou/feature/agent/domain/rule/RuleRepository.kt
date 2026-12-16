@@ -10,8 +10,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * 按需规则块仓库：低频、专门的规则不进系统提示词的常驻部分，只注入「名称 + 摘要」清单，
- * AI 判断适用时用 `loadRule` 取正文（与技能的 `loadSkill` 同一套路）。
+ * 按需规则块仓库：自动匹配和手动 loadRule 共用启用状态与同名覆盖。
  *
  * 两级来源，同名覆盖：内置 `assets/rules` 目录下的 md < 全局 `~/.aharou/rules` 目录下的同名文件。
  * 文件首行的 `<!-- ... -->` 注释即清单摘要，与提示词片段的约定一致。
@@ -80,7 +79,9 @@ class RuleRepository @Inject constructor(
 
     private fun merged(): Map<String, RuleEntry> {
         val byName = LinkedHashMap<String, RuleEntry>()
-        val builtin = builtinRules()
+        val builtin = runCatching { builtinRules }
+            .onFailure { FileLogger.w(TAG, "读取内置规则块失败: ${it.message}", it) }
+            .getOrDefault(emptyList())
         builtin.forEach { byName[it.name.lowercase()] = it }
         val builtinNames = builtin.map { it.name.lowercase() }.toSet()
         globalRules().forEach {
@@ -94,7 +95,8 @@ class RuleRepository @Inject constructor(
         }
     }
 
-    private fun builtinRules(): List<RuleEntry> = runCatching {
+    // APK 资源在进程内不变。覆盖文件与禁用标记每轮重读，失败的初始化不缓存。
+    private val builtinRules: List<RuleEntry> by lazy {
         context.assets.list(RULES_DIR)?.toList().orEmpty()
             .filter { it.endsWith(EXT) }
             .sorted()
@@ -102,8 +104,7 @@ class RuleRepository @Inject constructor(
                 context.assets.open("$RULES_DIR/$fileName").bufferedReader().use { it.readText() }
                     .let { parse(fileName, it) }
             }
-    }.onFailure { FileLogger.w(TAG, "读取内置规则块失败: ${it.message}", it) }
-        .getOrDefault(emptyList())
+    }
 
     private fun globalRules(): List<RuleEntry> {
         val files = globalDir.listFiles { file -> file.isFile && file.name.endsWith(EXT) } ?: return emptyList()

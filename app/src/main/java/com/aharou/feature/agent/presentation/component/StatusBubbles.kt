@@ -411,9 +411,14 @@ private fun retryErrorLabel(error: RetryErrorInfo): String {
 internal const val STREAMING_PREVIEW_CHARS = 20_000
 private const val STREAMING_RENDER_DEBOUNCE_MS = 120L
 
-internal fun shouldRefreshStreamingText(text: String, seenChars: Int, seenHash: Int): Boolean =
-    text.length >= STREAMING_PREVIEW_CHARS || text.length < seenChars ||
-        (seenChars > 0 && text.substring(0, seenChars).hashCode() != seenHash)
+internal fun shouldRefreshStreamingText(text: String, previous: String): Boolean =
+    text.length >= STREAMING_PREVIEW_CHARS || !text.startsWith(previous)
+
+internal fun appendedCodePointCount(text: String, from: Int): Int {
+    // 上一片末尾的高代理项已算过一次，下一片补齐低代理项后仍只算一个码点。
+    val joined = from > 0 && from < text.length && text[from - 1].isHighSurrogate() && text[from].isLowSurrogate()
+    return text.codePointCount(from, text.length) - if (joined) 1 else 0
+}
 
 /**
  * 对持续增长的流式文本做节流渲染：首帧立即渲染当前文本，之后每次文本变化最多
@@ -485,17 +490,16 @@ private const val TYPEWRITER_RENDER_INTERVAL_MS = 32L
  */
 private const val TYPEWRITER_RENDER_INTERVAL_LONG_MS = 64L
 
-/** 按码点数量截断字符串，避免把 emoji 等代理对截成孤立的半个字符。 */
-private fun truncateToCodePoints(text: String, codePoints: Int): String {
+/** 追平时通常只差几个码点，从较近的一端定位，避免每一帧重扫全文。 */
+internal fun truncateToCodePoints(text: String, codePoints: Int, total: Int): String {
     if (codePoints <= 0) return ""
-    if (codePoints >= text.codePointCount(0, text.length)) return text
-    var index = 0
-    var count = 0
-    while (index < text.length && count < codePoints) {
-        index += Character.charCount(text.codePointAt(index))
-        count++
+    if (codePoints >= total) return text
+    val end = when {
+        total == text.length -> codePoints
+        codePoints <= total / 2 -> Character.offsetByCodePoints(text, 0, codePoints)
+        else -> Character.offsetByCodePoints(text, text.length, codePoints - total)
     }
-    return text.substring(0, index)
+    return text.substring(0, end)
 }
 
 /** 延续判据的前缀采样上限（字符）：只存指纹不存全文，避免大段流式文本进 saveable。 */
@@ -635,33 +639,33 @@ internal fun rememberTypewriterStreamingText(
     ) {
         TypewriterStreamingState(shownChars = 0, shownHead = 0).apply { seed(text) }
     }
-    var shownCodePoints by remember {
-        mutableStateOf(state.initialRenderText.codePointCount(0, state.initialRenderText.length).toFloat())
-    }
+    var seenText by remember { mutableStateOf(state.initialRenderText) }
+    var seenCodePoints by remember { mutableStateOf(seenText.codePointCount(0, seenText.length)) }
+    var shownCodePoints by remember { mutableStateOf(seenCodePoints.toFloat()) }
     // 上游到达事件窗口：(帧时间戳, 累计码点数)，用于估算吐字速率
     val arrivals = remember { ArrayDeque<Pair<Long, Int>>() }
     var lastArrivalNanos by remember { mutableStateOf(0L) }
-    var seenChars by remember { mutableStateOf(state.initialRenderText.length) }
-    var seenHash by remember { mutableStateOf(state.initialRenderText.hashCode()) }
     var lastSessionKey by remember { mutableStateOf(sessionKey) }
 
     LaunchedEffect(text, active, sessionKey) {
         val sessionChanged = sessionKey != lastSessionKey
         lastSessionKey = sessionKey
-        if (sessionChanged || shouldRefreshStreamingText(text, seenChars, seenHash)) {
-            shownCodePoints = text.codePointCount(0, text.length).toFloat()
+        val refresh = sessionChanged || shouldRefreshStreamingText(text, seenText)
+        val codePoints = if (refresh) text.codePointCount(0, text.length)
+            else seenCodePoints + appendedCodePointCount(text, seenText.length)
+        if (refresh) {
+            shownCodePoints = codePoints.toFloat()
             state.commit(text)
             arrivals.clear()
             lastArrivalNanos = 0L
         }
-        seenChars = text.length
-        seenHash = text.hashCode()
+        seenText = text
+        seenCodePoints = codePoints
 
         // 上游结束进入收尾阶段：不再一帧补全（那正是「结束瞬间抽搐一下」的来源），
         // 剩余那点字按恒定速率匀速打完。此时 text 不会再变，收尾期间本协程不会被打断。
         val draining = !active
         val now = System.nanoTime()
-        val codePoints = text.codePointCount(0, text.length)
         // 收尾速率按「进入收尾时的剩余量」定，保证收尾时长恒定、且能精确打完（不残留小数）
         val drainRate = if (draining) {
             typewriterDrainRate((codePoints - shownCodePoints).coerceAtLeast(0f))
@@ -722,7 +726,7 @@ internal fun rememberTypewriterStreamingText(
 
                 // 渲染节流：到间隔就快照当前显示进度；追平瞬间强制渲染完整文本
                 if (frameNanos - lastRenderNanos >= renderIntervalNanos || shownCodePoints >= codePoints) {
-                    val snapshot = truncateToCodePoints(text, shownCodePoints.toInt())
+                    val snapshot = truncateToCodePoints(text, shownCodePoints.toInt(), codePoints)
                     if (snapshot != state.text) {
                         lastRenderNanos = frameNanos
                         state.commit(snapshot)

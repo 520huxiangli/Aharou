@@ -5,10 +5,17 @@ import com.aharou.feature.agent.domain.model.AgentMessage
 import com.aharou.feature.agent.domain.ocr.TesseractOcrEngine
 import com.aharou.feature.agent.domain.prompt.MemoryPrefixInjector
 import com.aharou.feature.agent.domain.prompt.SystemPromptProvider.RequestMemory
+import com.aharou.feature.agent.domain.prompt.TaskRuleMatcher
 import com.aharou.feature.agent.domain.tool.AgentTool
+import com.aharou.feature.agent.domain.tool.MAX_PARSED_JSON_CHARS
+import com.aharou.feature.agent.domain.tool.ToolResult
 import com.aharou.feature.agent.domain.tool.foldStoredToolResults
+import com.aharou.feature.agent.domain.tool.toTransportString
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /** 仅供当次请求使用，不能把折叠结果或记忆前缀写回会话历史。 */
 internal class RequestProjection(
@@ -29,7 +36,7 @@ internal class RequestProjector(
         withContext(Dispatchers.Default) {
             val images = prepareImages(history)
             val recent = keepNewestImages(images).trimToRecentRounds(trimRounds)
-            val folded = compactRepeatedReads(foldStoredToolResults(recent))
+            val folded = compactLoadedRules(compactRepeatedReads(foldStoredToolResults(recent)), systemPrompt)
             val messages = MemoryPrefixInjector.inject(folded, memory?.content)
             RequestProjection(
                 messages,
@@ -54,6 +61,23 @@ internal class RequestProjector(
             }
         }
     }
+}
+
+// 只折叠实际请求中已有的完整正文。原样匹配工具信封，带通知、附件或额外字段的记录不能丢。
+internal fun compactLoadedRules(messages: List<AgentMessage>, systemPrompt: String): List<AgentMessage> {
+    if (TaskRuleMatcher.LOADED_HEADER !in systemPrompt) return messages
+    var projected: MutableList<AgentMessage>? = null
+    for ((index, message) in messages.withIndex()) {
+        if (message !is AgentMessage.ToolResultMessage || message.toolName != "loadRule" ||
+            message.modelResult != null || message.images.isNotEmpty() || message.result.length > MAX_PARSED_JSON_CHARS) continue
+        val result = runCatching { Json.parseToJsonElement(message.result) as? JsonObject }.getOrNull() ?: continue
+        val data = result["data"] as? JsonPrimitive ?: continue
+        if (!data.isString || data.content.isBlank() || message.result != ToolResult.Success(data).toTransportString()) continue
+        if (!TaskRuleMatcher.containsBody(systemPrompt, data.content)) continue
+        if (projected == null) projected = messages.toMutableList()
+        projected[index] = message.copy(modelResult = "{\"status\":\"success\",\"rule_in_system_prompt\":true}")
+    }
+    return projected ?: messages
 }
 
 internal class LlmCallBudgetState {

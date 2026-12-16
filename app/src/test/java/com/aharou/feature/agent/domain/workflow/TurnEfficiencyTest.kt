@@ -43,6 +43,44 @@ class TurnEfficiencyTest {
         assertSame(messages, compactRepeatedReads(messages))
     }
 
+    private fun search(id: String, elapsed: Int, query: String = "Foo", content: String = "x".repeat(1500),
+                       truncated: Boolean = false): List<AgentMessage> {
+        val call = ToolCall(id, "search", mapOf("symbols" to JsonPrimitive(query), "tool_title" to JsonPrimitive(id)))
+        val data = buildJsonObject {
+            put("content", content)
+            put("matches", 1)
+            put("truncated", truncated)
+            put("elapsed_ms", elapsed)
+            put("backend", "rg")
+        }
+        return listOf(AgentMessage.AssistantMessage(content = "", toolCalls = listOf(call)),
+            AgentMessage.ToolResultMessage(id, "search", ToolResult.Success(data).toTransportString()))
+    }
+
+    @Test fun searchTimingDoesNotInvalidateIdenticalResultsOrRewriteHistory() {
+        val source = search("a", 2) + search("b", 100) + search("c", 301)
+        val projected = compactRepeatedReads(source)
+        for (index in listOf(3, 5)) {
+            val repeated = projected[index] as AgentMessage.ToolResultMessage
+            val original = source[index] as AgentMessage.ToolResultMessage
+            assertEquals("""{"unchanged_since_read":"a"}""", repeated.modelResult)
+            assertEquals(original.result, repeated.result)
+            assertNull(original.modelResult)
+        }
+    }
+
+    @Test fun changedQueriesSourceTimingTextAndUserTurnsStaySeparate() {
+        val first = search("a", 1)
+        val prefix = "x".repeat(1400) + " elapsed_ms="
+        for (history in listOf(
+            first + search("b", 2, query = "Bar"),
+            search("a", 1, content = prefix + "1") + search("b", 2, content = prefix + "2"),
+            first + AgentMessage.UserMessage(content = "next") + search("b", 2),
+            search("a", 2, truncated = true) + search("b", 2, truncated = true),
+            first + search("b", 2, truncated = true) + search("c", 3)
+        )) assertSame(history, compactRepeatedReads(history))
+    }
+
     @Test fun countsExcludeTitlesAndLogNoArguments() {
         val stats = TurnEfficiency()
         stats.started(listOf(read("first"), read("second"), read("third", "b.kt")))

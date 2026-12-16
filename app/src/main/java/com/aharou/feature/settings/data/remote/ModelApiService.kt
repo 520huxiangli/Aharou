@@ -33,6 +33,9 @@ private const val MAX_REQUEST_BODY_CHARS = 800
 /** 网络错误重试前的退避时长（毫秒）。 */
 private const val NETWORK_RETRY_DELAY_MS = 3_000L
 
+/** Responses 流里代表本轮已结束的事件；读到即停，不等连接关闭。 */
+private val RESPONSES_TERMINAL_EVENTS = setOf("response.completed", "response.incomplete", "response.failed")
+
 /** 拉取模型列表的结果，包含解析出的模型列表及完整的调试信息。 */
 data class FetchModelsResult(
     val models: List<String>,
@@ -253,7 +256,8 @@ class ModelApiService @Inject constructor(
                 val path = if (protocol == ModelTestProtocol.RESPONSES) "v1/responses" else "v1/chat/completions"
                 val u = if (useFullUrl) baseUrl else joinUrl(baseUrl, path)
                 if (protocol == ModelTestProtocol.RESPONSES) {
-                    u to """{"model":${model.jsonStr()},"input":[{"role":"user","content":"hi"}]}"""
+                    // 有的网关（如 Jarvis）只接受流式 Responses，非流式直接 400 stream_required。
+                    u to """{"model":${model.jsonStr()},"input":[{"role":"user","content":"hi"}],"stream":true}"""
                 } else {
                     u to """{"model":${model.jsonStr()},"max_completion_tokens":1,"messages":[{"role":"user","content":"hi"}]}"""
                 }
@@ -281,11 +285,12 @@ class ModelApiService @Inject constructor(
         return try {
             client.newCall(request).execute().use { response ->
                 val latency = elapsedMs(start)
-                val body = response.body?.string().orEmpty()
                 val respHeadersMap = response.headers.names().associateWith { response.header(it).orEmpty() }
-                val validation = if (response.isSuccessful) ModelTestResponseValidator.validate(
-                    protocol, body
-                ) else null
+                val (body, validation) = if (response.isSuccessful) {
+                    readTestBody(response, protocol)
+                } else {
+                    response.body?.string().orEmpty() to null
+                }
                 val success = response.isSuccessful && validation == null
                 TestAttempt(
                     ModelTestResult(
@@ -313,6 +318,55 @@ class ModelApiService @Inject constructor(
                 retryable = e.isRetryableNetworkError()
             )
         }
+    }
+
+    /**
+     * 读取测试响应并给出校验结论。Responses 请求带了 stream=true，正常回 SSE；
+     * 少数兼容网关忽略 stream 仍回普通 JSON，两种形态都兼容。
+     */
+    private fun readTestBody(response: okhttp3.Response, protocol: ModelTestProtocol): Pair<String, String?> {
+        if (protocol != ModelTestProtocol.RESPONSES) {
+            val body = response.body?.string().orEmpty()
+            return body to ModelTestResponseValidator.validate(protocol, body)
+        }
+        val source = response.body ?: return "" to "invalid"
+        val isSse = response.header("Content-Type").orEmpty().contains("text/event-stream", ignoreCase = true)
+        val raw: String
+        val terminal: String?
+        if (isSse) {
+            val collected = StringBuilder()
+            val reader = source.charStream().buffered()
+            var found: String? = null
+            while (found == null) {
+                val line = reader.readLine() ?: break
+                collected.append(line).append('\n')
+                found = responsesTerminalOfLine(line)
+            }
+            raw = collected.toString()
+            terminal = found
+        } else {
+            raw = source.string()
+            terminal = raw.lineSequence().mapNotNull { responsesTerminalOfLine(it) }.firstOrNull()
+        }
+        return raw to ModelTestResponseValidator.validate(protocol, terminal ?: raw)
+    }
+
+    /** 从 Responses SSE 的单行数据里取终止事件（completed / incomplete / failed / error）的负载。 */
+    private fun responsesTerminalOfLine(line: String): String? {
+        if (!line.startsWith("data:")) return null
+        val data = line.removePrefix("data:").trim()
+        if (data.isEmpty() || data == "[DONE]") return null
+        val obj = runCatching { json.parseToJsonElement(data) as? JsonObject }.getOrNull() ?: return null
+        val type = (obj["type"] as? JsonPrimitive)?.contentOrNull
+        if (type in RESPONSES_TERMINAL_EVENTS) {
+            // completed/incomplete/failed 都带完整的 response 对象；缺失时把整条事件交给校验器判错。
+            return (obj["response"] as? JsonObject)?.toString() ?: obj.toString()
+        }
+        if (type == "error" || obj["error"] is JsonObject) {
+            // 校验器按顶层 error 判失败，error 事件包一层再交过去。
+            return if (obj["error"] is JsonObject) obj.toString() else """{"error":$obj}"""
+        }
+        return null
     }
 
     /** 失败结果：URL、打码后的请求头、截断的请求体必须带上，否则分不清错在哪一层。 */

@@ -258,17 +258,16 @@ fun AIChatPanel(
     val currentTodoItems by viewModel.currentSessionTodoItems.collectAsStateWithLifecycle()
     val queuedRequests by viewModel.queuedRequests.collectAsStateWithLifecycle()
     val targetRewindMessageId by viewModel.targetRewindMessageId.collectAsStateWithLifecycle()
-    val providers = (settingsViewModel?.providers?.collectAsStateWithLifecycle()?.value ?: emptyList()).filter { it.isEnabled }
+    val allProviders = settingsViewModel?.providers?.collectAsStateWithLifecycle()?.value.orEmpty()
+    val providers = remember(allProviders) { allProviders.filter { it.isEnabled } }
     val modelMetadata = settingsViewModel?.modelMetadata?.collectAsStateWithLifecycle()?.value.orEmpty()
     val sessionProviderModel by viewModel.currentSessionProviderModel.collectAsStateWithLifecycle()
     val defaultProviderId = settingsViewModel?.defaultModelProviderId?.collectAsStateWithLifecycle()?.value ?: ""
     val defaultModelName = settingsViewModel?.defaultModel?.collectAsStateWithLifecycle()?.value ?: ""
-    // 未绑定会话回退：新会话默认模型（主页空会话中选择后记忆），未设置则为 null（UI 显示默认图标/顶栏模型名留空）。
-    val defaultFallbackProvider = providers
-        .find { it.id == defaultProviderId }
-        ?.takeIf { it.hasUsableApiKey }
-        ?.let { if (defaultModelName.isNotBlank() && defaultModelName in it.models) it.copy(selectedModel = defaultModelName) else it }
-    val activeProvider = run {
+    val activeProvider = remember(providers, defaultProviderId, defaultModelName, sessionProviderModel) {
+        val defaultFallbackProvider = providers.find { it.id == defaultProviderId }
+            ?.takeIf { it.hasUsableApiKey }
+            ?.let { if (defaultModelName.isNotBlank() && defaultModelName in it.models) it.copy(selectedModel = defaultModelName) else it }
         val (boundProviderId, boundModel) = sessionProviderModel
         if (!boundProviderId.isNullOrBlank()) {
             // 与 workflow.resolveProviderConfig 保持一致：绑定 provider 须启用且已填 apiKey，否则回退默认模型
@@ -688,7 +687,7 @@ fun AIChatPanel(
 
     // 判据不能只认「列表最后一条是助手行」：助手正文落库后常紧跟一条工具行，末尾会变成 TOOL，
     // 那样判据恒为 false，已落库的正文与尾巴流式气泡同屏各一份（同一段话上下两遍）。
-    val lastAssistantMsg = messages.lastOrNull { it.role == MessageRole.ASSISTANT }
+    val lastAssistantMsg = remember(messages) { messages.lastOrNull { it.role == MessageRole.ASSISTANT } }
     val isAssistantSettled = lastAssistantMsg != null && run {
         val currentText = streamingText ?: retainedStreamingText
         val currentReasoning = streamingReasoning ?: retainedStreamingReasoning
@@ -853,16 +852,16 @@ fun AIChatPanel(
     }
     val toolGroupKeys = remember(chatItems) { chatItems.filter { it.toolGroup != null }.map { it.key } }
     LaunchedEffect(isFarFromBottom, toolGroupKeys) { toolFoldHoldBack.update(toolGroupKeys, isFarFromBottom) }
-    // 上一条用户消息在 chatItems 里的下标：视口顶之前最近的 USER 消息。
-    // 只取 firstVisibleItemIndex 之前的部分，所以视口顶端正停在那条用户消息上时
-    // 找的是它**上面**那条（否则按一下几乎不动）。没有则 -1，按钮隐藏。
-    // 必须排掉轮头折叠条（turnHeader）：它内部也持同一条 userMessage，下标更大，
-    // 不排除就会跳到「已完成 Xs」上，视口落在折叠的过程项里。
-    val prevUserItemIndex by remember(messagesReady, chatItems.size) {
+    // 同长度列表也可能换了会话。只找视口之前的用户消息，跳过持有同一消息的轮头折叠条。
+    val prevUserItemIndex by remember(messagesReady, chatItems) {
         derivedStateOf {
             if (!messagesReady) return@derivedStateOf -1
-            val beforeViewport = chatItems.take(listState.firstVisibleItemIndex.coerceIn(0, chatItems.size))
-            beforeViewport.indexOfLast { it.message.role == MessageRole.USER && it.turnHeader == null }
+            val end = listState.firstVisibleItemIndex.coerceIn(0, chatItems.size)
+            for (index in end - 1 downTo 0) {
+                val item = chatItems[index]
+                if (item.message.role == MessageRole.USER && item.turnHeader == null) return@derivedStateOf index
+            }
+            -1
         }
     }
 
@@ -1090,7 +1089,8 @@ fun AIChatPanel(
     // 附件点击：普通文件交给系统 app（远程模式要先下载），HTML 走应用内预览。
     val attachmentOpener = rememberAttachmentOpener(context, viewModel.fileAccess, scope)
     // 压缩摘要上的撤销入口：摘要条数变化（新压一次 / 撤掉一次）时重新判定还能不能撤。
-    val compactionRevert = rememberCompactionRevert(currentSessionId, messages.count { it.isContextSummary })
+    val summaryCount = remember(messages) { messages.count { it.isContextSummary } }
+    val compactionRevert = rememberCompactionRevert(currentSessionId, summaryCount)
 
     // 过程项一律由 [flattenTurnProcesses] 平铺成主列表 item：折叠头与分组头在这里只画自己那一行，
     // 不再内联展开子项——展开就是列表里多出几个顶层 item，交给 LazyColumn 按可见范围组合。
@@ -1309,8 +1309,6 @@ fun AIChatPanel(
                         itemsIndexed(chatItems, key = { _, it -> it.key }, contentType = { _, it -> it.contentType }) { _, item ->
                             RenderChatItem(item)
                         }
-                        val reasoning = displayStreamingReasoning
-                        val showReasoning = reasoning?.hasVisibleContent() == true
                         // 忙碌状态指示器：没有正文流式、未在压缩、未被权限弹窗或询问挂起时展示。
                         // 工具正在执行或模型正在准备工具时，文案由 thinkingLabel 呈现为对应场景（如「正在读取文件」）；
                         // 既无流式又无具体工具时兜底显示「正在思考」。
@@ -1460,7 +1458,7 @@ fun AIChatPanel(
 
             // [Aharou] 小屏幕：底部浮动工具条（最近工具 + 实时迷你终端缩略图）
             val toolMessagesForScreen = remember(messages) {
-                messages.filter { it.role == MessageRole.TOOL }.takeLast(8)
+                messages.asReversed().asSequence().filter { it.role == MessageRole.TOOL }.take(8).toList().asReversed()
             }
             val anyToolRunning = runningTool.isNotEmpty()
             val lastMessageIsTool = messages.lastOrNull()?.role == MessageRole.TOOL

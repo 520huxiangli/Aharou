@@ -186,17 +186,33 @@ class MarkdownPreprocessorTest {
     @Test
     fun `rolling preview refreshes at fixed character limit`() {
         val old = "a".repeat(STREAMING_PREVIEW_CHARS)
-        assertTrue(shouldRefreshStreamingText(old, old.length, old.hashCode()))
-        assertTrue(shouldRefreshStreamingText(old.drop(1) + "b", old.length, old.hashCode()))
-        assertTrue(shouldRefreshStreamingText(old + "b", old.length, old.hashCode()))
+        assertTrue(shouldRefreshStreamingText(old, old))
+        assertTrue(shouldRefreshStreamingText(old.drop(1) + "b", old))
+        assertTrue(shouldRefreshStreamingText(old + "b", old))
     }
 
     @Test
     fun `short stream appends animate while replacements refresh`() {
         val old = "first"
-        assertFalse(shouldRefreshStreamingText("first second", old.length, old.hashCode()))
-        assertTrue(shouldRefreshStreamingText("other second", old.length, old.hashCode()))
-        assertTrue(shouldRefreshStreamingText("fi", old.length, old.hashCode()))
-        assertFalse(shouldRefreshStreamingText("first", 0, 0))
+        assertFalse(shouldRefreshStreamingText("first second", old))
+        assertTrue(shouldRefreshStreamingText("other second", old))
+        assertTrue(shouldRefreshStreamingText("fi", old))
+        assertFalse(shouldRefreshStreamingText("first", ""))
+        assertTrue(shouldRefreshStreamingText("BB next", "Aa"))
+    }
+
+    @Test
+    fun `incremental counts match full counts even with split surrogate pairs`() {
+        val text = "中\uD83D\uDE80A\uD834\uDD1E尾"
+        val total = text.codePointCount(0, text.length)
+        for (split in 0..text.length) {
+            val previous = text.codePointCount(0, split)
+            assertEquals(total, previous + appendedCodePointCount(text, split))
+        }
+        for (count in 0..total) {
+            val end = Character.offsetByCodePoints(text, 0, count)
+            assertEquals(text.substring(0, end), truncateToCodePoints(text, count, total))
+        }
+        assertEquals("中文", truncateToCodePoints("中文abc", 2, 5))
     }
 }

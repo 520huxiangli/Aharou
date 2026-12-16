@@ -1,6 +1,7 @@
 package com.aharou.di
 
 import android.content.Context
+import com.aharou.core.net.HttpExchangeTiming
 import com.aharou.core.net.applyTcpKeepAlive
 import androidx.room.Room
 import androidx.room.migration.Migration
@@ -231,6 +232,7 @@ object AgentModule {
                     private val callId = Integer.toHexString(System.identityHashCode(call))
                     private val host = call.request().url.host
                     private var callStartNanos = 0L
+                    private var exchange: HttpExchangeTiming? = null
                     private var connectStartNanos = 0L
                     private var connectMs: Long? = null
                     private var connectionId = "none"
@@ -246,7 +248,8 @@ object AgentModule {
                             "OkHttp",
                             "call=$callId host=$host connection=$connectionId protocol=$protocol " +
                                 "stage=$stage lastStage=$lastStage totalMs=$totalMs" +
-                                (connectMs?.let { " connectMs=$it" } ?: "") + details
+                                (connectMs?.let { " connectMs=$it" } ?: "") +
+                                exchange?.logFields(callStartNanos).orEmpty() + details
                         )
                     }
 
@@ -256,6 +259,7 @@ object AgentModule {
                     }
 
                     override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+                        exchange = null
                         connectStartNanos = System.nanoTime()
                         connectMs = null
                         connectionId = "none"
@@ -287,6 +291,7 @@ object AgentModule {
                     }
 
                     override fun connectionAcquired(call: Call, connection: Connection) {
+                        exchange = null
                         connectionId = Integer.toHexString(System.identityHashCode(connection))
                         protocol = connection.protocol().toString()
                         lastStage = "connectionAcquired"
@@ -294,12 +299,39 @@ object AgentModule {
                         connection.socket().applyTcpKeepAlive()
                     }
 
+                    override fun requestHeadersStart(call: Call) {
+                        exchange = HttpExchangeTiming()
+                        lastStage = "requestHeadersStart"
+                    }
+
                     override fun requestHeadersEnd(call: Call, request: Request) {
+                        exchange?.requestHeadersEnd(System.nanoTime())
                         lastStage = "requestHeadersEnd"
                     }
 
+                    override fun requestBodyStart(call: Call) {
+                        exchange?.requestBodyStart(System.nanoTime())
+                        lastStage = "requestBodyStart"
+                    }
+
+                    override fun requestBodyEnd(call: Call, byteCount: Long) {
+                        exchange?.requestBodyEnd(System.nanoTime())
+                        lastStage = "requestBodyEnd"
+                    }
+
                     override fun responseHeadersEnd(call: Call, response: Response) {
+                        exchange?.responseHeadersEnd(System.nanoTime())
                         lastStage = "responseHeadersEnd"
+                    }
+
+                    override fun responseBodyStart(call: Call) {
+                        exchange?.responseBodyStart(System.nanoTime())
+                        lastStage = "responseBodyStart"
+                    }
+
+                    override fun responseBodyEnd(call: Call, byteCount: Long) {
+                        exchange?.responseBodyEnd(byteCount)
+                        lastStage = "responseBodyEnd"
                     }
 
                     override fun callFailed(call: Call, ioe: IOException) {

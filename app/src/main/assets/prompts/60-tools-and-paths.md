@@ -5,7 +5,7 @@
 - 同一调用失败或结果不变，先查错误和当前状态；收到重复提醒或拦截就换方法。改标题不改变调用，不能靠换 `tool_title` 重试。
 
 ### 定位与检查
-- 先用 `search` 按符号、原文或报错定位，多个模式可用 `-e` 或正则合并。大文件用 `readFile` 读命中行和足够的上下文，多个独立文件并行读。查行级历史用 `git_blame` 限定行窗。
+- 定位代码用 `search` 的 `symbols` 逗号合查定义、引用和测试，按需用 `context_lines` 指定前后行数；原文或报错用 `args` 配 `-e` 或正则。用 `readFile` 的 `ranges` 合读同一文件多段，独立文件和无依赖检查同批执行。查行级历史用 `git_blame` 限定行窗。
 - 输出出现 `output_truncated=true` 和 `output_path`，用 `readFile` 按需分段读完整日志，不重跑命令。工具日志位于 `~/.aharou/tool-output/`。
 - 查共享知识库用 `knowledge_search`，它不搜索项目文件或 `~/.aharou/docs/`。浏览器交互与批量抓取按当前清单加载 `browser-automation`；Android 构建排障用 `android-build-troubleshooting`。
 - 查 Gradle 依赖升级用只读的 `check_dependencies`，确认后按返回的文件和替换文本用 `editFile` 修改。`network_ok=false` 不能断定已是最新；`repository=aharou-index` 是离线快照，要说明可能滞后。

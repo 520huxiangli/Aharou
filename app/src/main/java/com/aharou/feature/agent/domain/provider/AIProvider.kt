@@ -176,6 +176,7 @@ internal class ToolArgProgressThrottle {
     /** 已扫描到的字符位置与对应行数，增量累计，避免每次上报都从头数一遍整段参数。 */
     private var scannedChars = 0
     private var lines = 0
+    private var trailingBackslash = false
 
     /**
      * 采样一次；本次不满足门限时返回 null。
@@ -187,15 +188,23 @@ internal class ToolArgProgressThrottle {
         accumulated: CharSequence,
         nowElapsed: Long = SystemClock.elapsedRealtime()
     ): AIStreamChunk.ToolCallArgumentProgress? {
+        scan(accumulated, scannedChars)
+        return progress(name, nowElapsed)
+    }
+
+    fun append(name: String?, piece: String, nowElapsed: Long): AIStreamChunk.ToolCallArgumentProgress? {
+        scan(piece, 0)
+        // 名字晚到时前面的片段也要计入，但上报时钟仍从第一次具名采样开始。
+        if (name.isNullOrEmpty()) return null
+        return progress(name, nowElapsed)
+    }
+
+    private fun progress(name: String, nowElapsed: Long): AIStreamChunk.ToolCallArgumentProgress? {
         if (startedAtElapsed < 0) {
             startedAtElapsed = nowElapsed
             lastEmitElapsed = nowElapsed
         }
-        val chars = accumulated.length
-        if (chars > scannedChars) {
-            lines += countLines(accumulated, scannedChars, chars)
-            scannedChars = chars
-        }
+        val chars = scannedChars
         if (chars <= lastChars) return null
         val grewChars = chars - lastChars
         val grewLines = lines - lastLines
@@ -209,20 +218,17 @@ internal class ToolArgProgressThrottle {
         return AIStreamChunk.ToolCallArgumentProgress(name, chars, lines)
     }
 
-    private fun countLines(chars: CharSequence, from: Int, to: Int): Int {
-        var count = 0
-        var index = from
-        while (index < to) {
+    private fun scan(chars: CharSequence, from: Int) {
+        val end = chars.length
+        if (from >= end) return
+        var backslash = trailingBackslash
+        for (index in from until end) {
             val c = chars[index]
-            if (c == '\n') {
-                count++
-            } else if (c == '\\' && index + 1 < to && chars[index + 1] == 'n') {
-                count++
-                index++
-            }
-            index++
+            if (c == '\n' || (backslash && c == 'n')) lines++
+            backslash = c == '\\'
         }
-        return count
+        trailingBackslash = backslash
+        scannedChars += end - from
     }
 
     private companion object {
@@ -232,32 +238,27 @@ internal class ToolArgProgressThrottle {
     }
 }
 
-/**
- * 按调用 key 累积参数长度的采样器（每条流一份）。
- *
- * Responses / Interactions 两条流的参数是各自累加器内部累积的，这里镜像一份只用来数长度：
- * 累加器的 `accept()` 返回值被单测直接断言，为一个 UI 提示去改它的返回契约不划算。
- */
+/** Responses / Interactions 已由累加器保存实参，进度只需按调用保留计数与换行边界。 */
 internal class ToolArgProgressSampler {
 
     private class Slot {
-        val args = StringBuilder()
+        var name: String? = null
         val throttle = ToolArgProgressThrottle()
     }
 
     private val slots = HashMap<String, Slot>()
-    private val names = HashMap<String, String>()
 
     fun declare(key: String, toolName: String) {
-        names[key] = toolName
+        slots.getOrPut(key) { Slot() }.name = toolName
     }
 
-    fun append(key: String, piece: String): AIStreamChunk.ToolCallArgumentProgress? {
+    fun append(
+        key: String,
+        piece: String,
+        nowElapsed: Long = SystemClock.elapsedRealtime()
+    ): AIStreamChunk.ToolCallArgumentProgress? {
         val slot = slots.getOrPut(key) { Slot() }
-        slot.args.append(piece)
-        // 工具名还没到就暂不上报：拿着空名字发上去，UI 只会把状态打回「正在调用工具」。
-        val toolName = names[key]?.takeIf { it.isNotEmpty() } ?: return null
-        return slot.throttle.sample(toolName, slot.args)
+        return slot.throttle.append(slot.name, piece, nowElapsed)
     }
 }
 

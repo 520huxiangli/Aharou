@@ -14,6 +14,7 @@
 用法：python3 scripts/check_migrations.py   （退出码 0 = 通过，1 = 有冲突）
 """
 
+import io
 import os
 import re
 import subprocess
@@ -29,10 +30,72 @@ errors = []
 notes = []
 
 
-def git(args):
-    """返回 (returncode, stdout_text)，stdout 统一按 UTF-8 解码，避免 locale 影响。"""
-    proc = subprocess.run(["git", "-C", ROOT] + args, capture_output=True)
-    return proc.returncode, proc.stdout.decode("utf-8", errors="replace")
+def git(*args, queries=None):
+    data = None if queries is None else b"".join(q + b"\n" for q in queries)
+    return subprocess.check_output(["git", "-C", ROOT, *args], input=data)
+
+
+def release_objects(tags):
+    # 旧标签可能只有迁移目录而没有当前包名下的数据库源码，两者独立解析。
+    queries = [f"{tag}:{path}".encode() for tag in tags for path in (DB_REL, MIGRATIONS_REL)]
+    rows = git("cat-file", "--batch-check", queries=queries).splitlines()
+    if len(rows) != len(queries):
+        raise ValueError("Git 返回的发布对象数量不匹配")
+    databases = {}
+    trees = {}
+    for index, row in enumerate(rows):
+        if row.endswith(b" missing"):
+            continue
+        oid, kind, _ = row.split()
+        if index % 2 == 0 and kind == b"blob":
+            databases.setdefault(oid, tags[index // 2])
+        elif index % 2 == 1 and kind == b"tree":
+            trees.setdefault(oid, tags[index // 2])
+    return databases, trees
+
+
+def read_blobs(ids):
+    ids = list(dict.fromkeys(ids))
+    if not ids:
+        return {}
+    stream = io.BytesIO(git("cat-file", "--batch", queries=ids))
+    contents = {}
+    for oid in ids:
+        header = stream.readline().split()
+        if header == [oid, b"missing"]:
+            continue
+        if len(header) != 3 or header[:2] != [oid, b"blob"]:
+            raise ValueError("Git 批量读取对象顺序或类型不匹配")
+        # Git 长度按字节计算，必须先读满再解码，不能按行切分多行 SQL。
+        data = stream.read(int(header[2]))
+        if stream.read(1) != b"\n":
+            raise ValueError("Git 批量读取对象内容不完整")
+        contents[oid] = data.decode("utf-8", errors="replace")
+    return contents
+
+
+def published_migrations(trees, wanted):
+    published = {}
+    for tree, tag in trees.items():
+        if len(published) == len(wanted):
+            break
+        candidates = []
+        for entry in git("ls-tree", "-z", tree.decode("ascii")).split(b"\0"):
+            if not entry:
+                continue
+            meta, name = entry.split(b"\t", 1)
+            _, kind, oid = meta.split()
+            match = re.match(rb"(\d+)_", name)
+            if kind != b"blob" or not match:
+                continue
+            version = int(match.group(1))
+            if version in wanted and version not in published:
+                candidates.append((version, name.decode("utf-8", errors="replace"), oid))
+        contents = read_blobs(oid for _, _, oid in candidates)
+        for version, name, oid in candidates:
+            if oid in contents:
+                published.setdefault(version, (tag, name, norm(contents[oid])))
+    return published
 
 
 def norm(text):
@@ -87,38 +150,20 @@ if auto_migs and max_file is not None and auto_migs[0][0] != max_file:
     )
 
 # ---------- 4. 已发布冻结校验 ----------
-_, tags_out = git(["for-each-ref", "--sort=-creatordate", "--format=%(refname:short)", "refs/tags/v*"])
-tags = [t.strip() for t in tags_out.splitlines() if t.strip()]
-published_max = 0
-tag_schema = {}  # tag -> schema version
-for tag in tags:
-    rc, content = git(["show", "%s:%s" % (tag, DB_REL)])
-    if rc != 0:
-        continue
+tags_out = git("for-each-ref", "--sort=-creatordate", "--format=%(refname:short)", "refs/tags/v*")
+tags = tags_out.decode("utf-8", errors="replace").splitlines()
+databases, trees = release_objects(tags) if tags else ({}, {})
+schemas = []
+for content in read_blobs(databases).values():
     m = re.search(r"const val SCHEMA_VERSION = (\d+)", content)
     if m:
-        tag_schema[tag] = int(m.group(1))
-        published_max = max(published_max, int(m.group(1)))
+        schemas.append(int(m.group(1)))
+published_max = max(schemas, default=0)
 
-if tags and not tag_schema:
+if tags and not schemas:
     notes.append("找到 v* tag 但未能解析其中的 SCHEMA_VERSION，跳过已发布冻结校验")
 elif versions and published_max > 0:
-    published_content = {}  # version -> (tag, file_name, content)
-    for tag in tags:  # 已按创建时间倒序，先写入的即含该版本的最新 tag
-        rc, listing = git(["ls-tree", "--name-only", tag, MIGRATIONS_REL + "/"])
-        if rc != 0:
-            continue
-        for line in listing.splitlines():
-            name = line.strip().split("/")[-1]
-            m = re.match(r"(\d+)_", name)
-            if not m:
-                continue
-            ver = int(m.group(1))
-            if ver > published_max or ver in published_content:
-                continue  # 只看已发布号段，且仅取最新 tag 的内容
-            rc2, content = git(["show", "%s:%s/%s" % (tag, MIGRATIONS_REL, name)])
-            if rc2 == 0:
-                published_content[ver] = (tag, name, norm(content))
+    published_content = published_migrations(trees, {v for v in versions if v <= published_max})
     for ver, name in versions.items():
         if ver in published_content:
             tag, tag_name, tag_content = published_content[ver]

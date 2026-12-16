@@ -16,6 +16,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import javax.inject.Inject
 
@@ -48,7 +49,12 @@ class SearchCodeTool @Inject constructor(
         ),
         "symbols" to ToolParameter(
             "symbols", ParameterType.STRING,
-            "与 args 二选一。多个标识符用逗号分隔，如 UserRepo,loadUser。按完整单词查源码和测试，附一行上下文。",
+            "与 args 二选一。多个标识符用逗号分隔，如 UserRepo,loadUser。按完整单词合查定义、引用和测试。",
+            required = false
+        ),
+        "context_lines" to ToolParameter(
+            "context_lines", ParameterType.INTEGER,
+            "仅用于 symbols，每处命中前后各带几行，默认 1，0 表示只看命中行。",
             required = false
         )
     )
@@ -61,8 +67,13 @@ class SearchCodeTool @Inject constructor(
             val tokens = if ("symbols" in args) {
                 if ("args" in args) return ToolResult.Error("args / symbols", "INVALID_ARGS")
                 val names = (args["symbols"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-                names?.let(::symbolSearchTokens) ?: return ToolResult.Error("symbols: UserRepo,loadUser", "INVALID_ARGS")
+                val lines = args["context_lines"]?.let {
+                    (it as? JsonPrimitive)?.intOrNull?.takeIf { n -> n >= 0 }
+                        ?: return ToolResult.Error("context_lines >= 0", "INVALID_ARGS")
+                } ?: 1
+                names?.let { symbolSearchTokens(it, lines) } ?: return ToolResult.Error("symbols: UserRepo,loadUser", "INVALID_ARGS")
             } else {
+                if ("context_lines" in args) return ToolResult.Error("context_lines: symbols", "INVALID_ARGS")
                 val rawArgs = args["args"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                 if (rawArgs.isEmpty()) return ToolResult.Error("缺少搜索参数 args", "MISSING_ARGS")
                 parseShellWords(rawArgs) ?: return ToolResult.Error("args 中存在未闭合的引号", "INVALID_ARGS")
@@ -113,8 +124,8 @@ class SearchCodeTool @Inject constructor(
 private val SYMBOL_HIT = Regex(":[0-9]+:")
 private val IDENTIFIER = Regex("[\\p{L}_][\\p{L}\\p{N}_]*")
 
-internal fun symbolSearchTokens(raw: String): List<String>? {
+internal fun symbolSearchTokens(raw: String, contextLines: Int = 1): List<String>? {
     val names = raw.split(',').map { it.trim() }.distinct()
-    if (names.any { !IDENTIFIER.matches(it) }) return null
-    return listOf("-F", "-w", "-C", "1") + names.flatMap { listOf("-e", it) } + "."
+    if (contextLines < 0 || names.any { !IDENTIFIER.matches(it) }) return null
+    return listOf("-F", "-w", "-C", contextLines.toString()) + names.flatMap { listOf("-e", it) } + "."
 }

@@ -39,7 +39,8 @@ class TodoTool @Inject constructor(
     override val name = "todo"
     override val description = "用当前完整 items 列表替换会话任务清单。只需提交完整列表，" +
         "无需 action、todo_id 或单项更新。items 可为空数组表示清空；每项为 " +
-        "{subject, description, status, priority}。status 可为 pending、in_progress、completed。"
+        "{subject, description, status, priority}。status 可为 pending、in_progress、completed。" +
+        "全部标为 completed 后自动清空，无需再传空数组；还有未完成项时保留完整清单。"
 
     override val permissionPolicy = ToolPermissionPolicy.AUTO_APPROVE
     override val capabilities = setOf(ToolCapability.MODIFY_TODO_STATE)
@@ -98,17 +99,23 @@ class TodoTool @Inject constructor(
     private suspend fun replaceTodos(args: Map<String, JsonElement>, sessionId: String): ToolResult {
         val itemElements = args["items"] as? JsonArray
             ?: return ToolResult.Error("需要 items 数组", "MISSING_ITEMS")
+        val drafts = itemElements.mapIndexed { index, element ->
+            parseTodoDraft(element, index) ?: return ToolResult.Error(
+                "第 ${index + 1} 项需要字符串标题或含 subject 的对象",
+                "INVALID_ITEM"
+            )
+        }
+        if (drafts.all { it.status == TodoStatus.COMPLETED }) {
+            todoItemDao.deleteBySession(sessionId)
+            return listTodos(sessionId, clearedCompleted = drafts.size)
+        }
         val existingBySubject = todoItemDao.getBySessionOnce(sessionId)
             .groupBy { normalizeSubject(it.subject) }
             .mapValues { (_, items) -> items.toMutableList() }
         val now = System.currentTimeMillis()
         val entities = mutableListOf<TodoItemEntity>()
 
-        for ((idx, element) in itemElements.withIndex()) {
-            val draft = parseTodoDraft(element, idx) ?: return ToolResult.Error(
-                "第 ${idx + 1} 项需要字符串标题或含 subject 的对象",
-                "INVALID_ITEM"
-            )
+        for ((idx, draft) in drafts.withIndex()) {
             val previous = existingBySubject[normalizeSubject(draft.subject)]?.removeFirstOrNull()
 
             entities.add(TodoItemEntity(
@@ -125,20 +132,18 @@ class TodoTool @Inject constructor(
         }
 
         todoItemDao.deleteBySession(sessionId)
-        if (entities.isNotEmpty()) {
-            todoItemDao.upsertAll(entities)
-        }
+        todoItemDao.upsertAll(entities)
         FileLogger.d(TAG, "todo replace: 同步了 ${entities.size} 项待办")
 
         return listTodos(sessionId)
     }
 
-    private suspend fun listTodos(sessionId: String): ToolResult {
+    private suspend fun listTodos(sessionId: String, clearedCompleted: Int = 0): ToolResult {
         val items = todoItemDao.getBySessionOnce(sessionId)
         val total = items.size
         val completed = items.count { it.status == "COMPLETED" }
 
-        return ToolResult.Success(JsonObject(mapOf(
+        val data = mutableMapOf<String, JsonElement>(
             "total" to JsonPrimitive(total),
             "completed" to JsonPrimitive(completed),
             "items" to JsonArray(
@@ -153,7 +158,9 @@ class TodoTool @Inject constructor(
                     ))
                 }
             )
-        )))
+        )
+        if (clearedCompleted > 0) data["cleared_completed"] = JsonPrimitive(clearedCompleted)
+        return ToolResult.Success(JsonObject(data))
     }
 
     private fun parseTodoDraft(element: JsonElement, index: Int): TodoDraft? {

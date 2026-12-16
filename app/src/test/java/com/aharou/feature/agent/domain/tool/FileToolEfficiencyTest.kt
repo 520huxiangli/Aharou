@@ -1,5 +1,7 @@
 package com.aharou.feature.agent.domain.tool
 
+import com.aharou.feature.agent.data.local.dao.TodoItemDao
+import com.aharou.feature.agent.domain.model.AgentContext
 import com.aharou.feature.agent.domain.tool.editor.EditFileTool
 import com.aharou.feature.agent.domain.tool.editor.EditFileTool.EditApplication
 import com.aharou.feature.agent.domain.tool.editor.parseFileEdits
@@ -8,7 +10,10 @@ import com.aharou.feature.agent.domain.tool.file.parseReadRanges
 import com.aharou.feature.agent.domain.tool.file.readRanges
 import com.aharou.feature.agent.domain.tool.todo.TodoTool
 import com.aharou.feature.agent.domain.workflow.ToolArgumentPrecheck
+import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.mockk
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -35,6 +40,40 @@ class FileToolEfficiencyTest {
             ToolCall("other", "other", empty))
         val invalid = ToolArgumentPrecheck.invalidCalls(calls, mapOf("todo" to todo, "other" to other))
         assertEquals(setOf("missing", "other"), invalid.keys)
+    }
+
+    private val session = AgentContext(null, null, "/project", null, sessionId = "active")
+
+    @Test fun completedSnapshotClearsOnlyCurrentSessionWithoutWritingRows() = runBlocking {
+        val dao = mockk<TodoItemDao>(relaxUnitFun = true)
+        coEvery { dao.getBySessionOnce("active") } returns emptyList()
+        val items = Json.parseToJsonElement("""[{"subject":"a","status":"completed"},{"subject":"b","status":"completed"}]""")
+        val tool = TodoTool(dao)
+        val result = tool.executeWithContext(mapOf("items" to items), session) as ToolResult.Success
+        assertEquals(JsonPrimitive(2), result.data.jsonObject["cleared_completed"])
+        assertEquals(JsonPrimitive(0), result.data.jsonObject["total"])
+        coVerify(exactly = 1) { dao.deleteBySession("active") }
+        coVerify(exactly = 0) { dao.upsertAll(any()) }
+        val clear = tool.executeWithContext(mapOf("items" to JsonArray(emptyList())), session) as ToolResult.Success
+        assertNull(clear.data.jsonObject["cleared_completed"])
+        coVerify(exactly = 2) { dao.deleteBySession("active") }
+    }
+
+    @Test fun mixedTodoSnapshotKeepsCompletedAndDefaultPendingItems() = runBlocking {
+        val dao = mockk<TodoItemDao>(relaxUnitFun = true)
+        coEvery { dao.getBySessionOnce("active") } returns emptyList()
+        val items = Json.parseToJsonElement("""[{"subject":"a","status":"completed"},{"subject":"b"}]""")
+        val result = TodoTool(dao).executeWithContext(mapOf("items" to items), session)
+        assertTrue(result is ToolResult.Success)
+        coVerify { dao.upsertAll(match { rows -> rows.map { it.status } == listOf("COMPLETED", "PENDING") }) }
+    }
+
+    @Test fun invalidTodoAfterCompletedItemDoesNotDeleteExistingList() = runBlocking {
+        val dao = mockk<TodoItemDao>(relaxed = true)
+        val items = Json.parseToJsonElement("""[{"subject":"a","status":"completed"},{"subject":""}]""")
+        assertTrue(TodoTool(dao).executeWithContext(mapOf("items" to items), session) is ToolResult.Error)
+        coVerify(exactly = 0) { dao.deleteBySession(any()) }
+        coVerify(exactly = 0) { dao.upsertAll(any()) }
     }
 
     @Test fun malformedEntryDoesNotBecomeDeletionOrPartialBatch() {
@@ -78,6 +117,9 @@ class FileToolEfficiencyTest {
 
     @Test fun symbolsAreFixedWordsAndCannotAddOptions() {
         assertEquals(listOf("-F", "-w", "-C", "1", "-e", "A", "-e", "foo", "."), symbolSearchTokens("A, foo,A"))
+        assertEquals(listOf("-F", "-w", "-C", "4", "-e", "foo", "."), symbolSearchTokens("foo", 4))
+        assertEquals("0", requireNotNull(symbolSearchTokens("foo", 0))[3])
+        assertNull(symbolSearchTokens("foo", -1))
         assertNull(symbolSearchTokens("a,--hidden"))
         assertNull(symbolSearchTokens("a,"))
     }

@@ -9,6 +9,8 @@
 - 每轮注入：`StatefulAgentWorkflow.kt:315` 取全部工具，`:566` 只过滤 `deferredLoading`（当前只有 MCP 工具延迟）；所以**内置的 42 个工具都在第一轮索引里**，MCP 工具要靠 `tool_search` 展开（`ToolSearchTool.kt:48`）。
 - `config`（`di/AgentModule.kt:501`，实现 `feature/agent/domain/tool/config/ConfigTool.kt`）是一层**通用配置接口**：agent 能改什么，取决于 `ConfigRegistry` 里注册了哪些字段，注册入口集中在 `AIEditorApp.kt:334-360`（26 个 `Config*Fields`）。下文写“config `path`”即指这条路径。
 - 权限档只影响“执行时要不要弹确认”（`ToolPermissionPolicyEngine`），**不影响工具有没有**；本表只统计有没有。
+- `todo` 全部完成后自动清空当前会话清单；`search` 的 `symbols` 可配 `context_lines` 合查多处上下文。重复搜索仅在请求投影中引用相同结果，工具卡保留原始输出。
+- 按需规则：已启用的八类专项规则可按本轮请求本地匹配；沿用同名覆盖和区块开关，未自动加载的启用条目仍可用 `loadRule` 读取。
 
 ## 1. 自动化任务
 
