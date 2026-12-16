@@ -40,12 +40,15 @@ import com.aharou.core.theme.Spacing
 import com.aharou.core.ui.AppSwitch
 import com.aharou.feature.agent.domain.model.ReasoningEffort
 import com.aharou.feature.onboarding.domain.OnboardingStep
+import com.aharou.feature.onboarding.presentation.onboardingTarget
 import com.aharou.feature.settings.domain.model.AIProviderConfig
 import com.aharou.feature.settings.data.local.CustomModelMetadataStore
 import com.aharou.feature.settings.domain.model.ModelMetadata
 import com.aharou.feature.settings.domain.model.modelMetadataKey
 import com.aharou.feature.settings.presentation.component.ModelLogoIcon
+import com.aharou.feature.settings.presentation.ONBOARDING_DEMO_MODEL
 import com.aharou.feature.settings.presentation.component.ModelSelectionSheet
+import com.aharou.feature.settings.presentation.component.SettingsRow
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.Check
 import compose.icons.feathericons.Zap
@@ -83,21 +86,52 @@ internal fun ModelIconButton(
     }
 
     if (effectiveShowSheet) {
-        ModelSheet(
-            providers = providers,
-            currentProviderId = provider?.id ?: "",
-            currentModel = provider?.effectiveModel ?: "",
-            modelMetadata = modelMetadata,
-            onSelect = { pId, model ->
-                onSelectModel(pId, model)
+        val dismiss: () -> Unit = {
+            showSheet = false
+            onSheetDismiss?.invoke()
+        }
+        if (showOnboardingModelPreview(forceOpenSheet, providers)) {
+            OnboardingModelPreview(onDismiss = dismiss) {
                 showSheet = false
                 onSelectSuccessInOnboarding?.invoke()
-            },
-            onDismiss = {
-                showSheet = false
-                onSheetDismiss?.invoke()
             }
+        } else {
+            ModelSheet(
+                providers = providers,
+                currentProviderId = provider?.id ?: "",
+                currentModel = provider?.effectiveModel ?: "",
+                modelMetadata = modelMetadata,
+                onSelect = { pId, model ->
+                    onSelectModel(pId, model)
+                    showSheet = false
+                    onSelectSuccessInOnboarding?.invoke()
+                },
+                onDismiss = dismiss
+            )
+        }
+    }
+}
+
+internal fun showOnboardingModelPreview(forceOpenSheet: Boolean, providers: List<AIProviderConfig>): Boolean =
+    forceOpenSheet && providers.none { it.isEnabled && it.models.any(String::isNotBlank) }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun OnboardingModelPreview(onDismiss: () -> Unit, onSelect: () -> Unit) {
+    AdaptiveModalBottomSheet(onDismissRequest = onDismiss) {
+        Text(
+            text = stringResource(R.string.onboarding_choose_model_in_sheet_title),
+            style = MaterialTheme.typography.titleMedium,
+            modifier = Modifier.padding(horizontal = Spacing.lg, vertical = Spacing.md)
         )
+        SettingsRow(
+            title = ONBOARDING_DEMO_MODEL,
+            subtitle = stringResource(R.string.common_preview),
+            onClick = onSelect,
+            trailing = { ModelLogoIcon(modelName = ONBOARDING_DEMO_MODEL) },
+            modifier = Modifier.onboardingTarget(OnboardingStep.SIMULATE_CHOOSE_MODEL)
+        )
+        Spacer(Modifier.height(Spacing.xl))
     }
 }
 

@@ -49,7 +49,7 @@ internal data class ArchivedSkill(val name: String, val files: Map<String, ByteA
  * 技能导入的核心逻辑：把一份 Markdown 文本或一个 zip 压缩包写入指定作用域的技能根目录。
  *
  * 只依赖 [FileAccessProvider] + 技能根路径 + 已存在名称集合，本地与远程（SSH）同一套逻辑，便于单测。
- * 名称校验、同名冲突判定与 App 内新建保持一致；冲突不覆盖，直接跳过并记入失败清单。
+ * 名称校验、同名冲突判定与 App 内新建保持一致；默认跳过冲突，主动覆盖时按技能整包替换。
  */
 internal object SkillImporter {
     private const val TAG = "SkillImporter"
@@ -96,7 +96,8 @@ internal object SkillImporter {
         existingNames: Set<String>,
         input: InputStream,
         fallbackName: String,
-        overwrite: Boolean = false
+        overwrite: Boolean = false,
+        existingDirs: Map<String, String?> = emptyMap()
     ): SkillImportReport {
         val skills = when (val read = readArchive(input, fallbackName)) {
             is ArchiveRead.Failed -> return SkillImportReport(emptyList(), fatal = read.error)
@@ -122,8 +123,12 @@ internal object SkillImporter {
                 continue
             }
             try {
-                skill.files.forEach { (relative, bytes) ->
-                    provider.writeBytes("${rootFor(skillsRoot, name)}/$relative", bytes, overwrite = true)
+                val writeError = SkillPackageWriter.write(
+                    provider, skillsRoot, name, skill.files, overwrite, existingDirs
+                )
+                if (writeError != null) {
+                    failures += SkillImportFailure(name, writeError)
+                    continue
                 }
                 used += name.lowercase()
                 imported += name

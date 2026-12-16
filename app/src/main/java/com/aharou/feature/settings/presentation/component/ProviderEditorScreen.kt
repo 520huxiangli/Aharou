@@ -127,7 +127,7 @@ import com.aharou.feature.settings.domain.model.ProxyType
 import com.aharou.feature.settings.domain.model.mergeModelMetadata
 import com.aharou.feature.settings.domain.model.modelMetadataKey
 import com.aharou.feature.settings.domain.model.sanitized
-import com.aharou.feature.settings.presentation.FetchState
+import com.aharou.feature.settings.presentation.ProviderModelFetch
 import com.aharou.feature.settings.presentation.SettingsViewModel
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.contentDescription
@@ -182,7 +182,7 @@ fun ProviderEditorScreen(
     onboardingStep: OnboardingStep? = null,
     onOnboardingModelAdded: (() -> Unit)? = null,
     onOnboardingDismissFetchDialog: (() -> Unit)? = null
-) {
+): Unit = key(initialProvider?.id, presetPrefill?.id) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val presetType by remember {
@@ -248,7 +248,11 @@ fun ProviderEditorScreen(
     }
     var showTypeSheet by remember { mutableStateOf(false) }
     var showAddModelSheet by remember { mutableStateOf(false) }
-    var showFetchDialog by remember { mutableStateOf(false) }
+    var fetchDialog by remember { mutableStateOf<ProviderModelFetch?>(null) }
+    fun openFetchDialog(demo: Boolean) {
+        fetchDialog?.close()
+        fetchDialog = ProviderModelFetch(providerId, demo)
+    }
     var showScriptPickerSheet by remember { mutableStateOf(false) }
     // 从手机导入脚本：面板分享包（.json）会自动带上参数，普通脚本文件照旧拷进 ~/.aharou/scripts/。
     val scriptImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -290,7 +294,6 @@ fun ProviderEditorScreen(
     var showKeysPage by remember { mutableStateOf(false) }
     var showHeadersSheet by remember { mutableStateOf(false) }
     var showScriptParamsSheet by remember { mutableStateOf(false) }
-    var fetchDialogKey by remember { mutableIntStateOf(0) }
 
     // 两个 tab 的滚动状态提升到页面层，聚合出「是否正在滚动」供底部 tab栏滚动弱化（同 Git 页面）。
     val configScrollState = rememberScrollState()
@@ -302,7 +305,6 @@ fun ProviderEditorScreen(
         }
     }
 
-    val fetchState by viewModel.fetchState.collectAsStateWithLifecycle()
     val autoRemoveStaleModels by viewModel.autoRemoveStaleModels.collectAsStateWithLifecycle()
     val testResults by viewModel.testResults.collectAsStateWithLifecycle()
     val allProviders by viewModel.providers.collectAsStateWithLifecycle()
@@ -325,7 +327,6 @@ fun ProviderEditorScreen(
 
     DisposableEffect(Unit) {
         fun reset() {
-            viewModel.resetFetchState()
             viewModel.clearTestResults()
             viewModel.clearDashboardTestState()
         }
@@ -335,11 +336,10 @@ fun ProviderEditorScreen(
 
     LaunchedEffect(type, modelIdSet) { viewModel.resolveModelMetadata(providerId, type, models.toList()) }
 
-    LaunchedEffect(onboardingStep) {
-        if (onboardingStep == OnboardingStep.SIMULATE_FETCH_DIALOG) {
-            fetchDialogKey++
-            showFetchDialog = true
-        }
+    val onboardingDemo = onboardingStep == OnboardingStep.SIMULATE_FETCH_DIALOG
+    LaunchedEffect(onboardingDemo) {
+        if (onboardingDemo) openFetchDialog(true)
+        else if (fetchDialog?.isDemo == true) fetchDialog = null
     }
 
     LaunchedEffect(providerId) { customMetadata = customMetadataStore.all() }
@@ -416,25 +416,6 @@ fun ProviderEditorScreen(
         }
     }
 
-    // 拉取成功后自动对齐：远端已不存在的本地模型直接移除（可在「偏好设置」关掉）。拉取失败或返回空列表时不动列表。
-    LaunchedEffect(fetchState, showFetchDialog, autoRemoveStaleModels) {
-        if (!autoRemoveStaleModels) return@LaunchedEffect
-        val state = fetchState
-        if (!showFetchDialog || state !is FetchState.Success) return@LaunchedEffect
-        val remote = state.models.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-        if (remote.isEmpty()) return@LaunchedEffect
-        val stale = models.filterNot { it in remote }
-        if (stale.isNotEmpty()) {
-            models.removeAll(stale)
-            saveCurrent()
-            Toast.makeText(
-                context,
-                context.getString(R.string.provider_models_aligned_removed, stale.size),
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-    }
-
     val modelsReorderableState = rememberReorderableLazyListState(modelsListState) { from, to ->
         if (from.index !in models.indices || to.index !in models.indices || from.index == to.index) return@rememberReorderableLazyListState
         models.add(to.index, models.removeAt(from.index))
@@ -452,6 +433,8 @@ fun ProviderEditorScreen(
     }
 
     fun saveAndNavigateBack() {
+        fetchDialog?.close()
+        fetchDialog = null
         modelsOrderDirty = false
         saveCurrent()
         onNavigateBack()
@@ -758,10 +741,7 @@ fun ProviderEditorScreen(
                                 }
                             }
                             TextButton(
-                                onClick = {
-                                    fetchDialogKey++
-                                    showFetchDialog = true
-                                },
+                                onClick = { openFetchDialog(onboardingDemo) },
                                 colors = ButtonDefaults.textButtonColors(
                                     contentColor = MaterialTheme.colorScheme.onSurfaceVariant
                                 ),
@@ -1083,17 +1063,27 @@ fun ProviderEditorScreen(
     }
 
     // 模型拉取结果弹窗
-    if (showFetchDialog) {
-        // 引导演示阶段（没配 Key、拿假的 DeepSeek 模型撑场）不能落盘，否则用户的真实服务商里会多出一个不存在的模型
-        val onboardingDemo = onboardingStep == OnboardingStep.SIMULATE_FETCH_DIALOG
-        key(fetchDialogKey) {
+    fetchDialog?.takeIf { it.isDemo == onboardingDemo }?.let { dialog ->
+        key(dialog) {
+            DisposableEffect(dialog) { onDispose { dialog.close() } }
+            val fetchState by dialog.state.collectAsStateWithLifecycle()
+            LaunchedEffect(fetchState, autoRemoveStaleModels) {
+                if (!autoRemoveStaleModels || dialog !== fetchDialog) return@LaunchedEffect
+                val stale = dialog.staleModels(providerId, models)
+                if (stale.isNotEmpty()) {
+                    models.removeAll(stale)
+                    saveCurrent()
+                    val message = context.getString(R.string.provider_models_aligned_removed, stale.size)
+                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                }
+            }
             FetchModelsDialog(
                 fetchState = fetchState,
                 providerId = providerId,
                 modelMetadata = modelMetadata,
-                existingModels = models,
+                existingModels = if (onboardingDemo) emptyList() else models,
                 isOnboarding = onboardingDemo,
-                onFetchModels = { viewModel.fetchModels(currentConfig()) },
+                onFetchModels = { if (!onboardingDemo) dialog.start(scope, currentConfig(), viewModel::fetchModels) },
                 onAddModel = { m ->
                     // 演示模型只推进引导（弹窗自己会通知），不写进配置
                     if (!onboardingDemo && m !in models) {
@@ -1109,8 +1099,8 @@ fun ProviderEditorScreen(
                     }
                 },
                 onDismiss = {
-                    showFetchDialog = false
-                    viewModel.resetFetchState()
+                    dialog.close()
+                    if (fetchDialog === dialog) fetchDialog = null
                 },
                 onOnboardingModelAdded = onOnboardingModelAdded,
                 onOnboardingDismissFetchDialog = onOnboardingDismissFetchDialog

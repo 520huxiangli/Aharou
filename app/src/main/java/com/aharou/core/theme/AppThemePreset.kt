@@ -3,8 +3,6 @@ package com.aharou.core.theme
 import android.os.Build
 import androidx.annotation.StringRes
 import androidx.compose.material3.ColorScheme
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
@@ -154,50 +152,6 @@ fun deriveDynamicThemeColors(scheme: ColorScheme, dark: Boolean): AppThemeColors
         // surfaceTint 保持与自有主题一致，避免 M3 组件按高度叠加染色。
         colorScheme = scheme.copy(surfaceTint = if (dark) Color.Transparent else scheme.surface),
         semanticColors = deriveSemanticColors(seed, dark)
-    )
-}
-
-private fun deriveColorScheme(seed: AppThemeSeed, dark: Boolean): ColorScheme {
-    val base = if (dark) darkColorScheme() else lightColorScheme()
-    val error = if (dark) FunctionalHues.DarkError else FunctionalHues.LightError
-    return base.copy(
-        primary = seed.primary,
-        onPrimary = seed.primary.contentColor(seed, dark),
-        primaryContainer = seed.primary.container(seed, dark),
-        onPrimaryContainer = seed.primary.onContainer(dark),
-        secondary = seed.secondary,
-        onSecondary = seed.secondary.contentColor(seed, dark),
-        secondaryContainer = seed.secondary.container(seed, dark),
-        onSecondaryContainer = seed.secondary.onContainer(dark),
-        tertiary = seed.tertiary,
-        onTertiary = seed.tertiary.contentColor(seed, dark),
-        tertiaryContainer = seed.tertiary.container(seed, dark),
-        onTertiaryContainer = seed.tertiary.onContainer(dark),
-        background = seed.background,
-        onBackground = seed.onSurface,
-        surface = seed.surface,
-        onSurface = seed.onSurface,
-        surfaceVariant = seed.surfaceVariant,
-        onSurfaceVariant = seed.onSurfaceVariant,
-        surfaceTint = if (dark) Color.Transparent else seed.surface,
-        // M3 组件（BottomSheet / Dialog / DropdownMenu）默认取 surfaceContainer* 而不是 surface，
-        // 不覆盖会露出 Material 基线的纯白与淡紫。
-        surfaceContainerLowest = if (dark) lerp(seed.background, Color.Black, 0.25f) else seed.surface,
-        surfaceContainerLow = if (dark) seed.background else lerp(seed.surface, seed.background, 0.45f),
-        surfaceContainer = if (dark) seed.surface else seed.background,
-        surfaceContainerHigh = seed.surfaceVariant,
-        surfaceContainerHighest = lerp(seed.surfaceVariant, seed.onSurface, if (dark) 0.08f else 0.05f),
-        surfaceBright = if (dark) lerp(seed.surface, seed.onSurface, 0.12f) else seed.surface,
-        surfaceDim = if (dark) seed.background else lerp(seed.background, seed.onSurface, 0.10f),
-        inverseSurface = seed.onSurface,
-        inverseOnSurface = seed.surface,
-        outline = seed.outline,
-        outlineVariant = seed.outlineVariant,
-        error = error,
-        onError = error.contentColor(seed, dark),
-        errorContainer = error.container(seed, dark),
-        onErrorContainer = error.onContainer(dark),
-        scrim = Color.Black
     )
 }
 

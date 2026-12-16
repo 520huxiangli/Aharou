@@ -9,8 +9,15 @@ data class SkillTranslation(
     val description: String = ""
 )
 
-/** 译文的缓存键：仓库 + 技能目录。列表来去、换源再回来都认得出同一条。 */
-internal fun MarketSkill.translationKey(): String = "$repo@$dir"
+/** 不同托管站点或分支可有相同仓库名，索引型源还可能把多个包放在同一目录。 */
+internal fun MarketSkill.translationKey(): String {
+    // 常见的 GitHub 主分支单目录沿用原键，避免升级后重复翻译已经付费的条目。
+    if (host == SkillRepoAccess.GITHUB && branch == "main" && isDirectory &&
+        dir.substringAfterLast('/').equals(name, ignoreCase = true) && name.isNotBlank()
+    ) return "$repo@$dir"
+    return listOf(host, repo, branch, dir, name.lowercase(), isDirectory.toString())
+        .joinToString(":") { "${it.length}:$it" }
+}
 
 /**
  * 名称与描述里一个汉字都没有 = 仓库没给中文，值得送翻译。

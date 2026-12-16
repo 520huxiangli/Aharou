@@ -47,6 +47,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -374,15 +375,21 @@ fun SettingsScreen(
     }
     var selectedSkill by remember { mutableStateOf<SkillUiEntry?>(null) }
     var skillToDelete by remember { mutableStateOf<SkillUiEntry?>(null) }
-    // 技能编辑目标：null 表示新建一个；编辑现有技能时指向被编辑的条目。
     var editingSkill by remember { mutableStateOf<SkillUiEntry?>(null) }
-    // 编辑页的返回目标：从详情页进就回详情页，从列表顶栏「＋」进就回列表。
     var skillEditorReturn by remember { mutableStateOf(SettingsSection.Skills) }
     // 保存后要在详情页展示的技能名：列表刷新是异步的，先记名字等刷新完再换快照。
     var pendingSkillName by remember { mutableStateOf<String?>(null) }
-    // 「添加技能」底部弹层：选择作用域后走手动新建 / 文件导入 / 压缩包导入。
     var showSkillAddSheet by remember { mutableStateOf(false) }
-    var skillImportScope by remember { mutableStateOf(SkillScope.GLOBAL) }
+    var skillImportScope by rememberSaveable { mutableStateOf(SkillScope.GLOBAL) }
+    if (section == SettingsSection.SkillMarket || section == SettingsSection.SkillMarketDetail) {
+        DisposableEffect(viewModel) {
+            viewModel.setMarketScope(skillImportScope)
+            viewModel.refreshMarketSources()
+            viewModel.loadMarketSkills()
+            onDispose { viewModel.closeSkillMarket() }
+        }
+        if (section == SettingsSection.SkillMarketDetail) DisposableEffect(viewModel) { onDispose { viewModel.closeMarketDetail() } }
+    }
     // 最近一次发起搬运的目标作用域：结果回来时靠它决定提示文案（详情页与列表长按菜单共用）。
     var skillMoveTarget by remember { mutableStateOf(SkillScope.GLOBAL) }
     // 技能文件 / 压缩包选择器：结果交给 ViewModel 读取并落盘到所选作用域；系统无文件选择器时只提示不崩。
@@ -1119,22 +1126,18 @@ fun SettingsScreen(
                 )
                 SettingsSection.SkillMarket -> {
                     val marketSources by viewModel.marketSources.collectAsStateWithLifecycle()
-                    val marketSourceId by viewModel.marketSourceId.collectAsStateWithLifecycle()
-                    val marketSkills by viewModel.marketSkills.collectAsStateWithLifecycle()
-                    val marketLoading by viewModel.marketLoading.collectAsStateWithLifecycle()
-                    val marketAlert by viewModel.marketAlert.collectAsStateWithLifecycle()
                     val marketTranslations by viewModel.marketTranslations.collectAsStateWithLifecycle()
                     val marketCategories by viewModel.marketCategories.collectAsStateWithLifecycle()
                     SkillMarketSection(
                         sources = marketSources,
-                        selectedSourceId = marketSourceId,
-                        skills = marketSkills,
+                        selectedSourceId = viewModel.marketSourceId.collectAsStateWithLifecycle().value,
+                        skills = viewModel.marketSkills.collectAsStateWithLifecycle().value,
                         translations = marketTranslations,
                         categories = marketCategories,
                         updatedAt = emptyMap(),
                         onNeedCategories = { viewModel.ensureMarketCategories() },
-                        loading = marketLoading,
-                        alert = marketAlert,
+                        loading = viewModel.marketLoading.collectAsStateWithLifecycle().value,
+                        alert = viewModel.marketAlert.collectAsStateWithLifecycle().value,
                         listState = marketListState,
                         onSelectSource = { viewModel.selectMarketSource(it) },
                         onInstall = { viewModel.installFromMarket(it, skillImportScope) },
@@ -1154,7 +1157,7 @@ fun SettingsScreen(
                             state = state,
                             translations = marketTranslations,
                             scope = skillImportScope,
-                            onScopeChange = { skillImportScope = it },
+                            onScopeChange = { skillImportScope = it; viewModel.setMarketScope(it) },
                             onInstall = { viewModel.installFromMarket(it, skillImportScope) }
                         )
                     }
@@ -1438,12 +1441,7 @@ fun SettingsScreen(
                 showSkillAddSheet = false
                 pickSkillZip()
             },
-            onMarket = {
-                showSkillAddSheet = false
-                viewModel.refreshMarketSources()
-                viewModel.loadMarketSkills()
-                section = SettingsSection.SkillMarket
-            },
+            onMarket = { showSkillAddSheet = false; section = SettingsSection.SkillMarket },
             onDismiss = { showSkillAddSheet = false }
         )
     }

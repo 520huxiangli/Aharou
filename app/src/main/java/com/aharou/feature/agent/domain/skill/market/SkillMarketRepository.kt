@@ -4,17 +4,20 @@ import android.content.Context
 import com.aharou.core.net.AppProxy
 import com.aharou.core.util.FileLogger
 import com.aharou.core.util.writeTextSafely
+import com.aharou.feature.agent.domain.skill.SkillImportError
 import com.aharou.feature.agent.domain.skill.SkillImportReport
 import com.aharou.feature.agent.domain.skill.SkillRepository
 import com.aharou.feature.agent.domain.skill.SkillScope
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -91,13 +94,15 @@ class SkillMarketRepository @Inject constructor(
         useCache: Boolean = true
     ): MarketListing {
         val source = sources()[sourceId] ?: return MarketListing(emptyList())
-        if (useCache) readCache(sourceId)?.let { return MarketListing(it) }
+        val cacheKey = marketCacheKey(sourceId, source, appLanguage)
+        if (useCache) readCache(cacheKey)?.let { return MarketListing(it) }
 
         val skills = runCatching { listFrom(sourceId, source, onUpdate) }.getOrElse {
+            if (it is CancellationException) throw it
             FileLogger.w(TAG, "列技能失败（$sourceId）：${it.message}")
             return MarketListing(emptyList(), failed = true)
         }
-        writeCache(sourceId, skills)
+        writeCache(cacheKey, skills)
         return MarketListing(skills)
     }
 
@@ -118,6 +123,7 @@ class SkillMarketRepository @Inject constructor(
             host = coord.host
         )
         val found = runCatching { listFrom(ADHOC_SOURCE_ID, source, null) }.getOrElse {
+            if (it is CancellationException) throw it
             FileLogger.w(TAG, "列仓库失败（${coord.repo}）：${it.message}")
             return RepoListing(coord.repo, coord.ref, emptyList(), failed = true)
         }
@@ -279,14 +285,25 @@ class SkillMarketRepository @Inject constructor(
      * 安装（或更新）一个技能：[scope] 决定装到全局还是当前项目。
      * 已在同作用域存在同名技能时直接覆盖——市场里点「安装」就是对「更新」的语义。
      */
-    suspend fun install(skill: MarketSkill, scope: SkillScope): SkillImportReport {
+    internal suspend fun install(
+        skill: MarketSkill,
+        scope: SkillScope,
+        location: SkillInstallLocation? = installLocation()
+    ): SkillImportReport {
+        if (location == null || scope == SkillScope.BUILTIN) {
+            return SkillImportReport(emptyList(), fatal = SkillImportError.IO_FAILED)
+        }
         // 检索型源只给了技能名与所在仓库，不知道它在仓库里的哪个目录
         // （skills.sh 的 `pdf` 在 `anthropics/skills` 里其实是 `skills/pdf`），先定位再下载。
         val resolved = if (skill.needsLocate) locateInRepo(skill) ?: return SkillImportReport(emptyList()) else skill
-        return installResolved(resolved, scope)
+        return installResolved(resolved, scope, location)
     }
 
-    private suspend fun installResolved(skill: MarketSkill, scope: SkillScope): SkillImportReport {
+    private suspend fun installResolved(
+        skill: MarketSkill,
+        scope: SkillScope,
+        location: SkillInstallLocation
+    ): SkillImportReport {
         val coord = SkillRepoAccess.Coord(skill.host, skill.repo, skill.branch)
 
         // 两种源只是技能包的取得方式不同，拿到 zip 字节后完全同路。
@@ -310,53 +327,30 @@ class SkillMarketRepository @Inject constructor(
             return SkillImportReport(emptyList())
         }
 
-        val report = withContext(Dispatchers.IO) {
-            skillRepository.importZip(
+        return withContext(Dispatchers.IO) {
+            val report = skillRepository.importZip(
                 input = zipBytes.inputStream(),
                 fallbackName = skill.name,
                 scope = scope,
-                overwrite = true
+                overwrite = true,
+                provider = location.provider(scope)
             )
+            if (report.imported.isNotEmpty()) {
+                installRepository.save(location.root(scope), skill, report.imported)
+            }
+            report
         }
-        if (report.imported.isNotEmpty()) {
-            installRepository.save(
-                skill.name,
-                SkillInstallRecord(
-                    source = skill.sourceId,
-                    version = skill.version,
-                    installedAt = System.currentTimeMillis()
-                )
-            )
-        }
-        return report
     }
 
-    /** 市场里的 [skill] 相对已安装记录是否有新版（两边都有非空版本号且不同）。 */
-    fun hasUpdate(skill: MarketSkill): Boolean {
-        val installed = installRepository.record(skill.name) ?: return false
-        if (skill.version.isBlank() || installed.version.isBlank()) return false
-        return skill.version != installed.version
-    }
+    internal fun installLocation() = installRepository.location()
 
-    /** 某技能已从市场安装过吗。 */
-    fun isInstalled(skill: MarketSkill): Boolean = installRepository.record(skill.name) != null
+    internal fun installSnapshot(location: SkillInstallLocation?) = installRepository.snapshot(location)
 
-    /**
-     * 忘掉一个技能的安装记录。用户把技能删了之后要调它，
-     * 否则市场会一直把已删的技能显示成「已安装」。
-     */
-    fun forgetInstall(name: String) = installRepository.remove(name)
+    internal fun forgetInstalls(root: SkillInstallRoot, names: Collection<String>) =
+        installRepository.remove(root, names)
 
-    /**
-     * 清掉安装记录里当前环境已不存在的技能。技能被删掉但没走到清理、装在别的工作区、
-     * 或旧版本留下的孤儿记录，都会让市场误显示「已安装」——市场加载前对一次账。
-     */
-    fun pruneOrphanInstalls() {
-        val present = skillRepository.listAllSkills().mapTo(HashSet()) { it.skill.name.lowercase() }
-        installRepository.all().keys
-            .filterNot { it in present }
-            .forEach { installRepository.remove(it) }
-    }
+    internal fun moveInstall(from: SkillInstallRoot, to: SkillInstallRoot, name: String) =
+        installRepository.move(from, to, name)
 
     // ── 列表 ──
 
@@ -602,4 +596,10 @@ class SkillMarketRepository @Inject constructor(
 
         val json = Json { ignoreUnknownKeys = true }
     }
+}
+
+internal fun marketCacheKey(id: String, source: SkillMarketSourceDef, language: String): String {
+    val parts = listOf(id, source.kind, source.host, source.repo, source.branch, source.path, language)
+    return MessageDigest.getInstance("SHA-256").digest(Json.encodeToString(parts).toByteArray())
+        .joinToString("") { "%02x".format(it) }
 }

@@ -22,6 +22,8 @@ class SkillRepository @Inject constructor(
     private val skillConfigRepository: SkillConfigRepository,
     private val fileAccess: FileAccessProvider
 ) {
+    internal val revision: Long get() = skillConfigRepository.revision
+
     /** 全部技能（含来源作用域），未过滤禁用；同名按 内置 < 全局 < 项目 逐级覆盖。 */
     fun listAllSkills(): List<SkillEntry> = mergeAll(
         builtinSkillSource.listSkills(),
@@ -105,6 +107,7 @@ class SkillRepository @Inject constructor(
             provider.mkdirs(dir)
             val target = instructionFile(provider, dir) ?: "${dir.trimEnd('/')}/$INSTRUCTION_FILE"
             provider.writeFile(target, text, overwrite = true)
+            skillConfigRepository.notifySkillChange()
             null
         } catch (e: Exception) {
             FileLogger.e(TAG, "保存技能失败: $name", e)
@@ -131,18 +134,23 @@ class SkillRepository @Inject constructor(
     ): SkillImportReport =
         SkillImporter.importMarkdown(
             fileAccess, skillsRoot(scope), existingNamesIn(scope), text, fallbackName, overwrite
-        )
+        ).also { if (it.imported.isNotEmpty()) skillConfigRepository.notifySkillChange() }
 
     /** 从 zip 输入流导入技能（可含多个技能目录）到指定作用域。[overwrite] 同 [importMarkdown]。 */
     fun importZip(
         input: InputStream,
         fallbackName: String,
         scope: SkillScope,
-        overwrite: Boolean = false
-    ): SkillImportReport =
-        SkillImporter.importArchive(
-            fileAccess, skillsRoot(scope), existingNamesIn(scope), input, fallbackName, overwrite
-        )
+        overwrite: Boolean = false,
+        provider: FileAccessProvider = fileAccess
+    ): SkillImportReport {
+        val root = skillsRoot(scope)
+        val existing = SkillDirectoryScanner.scan(provider, root, lang = "")
+            .associate { it.name.lowercase() to it.dirPath }
+        return SkillImporter.importArchive(
+            provider, root, existing.keys, input, fallbackName, overwrite, existing
+        ).also { if (it.imported.isNotEmpty()) skillConfigRepository.notifySkillChange() }
+    }
 
     /**
      * 指定作用域里真实存在的技能。**必须按来源直查**：`listAllSkills()` 是合并视图，
@@ -198,6 +206,7 @@ class SkillRepository @Inject constructor(
         return runCatching {
             fileAccess.mkdirs(archiveRoot(scope))
             fileAccess.move(dirPath, target, overwrite = false)
+            skillConfigRepository.notifySkillChange()
             FileLogger.i(TAG, "技能已归档：$name ($scope) -> $target")
             true
         }.getOrElse {
@@ -241,6 +250,7 @@ class SkillRepository @Inject constructor(
         if (fileAccess.exists(target)) return false
         return runCatching {
             fileAccess.move(archived.dirPath, target, overwrite = false)
+            skillConfigRepository.notifySkillChange()
             FileLogger.i(TAG, "技能已恢复：${archived.dirName} -> $target")
             true
         }.getOrElse {
@@ -271,6 +281,7 @@ class SkillRepository @Inject constructor(
         val target = "${skillsRoot(toScope).trimEnd('/')}/$dirName"
         return try {
             fileAccess.move(source, target, overwrite = false)
+            skillConfigRepository.notifySkillChange()
             FileLogger.i(TAG, "移动技能成功：$name $source -> $target")
             SkillMoveResult.OK
         } catch (e: Exception) {

@@ -15,10 +15,13 @@ import com.aharou.feature.agent.domain.skill.SkillRepository
 import com.aharou.feature.agent.domain.skill.SkillScope
 import com.aharou.feature.agent.domain.skill.market.MarketSkill
 import com.aharou.feature.agent.domain.skill.market.SkillCategoryTagger
+import com.aharou.feature.agent.domain.skill.market.SkillInstallLocation
+import com.aharou.feature.agent.domain.skill.market.SkillInstallSnapshot
 import com.aharou.feature.agent.domain.skill.market.SkillMarketRepository
 import com.aharou.feature.agent.domain.skill.market.SkillMarketTranslator
 import com.aharou.feature.agent.domain.skill.market.SkillRepoAccess
 import com.aharou.feature.agent.domain.skill.market.SkillTranslation
+import com.aharou.feature.agent.domain.skill.market.hasUpdate
 import com.aharou.feature.agent.domain.skill.market.needsTranslation
 import com.aharou.feature.agent.domain.skill.market.translationKey
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -100,7 +103,7 @@ class SkillSettingsController @Inject constructor(
     private val _marketSkills = MutableStateFlow<List<MarketSkillUi>>(emptyList())
     val marketSkills: StateFlow<List<MarketSkillUi>> = _marketSkills.asStateFlow()
 
-    /** 市场条目的中文译文（键＝仓库@技能目录）：仓库没给中文的由模型后台翻，翻好一批刷新一批。 */
+    /** 市场条目的中文译文（按分支、目录与技能名区分）：仓库没给中文的由模型后台翻，翻好一批刷新一批。 */
     private val _marketTranslations = MutableStateFlow<Map<String, SkillTranslation>>(emptyMap())
     val marketTranslations: StateFlow<Map<String, SkillTranslation>> = _marketTranslations.asStateFlow()
 
@@ -110,7 +113,7 @@ class SkillSettingsController @Inject constructor(
     /** 最近一次搜索的关键词；译文逐批回流时用它重筛，中文关键词才搜得出来。 */
     private var lastMarketQuery: String = ""
 
-    /** 市场条目的分类（键＝仓库@技能目录）：技能元数据里没有，交给模型按描述打标。 */
+    /** 市场条目的分类（按分支、目录与技能名区分）：技能元数据里没有，交给模型按描述打标。 */
     private val _marketCategories = MutableStateFlow<Map<String, List<String>>>(emptyMap())
     val marketCategories: StateFlow<Map<String, List<String>>> = _marketCategories.asStateFlow()
 
@@ -139,6 +142,14 @@ class SkillSettingsController @Inject constructor(
 
     /** 当前源拉到的完整列表（不随搜索变）：关键词搜索在它上面筛，不是筛上一次的结果。 */
     private var marketSourceSkills: List<MarketSkill> = emptyList()
+    private class MarketRequest(val adhoc: Boolean)
+    private var marketRequest: MarketRequest? = null
+    private var marketLoadJob: Job? = null
+    private var marketDetailJob: Job? = null
+    private var marketLocation: SkillInstallLocation? = null
+    private var marketInstalls = SkillInstallSnapshot()
+    private var marketScope = SkillScope.GLOBAL
+    private var installRevision = 0L
 
     fun ensureStarted() {
         if (started) return
@@ -205,15 +216,12 @@ class SkillSettingsController @Inject constructor(
         _deleting.value = name
         this.scope.launch {
             try {
-                val deleted = withContext(Dispatchers.IO) { skillRepository.deleteSkill(name, scope) }
-                // 市场装来的技能删掉后要一并清安装记录，否则市场一直显示「已安装」。
-                // 安装记录只按名字存、不分作用域，所以同名技能在别的地方还在时要留着。
-                if (deleted) {
-                    val stillPresent = withContext(Dispatchers.IO) {
-                        skillRepository.listAllSkills().any { it.skill.name.equals(name, ignoreCase = true) }
-                    }
-                    if (!stillPresent) {
-                        withContext(Dispatchers.IO) { skillMarketRepository.forgetInstall(name) }
+                withContext(Dispatchers.IO) {
+                    val root = skillMarketRepository.installLocation()?.root(scope)
+                    if (skillRepository.deleteSkill(name, scope) && root != null &&
+                        root == skillMarketRepository.installLocation()?.root(scope)
+                    ) {
+                        skillMarketRepository.forgetInstalls(root, listOf(name))
                     }
                 }
                 refreshSkills()
@@ -255,25 +263,17 @@ class SkillSettingsController @Inject constructor(
         if (targets.isEmpty() || _deleting.value != null) return
         this.scope.launch {
             try {
-                val deleted = withContext(Dispatchers.IO) {
+                withContext(Dispatchers.IO) {
+                    val root = skillMarketRepository.installLocation()?.root(scope)
                     val done = mutableListOf<String>()
-                    targets.forEach { name ->
+                    for (name in targets) {
+                        if (root != skillMarketRepository.installLocation()?.root(scope)) break
                         _deleting.value = name
-                        if (skillRepository.deleteSkill(name, scope)) done += name
+                        if (skillRepository.deleteSkill(name, scope) &&
+                            root == skillMarketRepository.installLocation()?.root(scope)
+                        ) done += name
                     }
-                    done
-                }
-                // 市场装来的技能删掉后要一并清安装记录，否则市场一直显示「已安装」。
-                // 安装记录只按名字存、不分作用域，所以同名技能在别的地方还在时要留着；
-                // 批量场景只查一次磁盘（单条那条走的是「每个名字查一次」）。
-                if (deleted.isNotEmpty()) {
-                    val remaining = withContext(Dispatchers.IO) {
-                        skillRepository.listAllSkills().map { it.skill.name.lowercase() }.toSet()
-                    }
-                    withContext(Dispatchers.IO) {
-                        deleted.filterNot { it.lowercase() in remaining }
-                            .forEach { skillMarketRepository.forgetInstall(it) }
-                    }
+                    if (done.isNotEmpty() && root != null) skillMarketRepository.forgetInstalls(root, done)
                 }
                 refreshSkills()
             } finally {
@@ -292,7 +292,14 @@ class SkillSettingsController @Inject constructor(
         scope.launch {
             try {
                 _moveResult.value = withContext(Dispatchers.IO) {
-                    skillRepository.moveSkill(name, fromScope, toScope)
+                    val location = skillMarketRepository.installLocation()
+                    val result = skillRepository.moveSkill(name, fromScope, toScope)
+                    if (result == SkillMoveResult.OK && location != null &&
+                        location.root(SkillScope.PROJECT) == skillMarketRepository.installLocation()?.root(SkillScope.PROJECT)
+                    ) {
+                        skillMarketRepository.moveInstall(location.root(fromScope), location.root(toScope), name)
+                    }
+                    result
                 }
                 refreshSkills()
             } finally {
@@ -437,6 +444,7 @@ class SkillSettingsController @Inject constructor(
     // ── 市场 ──
 
     /** 市场源列表（id → 显示名），并在当前选中源失效时重置为第一个。 */
+    @Synchronized
     fun refreshMarketSources() {
         // 用 App 内语言（per-app 语言下进程 Locale 未必跟着 App 走，详见 SkillMarketRepository.appLanguage）
         val lang = context.resources.configuration.locales[0].language
@@ -447,6 +455,7 @@ class SkillSettingsController @Inject constructor(
         // 自己贴的仓库排第一个：刚加载完就在最显眼处，不会被挤到滑动条的末尾看不见
         _marketSources.value = adhocSourceEntry() + sources
         if (_marketSources.value.none { it.first == _marketSourceId.value }) {
+            closeSkillMarket()
             _marketSourceId.value = _marketSources.value.firstOrNull()?.first.orEmpty()
         }
     }
@@ -455,6 +464,7 @@ class SkillSettingsController @Inject constructor(
         skillMarketRepository.sources()[sourceId]?.isSearch == true
 
     /** 切换市场源并重新拉取其技能列表。 */
+    @Synchronized
     fun selectMarketSource(sourceId: String) {
         if (_marketSourceId.value == sourceId) {
             when {
@@ -471,6 +481,7 @@ class SkillSettingsController @Inject constructor(
     }
 
     /** 重新拉取当前源（进入市场页时调用）。 */
+    @Synchronized
     fun refreshMarket() {
         val sourceId = _marketSourceId.value
         when {
@@ -483,10 +494,10 @@ class SkillSettingsController @Inject constructor(
     /**
      * 关键词搜索：地址框填了仓库地址就在那个仓库里筛，没填就在当前选中的源里筛。
      */
+    @Synchronized
     fun searchMarket(query: String, address: String) {
         val q = query.trim()
         if (q.isBlank()) return
-        lastMarketQuery = q
         val addr = address.trim()
         when {
             addr.isNotEmpty() -> searchMarketInRepo(addr, q)
@@ -501,54 +512,23 @@ class SkillSettingsController @Inject constructor(
      * 结果是列表的视图，点回当前源名就能回到完整列表。
      */
     private fun searchMarketInSource(query: String) {
-        val all = marketSourceSkills
-        if (all.isEmpty()) {
+        if (marketRequest?.adhoc == true) {
+            cancelMarketRequests()
+            marketRequest = MarketRequest(adhoc = false)
+        }
+        if (marketSourceSkills.isEmpty() && !_marketLoading.value) {
             _marketAlert.value = MarketAlert.MarketNotLoaded
             return
         }
-        val hits = all.filter { it.matchesQuery(query, _marketTranslations.value[it.translationKey()]) }
+        lastMarketQuery = query
         _marketSearching.value = true
-        publishMarket(hits)
-        _marketAlert.value = if (hits.isEmpty()) MarketAlert.NoMatchInRepo else null
-        // 用户可能在译文还没翻出来时就搜中文：把整个源送去翻，翻好一批会自动重筛一次
-        translateMarket(all)
+        refilterMarket()
+        if (!_marketLoading.value) translateMarket(marketSourceSkills)
     }
 
     /** 在指定地址的仓库里筛技能：同一地址已经列过就直接在缓存里筛，不重复拉。 */
     private fun searchMarketInRepo(address: String, query: String) {
-        scope.launch {
-            _marketLoading.value = true
-            _marketAlert.value = null
-            val listing = if (address == marketAdhocInput && marketAdhocSkills.isNotEmpty()) {
-                SkillMarketRepository.RepoListing(marketAdhocRepo.orEmpty(), "", marketAdhocSkills)
-            } else {
-                withContext(Dispatchers.IO) { skillMarketRepository.listFromRepo(address) }
-                    ?.also { marketAdhocInput = address; marketAdhocSkills = it.skills }
-            }
-            if (listing == null) {
-                // 与「加载」一致：技能站的目录页和认不出的地址分开提示
-                _marketAlert.value = if (SkillRepoAccess.isSkillSite(address)) {
-                    MarketAlert.SkillSiteNeedsDetail
-                } else {
-                    MarketAlert.InvalidAddress
-                }
-            } else {
-                marketAdhocRepo = listing.repo
-                _marketSourceId.value = ADHOC_MARKET_ID
-                refreshAdhocSourceEntry()
-                val hits = listing.skills.filter { it.matchesQuery(query, _marketTranslations.value[it.translationKey()]) }
-                _marketSearching.value = true
-                publishMarket(hits)
-                // 翻整个仓库而不是只翻命中的：中文关键词可能只存在于还没翻过的条目里
-                translateMarket(listing.skills)
-                _marketAlert.value = when {
-                    listing.failed -> MarketAlert.LoadFailed
-                    hits.isEmpty() -> MarketAlert.NoMatchInRepo
-                    else -> null
-                }
-            }
-            _marketLoading.value = false
-        }
+        loadRepo(address, query, useCache = true)
     }
 
     /**
@@ -569,36 +549,37 @@ class SkillSettingsController @Inject constructor(
      * 按用户粘贴的仓库地址列出技能：地址认不出来或仓库里没技能时给一句提示，不清空现有列表。
      * 支持 GitHub / Gitee / GitLab / Gitea 系（带 `tree/分支/子目录` 的链接也能直接贴）。
      */
+    @Synchronized
     fun loadMarketFromRepo(input: String) {
-        val trimmed = input.trim()
-        if (trimmed.isBlank()) return
-        scope.launch {
-            _marketLoading.value = true
-            _marketAlert.value = null
-            val listing = withContext(Dispatchers.IO) { skillMarketRepository.listFromRepo(trimmed) }
-            if (listing == null) {
-                // 技能网站的目录页拿不到仓库信息，直接说清楚要贴到哪一级
-                _marketAlert.value = if (SkillRepoAccess.isSkillSite(trimmed)) {
-                    MarketAlert.SkillSiteNeedsDetail
-                } else {
-                    MarketAlert.InvalidAddress
+        val address = input.trim()
+        if (address.isNotBlank()) loadRepo(address, query = "", useCache = false)
+    }
+
+    private fun loadRepo(address: String, query: String, useCache: Boolean) {
+        val cached = if (useCache && address == marketAdhocInput && marketAdhocSkills.isNotEmpty()) {
+            SkillMarketRepository.RepoListing(marketAdhocRepo.orEmpty(), "", marketAdhocSkills)
+        } else null
+        startMarketLoad(clear = false, adhoc = true) { request ->
+            val listing = cached ?: skillMarketRepository.listFromRepo(address)
+            publishIfCurrent(request) {
+                if (listing == null) {
+                    _marketAlert.value = if (SkillRepoAccess.isSkillSite(address)) {
+                        MarketAlert.SkillSiteNeedsDetail
+                    } else MarketAlert.InvalidAddress
+                    return@publishIfCurrent
                 }
-            } else {
-                marketAdhocRepo = listing.repo
-                marketAdhocInput = trimmed
+                marketAdhocInput = address
                 marketAdhocSkills = listing.skills
+                marketAdhocRepo = listing.repo
                 _marketSourceId.value = ADHOC_MARKET_ID
-                _marketSearching.value = false
                 refreshAdhocSourceEntry()
-                publishMarket(listing.skills)
+                lastMarketQuery = query
+                _marketSearching.value = query.isNotBlank()
+                if (query.isBlank()) publishMarket(listing.skills) else refilterMarket()
                 translateMarket(listing.skills)
-                _marketAlert.value = when {
-                    listing.failed -> MarketAlert.LoadFailed
-                    listing.skills.isEmpty() -> MarketAlert.NoSkills
-                    else -> null
-                }
+                if (listing.failed) _marketAlert.value = MarketAlert.LoadFailed
+                else if (listing.skills.isEmpty()) _marketAlert.value = MarketAlert.NoSkills
             }
-            _marketLoading.value = false
         }
     }
 
@@ -615,54 +596,140 @@ class SkillSettingsController @Inject constructor(
      * 拉取当前源的技能列表。列表先铺出来、描述随后流式补上，所以不等全部读完就能看到内容；
      * 真取不到时给「加载失败」提示，而不是当作「这个源没技能」（那是两回事）。
      */
+    @Synchronized
     fun loadMarketSkills(force: Boolean = false) {
         val sourceId = _marketSourceId.value
-        if (sourceId.isBlank()) return
-        scope.launch {
-            _marketLoading.value = true
-            _marketAlert.value = null
-            _marketSearching.value = false
-            val listing = withContext(Dispatchers.IO) {
-                // 先对账：清掉已不存在的安装记录，否则列表会把删掉的技能显示成「已安装」
-                skillMarketRepository.pruneOrphanInstalls()
-                skillMarketRepository.listSkills(
-                    sourceId = sourceId,
-                    onUpdate = { partial ->
-                        marketSourceSkills = partial
-                        publishMarket(partial)
-                    },
-                    useCache = !force
-                )
-            }
-            marketSourceSkills = listing.skills
-            publishMarket(listing.skills)
-            translateMarket(listing.skills)
-            if (listing.failed) _marketAlert.value = MarketAlert.LoadFailed
-            _marketLoading.value = false
+        if (sourceId.isBlank()) {
+            closeSkillMarket()
+            return
         }
+        if (sourceId == ADHOC_MARKET_ID) {
+            loadRepo(marketAdhocInput, query = "", useCache = !force)
+            return
+        }
+        startMarketLoad(clear = true, adhoc = false) { request ->
+            val listing = skillMarketRepository.listSkills(
+                sourceId = sourceId,
+                onUpdate = { partial ->
+                    publishIfCurrent(request) { if (_marketLoading.value) publishSource(partial) }
+                },
+                useCache = !force
+            )
+            publishIfCurrent(request) {
+                publishSource(listing.skills)
+                translateMarket(listing.skills)
+                if (listing.failed) _marketAlert.value = MarketAlert.LoadFailed
+            }
+        }
+    }
+
+    private fun publishSource(skills: List<MarketSkill>) {
+        marketSourceSkills = skills
+        if (_marketSearching.value) refilterMarket() else publishMarket(skills)
+    }
+
+    private fun startMarketLoad(clear: Boolean, adhoc: Boolean, load: suspend (MarketRequest) -> Unit) {
+        cancelMarketRequests()
+        val request = MarketRequest(adhoc)
+        marketRequest = request
+        val location = skillMarketRepository.installLocation()
+        val revision = installRevision
+        marketLocation = location
+        if (clear) {
+            marketSourceSkills = emptyList()
+            _marketSkills.value = emptyList()
+        }
+        _marketLoading.value = true
+        _marketAlert.value = null
+        _marketSearching.value = false
+        lastMarketQuery = ""
+        marketLoadJob = scope.launch(Dispatchers.IO) {
+            try {
+                val installs = skillMarketRepository.installSnapshot(location)
+                publishIfCurrent(request) {
+                    if (revision == installRevision) marketInstalls = installs
+                }
+                load(request)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FileLogger.w(TAG, "加载技能市场失败", e)
+                publishIfCurrent(request) { _marketAlert.value = MarketAlert.LoadFailed }
+            } finally {
+                publishIfCurrent(request) { _marketLoading.value = false }
+            }
+        }
+    }
+
+    // 不能只核对源 id：A→B→A、同一仓库两次检索都可能有旧回调晚到。
+    @Synchronized
+    private fun publishIfCurrent(request: MarketRequest, publish: () -> Unit) {
+        if (marketRequest === request) publish()
+    }
+
+    private fun cancelMarketRequests() {
+        marketRequest = null
+        marketLoadJob?.cancel()
+        marketTranslateJob?.cancel()
+        marketCategoryJob?.cancel()
+        closeMarketDetail()
+        _marketLoading.value = false
+    }
+
+    @Synchronized
+    fun closeSkillMarket() {
+        cancelMarketRequests()
+        _marketSearching.value = false
+        _marketSkills.value = emptyList()
+        _marketAlert.value = null
+        marketLocation = null
+        marketInstalls = SkillInstallSnapshot()
+        marketSourceSkills = emptyList()
+    }
+
+    @Synchronized
+    fun closeMarketDetail() {
+        marketDetailJob?.cancel()
+        marketDetailJob = null
+        _marketDetail.value = null
+    }
+
+    @Synchronized
+    fun setMarketScope(scope: SkillScope) {
+        if (scope == SkillScope.BUILTIN || scope == marketScope) return
+        marketScope = scope
+        refreshInstallFlags()
     }
 
     /**
      * 把列表里没有中文的条目丢给模型翻（后台、逐批回流）。
-     * 换源/换仓库会取消上一轮：译文按「仓库@技能目录」归属，回来也不会串到别的源上。
+     * 换源/换仓库会取消上一轮：译文按仓库、分支、目录与技能名归属，回来也不会串到别的源上。
      */
     private fun translateMarket(skills: List<MarketSkill>) {
+        val request = marketRequest ?: return
         marketTranslateJob?.cancel()
         if (skills.isEmpty()) return
         marketTranslateJob = scope.launch {
+            val job = coroutineContext[Job]
             val cached = skillMarketTranslator.cached()
-            _marketTranslations.value = cached
-            val pending = skills.count { it.needsTranslation() && it.translationKey() !in cached }
-            if (pending == 0) return@launch
-            var translated = 0
-            skillMarketTranslator.translate(skills) { batch ->
-                translated += batch.size
-                _marketTranslations.value = _marketTranslations.value + batch
-                // 正在搜索的话，新译文可能带来新命中（中文关键词尤其吃这个）
+            publishIfCurrent(request) {
+                if (marketTranslateJob !== job) return@publishIfCurrent
+                _marketTranslations.value = cached
                 if (_marketSearching.value) refilterMarket()
             }
-            // 该翻的一条都没翻出来（多半是供应商没配好）：把原因说出来，别让人以为没这功能
-            if (translated == 0) _marketAlert.value = MarketAlert.TranslateUnavailable
+            if (skills.none { it.needsTranslation() && it.translationKey() !in cached }) return@launch
+            var translated = 0
+            skillMarketTranslator.translate(skills) { batch ->
+                publishIfCurrent(request) {
+                    if (marketTranslateJob !== job) return@publishIfCurrent
+                    translated += batch.size
+                    _marketTranslations.value = _marketTranslations.value + batch
+                    if (_marketSearching.value) refilterMarket()
+                }
+            }
+            publishIfCurrent(request) {
+                if (marketTranslateJob === job && translated == 0) _marketAlert.value = MarketAlert.TranslateUnavailable
+            }
         }
     }
 
@@ -671,7 +738,6 @@ class SkillSettingsController @Inject constructor(
         val q = lastMarketQuery
         if (q.isBlank()) return
         val source = if (_marketSourceId.value == ADHOC_MARKET_ID) marketAdhocSkills else marketSourceSkills
-        if (source.isEmpty()) return
         val hits = source.filter { it.matchesQuery(q, _marketTranslations.value[it.translationKey()]) }
         publishMarket(hits)
         _marketAlert.value = if (hits.isEmpty()) MarketAlert.NoMatchInRepo else null
@@ -679,16 +745,18 @@ class SkillSettingsController @Inject constructor(
 
     /**
      * 给列表里的技能打分类（后台、逐批回流）。换源/换仓库会取消上一轮：
-     * 分类按「仓库@技能目录」归属，回来也不会串到别的源上。
+     * 分类按仓库、分支、目录与技能名归属，回来也不会串到别的源上。
      */
     private fun categorizeMarket(skills: List<MarketSkill>) {
+        val request = marketRequest ?: return
         marketCategoryJob?.cancel()
         if (skills.isEmpty()) return
         marketCategoryJob = scope.launch {
-            _marketCategories.value = skillCategoryTagger.cached()
-            if (skills.all { it.translationKey() in _marketCategories.value }) return@launch
+            val cached = skillCategoryTagger.cached()
+            publishIfCurrent(request) { _marketCategories.value = cached }
+            if (skills.all { it.translationKey() in cached }) return@launch
             skillCategoryTagger.categorize(skills) { batch ->
-                _marketCategories.value = _marketCategories.value + batch
+                publishIfCurrent(request) { _marketCategories.value = _marketCategories.value + batch }
             }
         }
     }
@@ -699,6 +767,7 @@ class SkillSettingsController @Inject constructor(
      * 分类是要花 token 的打标，而它只是个筛选项——进市场就自作主张跑一遍，
      * 对不关心分类的人就是白花钱。已经有任务在跑时直接返回，不打断已有的进度。
      */
+    @Synchronized
     fun ensureMarketCategories() {
         if (marketCategoryJob?.isActive == true) return
         val skills = if (_marketSourceId.value == ADHOC_MARKET_ID) marketAdhocSkills else marketSourceSkills
@@ -707,46 +776,86 @@ class SkillSettingsController @Inject constructor(
         categorizeMarket(skills)
     }
 
-    private fun toMarketUi(skill: MarketSkill) = MarketSkillUi(
-        skill = skill,
-        installed = skillMarketRepository.isInstalled(skill),
-        hasUpdate = skillMarketRepository.hasUpdate(skill)
-    )
+    private fun toMarketUi(skill: MarketSkill): MarketSkillUi {
+        val record = marketInstalls.record(skill, marketScope)
+        return MarketSkillUi(skill, installed = record != null, hasUpdate = record?.hasUpdate(skill.version) == true)
+    }
+
+    private fun refreshInstallFlags() {
+        _marketSkills.value = _marketSkills.value.map { toMarketUi(it.skill) }
+        _marketDetail.value?.let { _marketDetail.value = it.copy(ui = toMarketUi(it.ui.skill)) }
+    }
 
     /** 列表的统一出口：把领域模型映射成 UI 模型（已安装 / 有无更新）。 */
     private fun publishMarket(skills: List<MarketSkill>) {
         _marketSkills.value = skills.map { toMarketUi(it) }
     }
 
+    // 补读 SKILL.md 后名称、版本可能变化，点击时用同一仓库路径的最新条目。
+    private fun currentListingSkill(skill: MarketSkill): MarketSkill? = _marketSkills.value.firstOrNull {
+        val item = it.skill
+        item.sourceId == skill.sourceId && item.host == skill.host && item.repo == skill.repo &&
+            item.branch == skill.branch && item.dir == skill.dir && item.isDirectory == skill.isDirectory &&
+            item.archivePath == skill.archivePath && (item.name == skill.name ||
+                (skill.isDirectory && !skill.needsLocate && skill.name == skill.dir.substringAfterLast('/')))
+    }?.skill
+
     /** 打开市场详情页并拉取详情（文件清单 + SKILL.md）。拉不到也进页面，只是内容为空。 */
+    @Synchronized
     fun openMarketDetail(skill: MarketSkill) {
-        _marketDetail.value = MarketDetailUi(toMarketUi(skill), loading = true, detail = null)
-        scope.launch {
-            val detail = withContext(Dispatchers.IO) {
-                runCatching { skillMarketRepository.loadDetail(skill) }.getOrNull()
+        val request = marketRequest ?: return
+        val selected = currentListingSkill(skill) ?: return
+        marketDetailJob?.cancel()
+        _marketDetail.value = MarketDetailUi(toMarketUi(selected), loading = true, detail = null)
+        marketDetailJob = scope.launch(Dispatchers.IO) {
+            val job = coroutineContext[Job]
+            val detail = runCatching { skillMarketRepository.loadDetail(selected) }.getOrNull()
+            publishIfCurrent(request) {
+                if (marketDetailJob === job) {
+                    _marketDetail.value = _marketDetail.value?.copy(loading = false, detail = detail)
+                }
             }
-            // 拉的过程中用户可能已经返回，或点了另一个技能
-            _marketDetail.value = _marketDetail.value
-                ?.takeIf { it.ui.skill == skill }
-                ?.copy(loading = false, detail = detail)
         }
     }
 
     /** 从市场安装（已存在则覆盖更新）一个技能到指定作用域，完成后刷新市场与本地列表。 */
+    @Synchronized
     fun installFromMarket(skill: MarketSkill, skillScope: SkillScope) {
-        if (_importState.value is SkillImportState.Running) return
+        if (_importState.value is SkillImportState.Running || marketRequest == null) return
+        val selected = currentListingSkill(skill) ?: _marketDetail.value?.ui?.skill?.takeIf { it == skill } ?: return
+        val location = marketLocation
+        if (location == null || location.root(skillScope) != skillMarketRepository.installLocation()?.root(skillScope)) {
+            _importState.value = SkillImportState.Done(SkillImportReport(emptyList(), fatal = SkillImportError.IO_FAILED))
+            return
+        }
         _importState.value = SkillImportState.Running
-        scope.launch {
-            val report = withContext(Dispatchers.IO) { skillMarketRepository.install(skill, skillScope) }
-            finishSkillImport(report)
-            // 检索结果（全局检索或仓库内筛选）是一次性查询出来的，装完只刷新安装状态，
-            // 不能重新「列源」把列表换掉
-            if (_marketSearching.value) {
-                _marketSkills.value = _marketSkills.value.map { toMarketUi(it.skill) }
-            } else if (!isSearchSource(_marketSourceId.value)) {
-                loadMarketSkills()
+        scope.launch(Dispatchers.IO) {
+            val report = try {
+                skillMarketRepository.install(selected, skillScope, location)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FileLogger.w(TAG, "市场技能安装失败", e)
+                SkillImportReport(emptyList(), fatal = SkillImportError.IO_FAILED)
             }
-            refreshSkills()
+            finishSkillImport(report)
+            if (report.imported.isNotEmpty()) refreshMarketInstalls(location, skillScope)
+        }
+    }
+
+    private fun refreshMarketInstalls(location: SkillInstallLocation, skillScope: SkillScope) {
+        val current: SkillInstallLocation
+        val revision: Long
+        synchronized(this) {
+            current = marketLocation ?: return
+            if (current.root(skillScope) != location.root(skillScope)) return
+            revision = ++installRevision
+        }
+        val installs = skillMarketRepository.installSnapshot(current)
+        synchronized(this) {
+            if (marketLocation !== current || revision != installRevision) return
+            marketInstalls = installs
+            refreshInstallFlags()
         }
     }
 

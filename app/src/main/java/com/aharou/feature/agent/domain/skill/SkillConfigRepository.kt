@@ -8,6 +8,7 @@ import com.aharou.feature.agent.domain.container.ContainerInstaller
 import com.aharou.feature.workspace.domain.FileAccessProvider
 import com.aharou.feature.workspace.domain.ProjectAharouRoot
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineScope
@@ -35,6 +36,13 @@ class SkillConfigRepository @Inject constructor(
     private val fileChangeHub: FileChangeHub,
     private val fileAccess: FileAccessProvider
 ) {
+    private val generation = AtomicLong()
+    internal val revision: Long get() = generation.get()
+
+    internal fun notifySkillChange() {
+        generation.incrementAndGet()
+    }
+
     /** 本地全局配置文件，仅用于宿主文件变更监听。 */
     private fun globalFile(): File = File(containerInstaller.aharouDir, CONFIG_FILE)
 
@@ -58,6 +66,7 @@ class SkillConfigRepository @Inject constructor(
         } else {
             writeDisabled(projectFile(), names)
         }
+        notifySkillChange()
     }
 
     private fun readGlobalDisabled(): Set<String> = runCatching {
@@ -83,6 +92,7 @@ class SkillConfigRepository @Inject constructor(
         fileChangeHub.watchWorkspace("${FileChangeHub.CONTAINER_ROOT}/$AHAROU_DIR")
     ).mapNotNull { batch ->
         if (!batch.changes.any(::isSkillChange)) return@mapNotNull null
+        notifySkillChange()
         FileLogger.i(TAG, "检测到技能目录或配置变化，已通知刷新")
         Unit
     }.shareIn(watchScope, SharingStarted.WhileSubscribed(), replay = 0)
