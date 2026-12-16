@@ -6,6 +6,7 @@ import com.aharou.feature.agent.data.local.entity.AgentMessageEntity
 import com.aharou.feature.agent.domain.model.AgentImage
 import com.aharou.feature.agent.domain.model.AgentMessage
 import com.aharou.feature.agent.domain.model.CONTEXT_COMPACTION_MARKER
+import com.aharou.feature.agent.domain.model.id
 import com.aharou.feature.agent.domain.notification.AgentNotificationCenter
 import com.aharou.feature.agent.domain.notification.AgentNotificationKind
 import com.aharou.feature.agent.domain.notification.NotificationOutcome
@@ -595,18 +596,20 @@ class ContextCompactorTest {
         coVerify(exactly = 1) { provider.complete(any(), any(), any(), any()) }
     }
 
-    private fun preparePersistedTools() {
+    private fun preparePersistedTools(): List<AgentMessage> {
         prepare()
-        coEvery { dao.getMessagesBySessionOnce("session") } returns listOf("goal", "a1", "t1", "a2", "t2").mapIndexed { i, id ->
-            AgentMessageEntity(id = id, sessionId = "session", role = "USER", content = "fixture", timestamp = 100L + i)
+        val history = toolHistory()
+        // 工具调用 ID 与持久化消息 ID 不同，按压缩器使用的 AgentMessage.id 建立记录。
+        coEvery { dao.getMessagesBySessionOnce("session") } returns history.mapIndexed { i, message ->
+            AgentMessageEntity(id = message.id, sessionId = "session", role = "USER", content = "fixture", timestamp = 100L + i)
         }
+        return history
     }
 
     @Test
     fun hangingSummaryFallsBackLocallyWithoutCommitting() = runTest {
         compactor.backgroundDispatcher = StandardTestDispatcher(testScheduler)
-        preparePersistedTools()
-        val original = toolHistory()
+        val original = preparePersistedTools()
         coEvery { provider.complete(any(), any(), any(), any()) } coAnswers { awaitCancellation() }
         val events = mutableListOf<AgentEvent>()
         val result = compactor.compactIfNeeded(original, provider, "session", force = true) { events.add(it) }
@@ -624,8 +627,7 @@ class ContextCompactorTest {
     @Test
     fun softStopDuringSummarySkipsTimeoutRescueAndLeavesSignalForWorkflow() = runTest {
         compactor.backgroundDispatcher = StandardTestDispatcher(testScheduler)
-        preparePersistedTools()
-        val original = toolHistory()
+        val original = preparePersistedTools()
         coEvery { provider.complete(any(), any(), any(), any()) } coAnswers {
             notifications.enqueue("session", PendingNotification(AgentNotificationKind.USER_INTERRUPT, "user", "stop", NotificationOutcome.STOPPED))
             awaitCancellation()
@@ -644,9 +646,8 @@ class ContextCompactorTest {
     @Test
     fun commitDeadlineDoesNotRescueWithStaleMessages() = runTest {
         compactor.backgroundDispatcher = StandardTestDispatcher(testScheduler)
-        preparePersistedTools()
+        val original = preparePersistedTools()
         coEvery { dao.commitCompaction(any(), any(), any(), any()) } coAnswers { awaitCancellation() }
-        val original = toolHistory()
         val result = compactor.compactIfNeeded(original, provider, "session", force = true)
         assertFalse(result.compacted)
         assertSame(original, result.messages)
