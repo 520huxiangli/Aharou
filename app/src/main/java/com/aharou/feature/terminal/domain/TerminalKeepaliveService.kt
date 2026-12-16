@@ -336,13 +336,14 @@ class TerminalKeepaliveService : Service() {
         }
 
         /** 登记一个后台会话（不改变用户常驻开关）。由调用方按状态迁移保证不重复计数。 */
-        fun startSession(context: Context, workspacePath: String? = null) {
+        fun startSession(context: Context, workspacePath: String? = null): Boolean {
             val intent = Intent(context, TerminalKeepaliveService::class.java).apply {
                 action = ACTION_START_SESSION
                 workspacePath?.let { putExtra(EXTRA_WORKSPACE, it) }
             }
-            runCatching { context.startService(intent) }
+            return runCatching { context.startService(intent) }
                 .onFailure { FileLogger.e(TAG, "startSession startService failed", it) }
+                .getOrNull() != null
         }
 
         /** 结束一个后台会话。 */

@@ -118,8 +118,13 @@ class RemoteTerminalSessionManager @Inject constructor(
      */
     fun closeAllTabs() {
         if (_tabs.value.isEmpty()) return
-        _tabs.value.forEach { tab -> runCatching { tab.session.finishIfRunning() } }
+        val closing = _tabs.value
         _tabs.value = emptyList()
+        closing.forEach { tab ->
+            runCatching { tab.session.finishIfRunning() }
+            closeOutput(tab.id)
+            tab.releaseKeepalive(appContext)
+        }
         _activeTabId.value = null
         bumpRevision()
         FileLogger.i(TAG, "已关闭全部远程终端标签（离开远程模式）")
@@ -252,7 +257,6 @@ class RemoteTerminalSessionManager @Inject constructor(
         )
         addTab(tab)
         if (_activeTabId.value == null) _activeTabId.value = id
-        if (isBackground) startKeepaliveService()
         if (command != null && notify) monitorBackgroundExit(id)
         return id
     }
@@ -324,7 +328,7 @@ class RemoteTerminalSessionManager @Inject constructor(
             _activeTabId.value = remaining.lastOrNull()?.id
         }
         bumpRevision()
-        if (tab.isBackground) maybeStopKeepalive(tab)
+        tab.releaseKeepalive(appContext)
         FileLogger.i(TAG, "关闭远程终端标签 $id")
         return true
     }
@@ -373,6 +377,7 @@ class RemoteTerminalSessionManager @Inject constructor(
     private fun nextId(): String = "term-${idCounter.incrementAndGet()}"
 
     private fun addTab(tab: TerminalTab) {
+        tab.registerKeepalive(appContext)
         _tabs.value = _tabs.value + tab
         attachOutput(tab)
         bumpRevision()
@@ -422,7 +427,7 @@ class RemoteTerminalSessionManager @Inject constructor(
         closeOutput(tabId)
         bumpRevision()
         FileLogger.i(TAG, "远程标签 $tabId 结束 exit=$exitCode")
-        if (current.isBackground) maybeStopKeepalive(current)
+        current.releaseKeepalive(appContext)
         if (current.notifyOnExit && !current.finishedNotified) {
             current.finishedNotified = true
             _tabFinishedEvents.tryEmit(
@@ -480,24 +485,6 @@ class RemoteTerminalSessionManager @Inject constructor(
                 }
                 delay(EXIT_MARKER_POLL_MS)
             }
-        }
-    }
-
-    private fun startKeepaliveService(workspacePath: String? = null) {
-        // 走 companion 包装：裸 startService 在后台会被系统拒并抛 IllegalStateException，
-        // 未捕获会崩在 SSH 回调/监控协程里。
-        TerminalKeepaliveService.startSession(appContext, workspacePath?.takeIf { it.isNotBlank() })
-        FileLogger.i(TAG, "后台保活 Service 已启动（workspace=$workspacePath）")
-    }
-
-    private fun stopKeepaliveService(workspacePath: String? = null) {
-        TerminalKeepaliveService.stopSession(appContext, workspacePath?.takeIf { it.isNotBlank() })
-        FileLogger.i(TAG, "后台保活 Service 已停止")
-    }
-
-    private fun maybeStopKeepalive(closingTab: TerminalTab) {
-        if (closingTab.isBackground && _tabs.value.none { it.isBackground && it.runState is RunState.Running }) {
-            stopKeepaliveService()
         }
     }
 

@@ -104,10 +104,7 @@ fun ImageGalleryViewer(
     val view = LocalView.current
     val scope = rememberCoroutineScope()
 
-    // Hide system bars on entry, restore on exit. Same pattern as the
-    // single-image FullscreenImageViewer — see its comment block (T169)
-    // for why we don't touch decorFitsSystemWindows on the activity
-    // window.
+    // Activity 已启用边到边显示，退出图库时切换 decorFitsSystemWindows 会破坏原有布局。
     //
     // [T-android-preview-statusbar-leak] This captures the previous
     // isAppearanceLight* values, which is safe HERE only because the effect is
@@ -385,11 +382,6 @@ private fun GalleryPage(
     }
 }
 
-/**
- * Same shape as the FullscreenImageViewer.findDialogWindow walker —
- * duplicated here (private in the other file) to avoid making it a
- * public utility before we know which other components need it.
- */
 private fun findDialogWindowForGallery(root: android.view.ViewGroup): android.view.Window? {
     var p: android.view.ViewParent? = root.parent
     while (p != null) {

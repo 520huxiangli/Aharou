@@ -141,7 +141,7 @@ class TerminalSessionManager @Inject constructor(
         val shellCommand = buildInteractiveCommand(profile)
         FileLogger.i(TAG, "交互 shell 命令（$id）：$shellCommand")
         val (session, client) = try {
-            buildSession(shellCommand, workspace)
+            buildSession(shellCommand, workspace, profile)
         } catch (e: Exception) {
             FileLogger.e(TAG, "创建交互终端会话失败（$id）", e)
             containerEngine.logContainerDiagnostics("创建交互终端会话失败")
@@ -221,7 +221,7 @@ class TerminalSessionManager @Inject constructor(
         val afterCommand = if (notify) "; exit \$ec" else "; exec ${containerEngine.defaultShellFor(profile)}"
         val shellCommand = "cd ~/workspace 2>/dev/null; export ENV=/etc/profile; " +
             "$command; ec=\$?; echo \"[command exited: \$ec]\"$afterCommand"
-        val (session, client) = buildSession(shellCommand, workspace)
+        val (session, client) = buildSession(shellCommand, workspace, profile)
         addTab(
             TerminalTab(
                 id = id,
@@ -245,7 +245,6 @@ class TerminalSessionManager @Inject constructor(
 
         if (notify) monitorBackgroundExit(id)
 
-        startKeepaliveService(tab(id)?.workspacePath)
         FileLogger.i(TAG, "后台命令标签 $id: $command")
         return id
     }
@@ -256,10 +255,10 @@ class TerminalSessionManager @Inject constructor(
     override suspend fun startPluginCommand(command: String, title: String?, pluginId: String): String {
         val id = nextId()
         val workspace = resolveWorkspace(null)
-        ensureContainer(workspace)
+        val profile = ensureContainer(workspace)
         val shellCommand = "cd ~/workspace 2>/dev/null; export ENV=/etc/profile; " +
             "$command; ec=\$?; echo \"[command exited: \$ec]\"; exit \$ec"
-        val (session, client) = buildSession(shellCommand, workspace)
+        val (session, client) = buildSession(shellCommand, workspace, profile)
         addTab(
             TerminalTab(
                 id = id,
@@ -276,7 +275,6 @@ class TerminalSessionManager @Inject constructor(
             )
         )
         monitorBackgroundExit(id)
-        startKeepaliveService(workspace)
         FileLogger.i(TAG, "插件命令标签 $id（$pluginId）: $command")
         return id
     }
@@ -395,7 +393,7 @@ class TerminalSessionManager @Inject constructor(
         }
         bumpRevision()
 
-        if (tab.isBackground) maybeStopKeepalive(tab)
+        tab.releaseKeepalive(appContext)
         FileLogger.i(TAG, "关闭终端标签 $id")
         return true
     }
@@ -494,7 +492,7 @@ class TerminalSessionManager @Inject constructor(
                         closeOutput(tabId)
                         bumpRevision()
                         FileLogger.i(TAG, "兜底：标签 $tabId 检测到退出标记，强制收尾 exit=$exitCode")
-                        if (current.isBackground) maybeStopKeepalive(current)
+                        current.releaseKeepalive(appContext)
                         if (current.notifyOnExit && !current.finishedNotified) {
                             current.finishedNotified = true
                             _tabFinishedEvents.tryEmit(
@@ -514,6 +512,7 @@ class TerminalSessionManager @Inject constructor(
     }
 
     private fun addTab(tab: TerminalTab) {
+        tab.registerKeepalive(appContext)
         _tabs.value = _tabs.value + tab
         attachOutput(tab)
         bumpRevision()
@@ -554,8 +553,12 @@ class TerminalSessionManager @Inject constructor(
     private fun resolveWorkspace(workspacePath: String?): String =
         workspacePath?.takeIf { it.isNotBlank() } ?: workspaceRepository.currentPath()
 
-    private fun buildSession(shellCommand: String, workspace: String): Pair<TerminalSession, AppTerminalSessionClient> {
-        val invocation = containerEngine.buildProotInvocation(shellCommand, workspace)
+    private fun buildSession(
+        shellCommand: String,
+        workspace: String,
+        profile: ContainerProfile
+    ): Pair<TerminalSession, AppTerminalSessionClient> {
+        val invocation = containerEngine.buildProotInvocation(shellCommand, workspace, profile)
         FileLogger.i(
             TAG,
             "PTY 启动：workspace=$workspace 可执行=${invocation.executable}" +
@@ -574,7 +577,7 @@ class TerminalSessionManager @Inject constructor(
                     closeOutput(target.id)
                     bumpRevision()
                     FileLogger.i(TAG, "终端标签 ${target.id} 会话结束 exit=${finished.exitStatus}")
-                    if (target.isBackground) maybeStopKeepalive(target)
+                    target.releaseKeepalive(appContext)
                     if (target.notifyOnExit && !target.finishedNotified) {
                         target.finishedNotified = true
                         _tabFinishedEvents.tryEmit(
@@ -603,23 +606,5 @@ class TerminalSessionManager @Inject constructor(
         }
         FileLogger.i(TAG, "PTY 会话已创建：pid=$pid 运行中=${session.isRunning}")
         return session to client
-    }
-
-    private fun startKeepaliveService(workspacePath: String?) {
-        // 走 companion 的包装：裸 startService 在后台会被系统拒（Android 8+ 后台启动限制）并抛
-        // IllegalStateException，未被捕获会直接崩在通知回调/监控协程里。
-        TerminalKeepaliveService.startSession(appContext, workspacePath?.takeIf { it.isNotBlank() })
-        FileLogger.i(TAG, "后台保活 Service 已启动（workspace=$workspacePath）")
-    }
-
-    private fun stopKeepaliveService(workspacePath: String? = null) {
-        TerminalKeepaliveService.stopSession(appContext, workspacePath?.takeIf { it.isNotBlank() })
-        FileLogger.i(TAG, "后台保活 Service 已停止")
-    }
-
-    private fun maybeStopKeepalive(closingTab: TerminalTab) {
-        if (closingTab.isBackground && _tabs.value.none { it.isBackground && it.runState is RunState.Running }) {
-            stopKeepaliveService()
-        }
     }
 }

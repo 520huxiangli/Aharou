@@ -191,6 +191,7 @@ class ExecuteCommandTool @Inject constructor(
                     command = command,
                     title = command.take(40),
                     notify = true,
+                    sourceSessionId = context.sessionId,
                     workspacePath = context.projectRoot
                 )
             }

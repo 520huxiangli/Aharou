@@ -43,6 +43,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -104,7 +105,28 @@ fun GitScreen(
     /** CI 失败时把失败摘要交给当前会话的 AI；为 null（未接线）时不显示「让 AI 分析」入口。 */
     onAnalyzeWithAi: ((String) -> Unit)? = null
 ) {
-    val state by viewModel.state.collectAsStateWithLifecycle()
+    val state = viewModel.state.collectAsStateWithLifecycle().value
+    key(state.target) {
+        GitScreenContent(viewModel, state, onNavigateToCredentials, onNavigateBack, onOpenFile, embedded, onAnalyzeWithAi)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun GitScreenContent(
+    viewModel: GitViewModel,
+    state: GitViewModel.GitUiState,
+    onNavigateToCredentials: () -> Unit,
+    onNavigateBack: () -> Unit,
+    onOpenFile: ((String) -> Unit)?,
+    embedded: Boolean,
+    onAnalyzeWithAi: ((String) -> Unit)?,
+) {
+    // 旧窗口销毁前仍可能收到点击，不能把它重新解释为新仓的操作。
+    val target = state.target
+    fun onRepo(action: GitViewModel.() -> Unit) {
+        if (viewModel.isCurrent(target)) viewModel.action()
+    }
     val prViewModel: PullRequestViewModel = hiltViewModel()
     val prState by prViewModel.state.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -254,8 +276,8 @@ fun GitScreen(
                     cloneProgress = state.cloneProgress,
                     cloneProgressLabel = state.cloneProgress?.let(viewModel::formatCloneProgress),
                     isExternalWorkspace = state.isExternalWorkspace,
-                    onInit = viewModel::initRepo,
-                    onClone = viewModel::cloneRepo,
+                    onInit = { onRepo { initRepo() } },
+                    onClone = { name, url, full -> onRepo { cloneRepo(name, url, full) } },
                     onPickExisting = viewModel::showRepoPicker
                 )
                 else -> HorizontalPager(
@@ -273,37 +295,37 @@ fun GitScreen(
                             untrackedDirFiles = state.untrackedDirFiles,
                             untrackedDirLoading = state.untrackedDirLoading,
                             listState = statusListState,
-                            onStage = viewModel::stage,
-                            onUnstage = viewModel::unstage,
-                            onStageAll = viewModel::stageAll,
-                            onUnstageAll = viewModel::unstageAll,
+                            onStage = { path -> onRepo { stage(path) } },
+                            onUnstage = { path -> onRepo { unstage(path) } },
+                            onStageAll = { onRepo { stageAll() } },
+                            onUnstageAll = { onRepo { unstageAll() } },
                             onCommit = { showCommitDialog = true },
                             onPull = {
-                                if (state.status?.hasChanges == true) showPullConfirm = true else viewModel.pull()
+                                if (state.status?.hasChanges == true) showPullConfirm = true else onRepo { pull() }
                             },
-                            onPush = { viewModel.push(onPromptRenameMaster = { showMasterRenameConfirm = true }) },
-                            onFileDiff = viewModel::loadWorktreeDiff,
-                            onStagedFileDiff = viewModel::loadStagedDiff,
-                            onUntrackedDiff = viewModel::loadUntrackedDiff,
-                            onRevert = viewModel::revertFile,
-                            onRevertAll = viewModel::revertAllUnstaged,
-                            onDeleteUntracked = viewModel::deleteUntracked,
-                            onToggleUntrackedDir = viewModel::toggleUntrackedDir,
+                            onPush = { onRepo { push { showMasterRenameConfirm = true } } },
+                            onFileDiff = { path -> onRepo { loadWorktreeDiff(path) } },
+                            onStagedFileDiff = { path -> onRepo { loadStagedDiff(path) } },
+                            onUntrackedDiff = { path -> onRepo { loadUntrackedDiff(path) } },
+                            onRevert = { path, staged -> onRepo { revertFile(path, staged) } },
+                            onRevertAll = { onRepo { revertAllUnstaged() } },
+                            onDeleteUntracked = { path -> onRepo { deleteUntracked(path) } },
+                            onToggleUntrackedDir = { path -> onRepo { toggleUntrackedDir(path) } },
                             onCopyPath = { path ->
                                 scope.launch {
                                     clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("git-path", path)))
                                     snackbarHostState.showSnackbar(context.getString(R.string.git_toast_path_copied))
                                 }
                             },
-                            onStashSave = viewModel::stashSave,
-                            onStashPop = viewModel::stashPop,
-                            onStashApply = viewModel::stashApply,
-                            onStashDrop = viewModel::stashDrop,
-                            onStashClear = viewModel::stashClear,
-                            onAbortMerge = viewModel::abortMerge,
-                            onUseOurs = viewModel::useOurs,
-                            onUseTheirs = viewModel::useTheirs,
-                            onAddToGitignore = viewModel::addToGitignore,
+                            onStashSave = { message, include -> onRepo { stashSave(message, include) } },
+                            onStashPop = { index -> onRepo { stashPop(index) } },
+                            onStashApply = { index -> onRepo { stashApply(index) } },
+                            onStashDrop = { index -> onRepo { stashDrop(index) } },
+                            onStashClear = { onRepo { stashClear() } },
+                            onAbortMerge = { onRepo { abortMerge() } },
+                            onUseOurs = { path -> onRepo { useOurs(path) } },
+                            onUseTheirs = { path -> onRepo { useTheirs(path) } },
+                            onAddToGitignore = { pattern -> onRepo { addToGitignore(pattern) } },
                             onNavigateToCredentials = onNavigateToCredentials
                         )
                         GitTab.BRANCHES -> BranchesTab(
@@ -313,15 +335,15 @@ fun GitScreen(
                             branchesLoaded = state.branchesLoaded,
                             checkoutLoading = state.checkoutLoading,
                             listState = branchesListState,
-                            onLoadBranches = viewModel::loadBranches,
-                            onCheckout = viewModel::checkoutBranch,
-                            onCreateBranch = viewModel::createBranch,
-                            onDeleteBranch = viewModel::deleteBranch,
-                            onDeleteRemoteBranch = viewModel::deleteRemoteBranch,
-                            onRenameBranch = viewModel::renameBranch,
-                            onMergeBranch = viewModel::mergeBranch,
-                            onCreateTag = viewModel::createTag,
-                            onDeleteTag = viewModel::deleteTag
+                            onLoadBranches = { onRepo { loadBranches() } },
+                            onCheckout = { ref, remote -> onRepo { checkoutBranch(ref, remote) } },
+                            onCreateBranch = { name, start, checkout -> onRepo { createBranch(name, start, checkout) } },
+                            onDeleteBranch = { name -> onRepo { deleteBranch(name) } },
+                            onDeleteRemoteBranch = { ref -> onRepo { deleteRemoteBranch(ref) } },
+                            onRenameBranch = { old, new -> onRepo { renameBranch(old, new) } },
+                            onMergeBranch = { name, noFf -> onRepo { mergeBranch(name, noFf) } },
+                            onCreateTag = { name -> onRepo { createTag(name) } },
+                            onDeleteTag = { name -> onRepo { deleteTag(name) } }
                         )
                         GitTab.LOG -> LogTab(
                             graph = state.graph,
@@ -332,14 +354,14 @@ fun GitScreen(
                             unshallowing = state.unshallowing,
                             listState = logListState,
                             detailHash = state.commitDetailHash,
-                            onOpenCommit = viewModel::openCommitDetail,
-                            onCloseCommit = viewModel::closeCommitDetail,
-                            onFileDiff = viewModel::loadCommitFileDiff,
-                            onLoadMore = viewModel::loadMoreCommits,
-                            onUnshallow = viewModel::unshallowRepo,
-                            onCreateBranchAtCommit = { name, hash -> viewModel.createBranch(name, hash, false) },
-                            onCreateTagAtCommit = { name, hash -> viewModel.createTag(name, hash) },
-                            onResetToCommit = { hash, mode -> viewModel.resetToCommit(hash, mode) }
+                            onOpenCommit = { hash -> onRepo { openCommitDetail(hash) } },
+                            onCloseCommit = { onRepo { closeCommitDetail() } },
+                            onFileDiff = { hash, path -> onRepo { loadCommitFileDiff(hash, path) } },
+                            onLoadMore = { onRepo { loadMoreCommits() } },
+                            onUnshallow = { onRepo { unshallowRepo() } },
+                            onCreateBranchAtCommit = { name, hash -> onRepo { createBranch(name, hash, false) } },
+                            onCreateTagAtCommit = { name, hash -> onRepo { createTag(name, hash) } },
+                            onResetToCommit = { hash, mode -> onRepo { resetToCommit(hash, mode) } }
                         )
                     }
                 }
@@ -370,7 +392,7 @@ fun GitScreen(
             subdirs = state.subdirs,
             repos = state.repos,
             currentRepo = state.currentRepo,
-            onSelect = viewModel::switchRepo,
+            onSelect = { path -> onRepo { switchRepo(path) } },
             onDismiss = viewModel::hideRepoPicker
         )
     }
@@ -383,7 +405,7 @@ fun GitScreen(
             confirmButton = {
                 TextButton(onClick = {
                     showPullConfirm = false
-                    viewModel.pull()
+                    onRepo { pull() }
                 }) { Text(stringResource(R.string.git_pull_continue)) }
             },
             dismissButton = {
@@ -402,7 +424,7 @@ fun GitScreen(
             confirmButton = {
                 TextButton(onClick = {
                     showMasterRenameConfirm = false
-                    viewModel.pushRenameMasterToMain()
+                    onRepo { pushRenameMasterToMain() }
                 }) { Text(stringResource(R.string.git_push_rename_to_main)) }
             },
             dismissButton = {
@@ -412,7 +434,7 @@ fun GitScreen(
                     }
                     TextButton(onClick = {
                         showMasterRenameConfirm = false
-                        viewModel.pushDirectly()
+                        onRepo { pushDirectly() }
                     }) { Text(stringResource(R.string.git_push_keep_master)) }
                 }
             }
@@ -424,15 +446,18 @@ fun GitScreen(
         CommitDialog(
             isGenerating = state.generatingCommitMessage,
             preCheck = preCheck,
-            onRunChecks = viewModel::runPreCommitChecks,
+            onRunChecks = { onRepo { runPreCommitChecks() } },
             onDismiss = {
                 showCommitDialog = false
-                viewModel.clearPreCheck()
+                onRepo { clearPreCheck() }
             },
-            onGenerateAiMessage = viewModel::generateCommitMessage,
+            onGenerateAiMessage = { receive -> onRepo { generateCommitMessage(receive) } },
             onConfirm = { msg, amend ->
                 showCommitDialog = false
-                viewModel.commit(msg, amend)
+                onRepo {
+                    clearPreCheck()
+                    commit(msg, amend)
+                }
             }
         )
     }

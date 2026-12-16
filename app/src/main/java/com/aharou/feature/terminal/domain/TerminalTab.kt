@@ -85,6 +85,17 @@ class TerminalTab(
      */
     @Volatile
     var finishedNotified: Boolean = false
+
+    private val keepaliveHeld = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    // 在发布标签前登记，防止短命令先退出后登记；失败的登记不能扣掉别的标签的计数。
+    internal fun registerKeepalive(context: android.content.Context) {
+        if (isBackground) keepaliveHeld.set(TerminalKeepaliveService.startSession(context, workspacePath))
+    }
+
+    internal fun releaseKeepalive(context: android.content.Context) {
+        if (keepaliveHeld.getAndSet(false)) TerminalKeepaliveService.stopSession(context, workspacePath)
+    }
 }
 
 /**

@@ -766,7 +766,7 @@ private fun escapeHtml(s: String): String =
 /**
  * Save an image file from the rootfs to the user's gallery. Q+ uses
  * MediaStore (scoped storage); pre-Q falls back to public Pictures dir.
- * Mirrors FullscreenImageViewer.saveToGallery so the two save paths stay
+ * Mirrors [saveToGallery] so the two save paths stay
  * consistent — read bytes off the source file (which may be a multi-MB
  * PNG/JPEG) on Dispatchers.IO.
  */

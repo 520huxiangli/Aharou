@@ -19,6 +19,7 @@ import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -27,6 +28,9 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /**
  * 容器镜像的目录、下载与已下载记录。
@@ -79,6 +83,10 @@ class ContainerImageController @Inject constructor(
     /** 当前下载任务句柄，取消下载时 cancel 它（底层 OkHttp call 同步中断）。 */
     private var downloadJob: Job? = null
 
+    // UI 状态只表示最后一次操作，取消收尾和新下载可能重叠。登记从创建临时文件前持续到记录落盘后。
+    private val sweepLock = Mutex()
+    private val activeDownloads = mutableSetOf<String>()
+
     fun ensureStarted() {
         if (started) return
         started = true
@@ -123,33 +131,24 @@ class ContainerImageController @Inject constructor(
 
     /**
      * 清掉下载目录里的半成品：进程被杀时下到一半的文件不在已下载记录里，用户在界面上看不到也删不掉，
-     * 会一直占着几百 MB。只删本类自己命名的 `download_*` 文件，且排除记录与容器引用（手动导入的
-     * 镜像副本也在同目录），免得误删真正在用的 rootfs。
+     * 会一直占着几百 MB。只删本类命名的镜像及对应的隐藏临时文件，同目录还有手动导入的镜像副本。
      */
     private fun sweepOrphanDownloads() {
-        scope.launch {
+        scope.launch(Dispatchers.IO) {
             runCatching {
-                val records = containerSettings.downloadedImagesFlow.first()
-                val profiles = containerSettings.customProfilesFlow.first()
-                val keep = buildSet {
-                    records.forEach { localPath(it.fileUri)?.let { p -> add(p) } }
-                    profiles.forEach { p ->
-                        (p.rootfsSource as? RootfsSource.LocalFile)?.let { localPath(it.uri)?.let { path -> add(path) } }
+                sweepLock.withLock {
+                    val records = containerSettings.downloadedImagesFlow.first()
+                    val profiles = containerSettings.customProfilesFlow.first()
+                    val keep = buildSet {
+                        records.mapNotNullTo(this) { localPath(it.fileUri) }
+                        profiles.mapNotNullTo(this) { (it.rootfsSource as? RootfsSource.LocalFile)?.uri?.let(::localPath) }
+                    }
+                    val dir = File(context.filesDir, "rootfs_images")
+                    val result = sweepImageDownloads(dir, keep, activeDownloads)
+                    if (result.deleted > 0) {
+                        FileLogger.i(TAG, "清理未完成下载 ${result.deleted} 个，释放 ${result.bytes}B")
                     }
                 }
-                val dir = File(context.filesDir, "rootfs_images")
-                val orphans = dir.listFiles().orEmpty().filter { file ->
-                    file.isFile && file.name.startsWith("download_") && file.absolutePath !in keep
-                }
-                if (orphans.isEmpty()) return@runCatching
-                // 正在进行的下载也还没进记录，别把它当垃圾删了
-                if (_download.value is ContainerImageDownloadUiState.Downloading) return@runCatching
-                var freed = 0L
-                orphans.forEach { file ->
-                    freed += file.length()
-                    if (file.delete()) FileLogger.i(TAG, "清理未完成的镜像下载：${file.name}（${file.length()}B）")
-                }
-                FileLogger.i(TAG, "清理未完成下载 ${orphans.size} 个，释放 ${freed / (1024 * 1024)}MB")
             }.onFailure { FileLogger.w(TAG, "清理未完成下载失败", it) }
         }
     }
@@ -201,6 +200,7 @@ class ContainerImageController @Inject constructor(
         }
         val fileName = "download_${entry.id}_${entry.version}_${System.currentTimeMillis()}.$suffix"
         downloadJob = scope.launch {
+            if (!sweepLock.withLock { activeDownloads.add(fileName) }) return@launch
             _download.value =
                 ContainerImageDownloadUiState.Downloading(entry.id, entry.name, entry.version, sourceId, 0, 0)
             try {
@@ -226,6 +226,8 @@ class ContainerImageController @Inject constructor(
                     entry.id,
                     e.message ?: context.getString(R.string.container_download_failed, "")
                 )
+            } finally {
+                withContext(NonCancellable) { sweepLock.withLock { activeDownloads.remove(fileName) } }
             }
         }
     }
@@ -331,4 +333,33 @@ class ContainerImageController @Inject constructor(
         /** 旧清单只在官方与自建源校验；新清单的来源专属摘要不受此限制。 */
         val CHECKSUM_SOURCES = setOf("official", "aharou")
     }
+}
+
+private const val IMAGE_NAME = """download_.+_.+_[0-9]+\.(?:tar\.gz|tar\.xz|tgz)"""
+private val imageDownloadName = Regex(IMAGE_NAME)
+private val partialImageName = Regex("""\.($IMAGE_NAME)\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.part""")
+
+internal data class ImageSweepResult(val deleted: Int, val bytes: Long)
+
+internal fun sweepImageDownloads(
+    dir: File,
+    keep: Set<String>,
+    activeDownloads: Set<String>,
+    delete: (File) -> Boolean = File::delete
+): ImageSweepResult {
+    var deleted = 0
+    var bytes = 0L
+    for (file in dir.listFiles().orEmpty()) {
+        val name = file.name
+        val target = if (imageDownloadName.matches(name)) name else {
+            partialImageName.matchEntire(name)?.groupValues?.get(1) ?: continue
+        }
+        if (target in activeDownloads || file.absolutePath in keep || !file.isFile) continue
+        val size = file.length()
+        if (delete(file)) {
+            deleted++
+            bytes += size
+        }
+    }
+    return ImageSweepResult(deleted, bytes)
 }

@@ -847,10 +847,11 @@ class LinuxContainerEngine @Inject constructor(
     fun buildProotInvocation(command: String, projectPath: String?): ProotInvocation =
         buildProotInvocation(command, projectPath, profileResolver.forTerminal(projectPath))
 
+    internal fun buildProotInvocation(command: String, projectPath: String?, profile: ContainerProfile): ProotInvocation =
+        buildProotInvocation(command, projectPath, profile, seccompOverride = null)
+
     private fun buildProotInvocation(
-        command: String,
-        projectPath: String?,
-        profile: ContainerProfile, seccompOverride: Boolean? = null
+        command: String, projectPath: String?, profile: ContainerProfile, seccompOverride: Boolean?
     ): ProotInvocation {
         val argv = buildBaseProotArgv(projectPath, profile)
         if (argv.contains("--")) argv.addAll(listOf(defaultShellFor(profile), "-c", command)) else {

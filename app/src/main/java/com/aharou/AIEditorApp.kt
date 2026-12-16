@@ -538,8 +538,7 @@ class AIEditorApp : Application(), Configuration.Provider {
             remoteSshConnection.connectionState.collect { state ->
                 val connected = state == com.aharou.feature.agent.domain.container.ConnectionState.CONNECTED
                 if (connected && !held) {
-                    TerminalKeepaliveService.startSession(this@AIEditorApp)
-                    held = true
+                    held = TerminalKeepaliveService.startSession(this@AIEditorApp)
                 } else if (!connected && held) {
                     TerminalKeepaliveService.stopSession(this@AIEditorApp)
                     held = false

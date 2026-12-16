@@ -34,7 +34,8 @@ class PreCommitCheckController @Inject constructor(
     /** 跑一次检查；调用方负责提供协程作用域（ViewModel 用 viewModelScope）。 */
     suspend fun run() {
         if (_state.value.running) return
-        _state.value = State(running = true)
+        val pending = State(running = true)
+        _state.value = pending
         val result = runCatching { repository.runPreCommitChecks() }.getOrElse { error ->
             com.aharou.feature.git.domain.PreCommitChecker.Result(
                 output = error.message.orEmpty(),
@@ -42,6 +43,7 @@ class PreCommitCheckController @Inject constructor(
                 noScript = false,
             )
         }
+        if (_state.value !== pending) return
         val head = when {
             result.noScript -> context.getString(R.string.git_precheck_none)
             result.passed -> context.getString(R.string.git_precheck_pass)

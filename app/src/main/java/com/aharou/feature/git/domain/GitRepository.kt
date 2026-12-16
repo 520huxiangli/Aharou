@@ -14,7 +14,9 @@ import com.aharou.feature.git.domain.model.GitStash
 import com.aharou.feature.git.domain.model.GitStatus
 import com.aharou.feature.git.domain.model.GitTag
 import com.aharou.feature.workspace.data.repository.WorkspaceRepository
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
@@ -74,8 +76,11 @@ class GitRepository @Inject constructor(
      * 选中路径不在当前工作区下（用户切了工作区、本类又是单例，旧选择会残留）时不认它，
      * 回到工作区根，避免命令被发到另一个工作区的仓库里。
      */
-    private fun repoCwd(): String {
+    private suspend fun repoCwd(): String {
+        coroutineContext.ensureActive()
         val root = workspaceRepository.currentPath()
+        // 页面操作绑定原仓；只有未绑定目标的其他调用方沿用默认选仓逻辑。
+        coroutineContext[GitOperationTarget]?.let { return it.directory(root) }
         val selected = currentRepoPath ?: return root
         val rootPrefix = root.trimEnd('/')
         return if (selected == rootPrefix || selected.startsWith("$rootPrefix/")) selected else root
@@ -93,8 +98,8 @@ class GitRepository @Inject constructor(
      * 扫描工作区根的一层直接子目录，返回「绝对路径 → 自身是否仓库根」。
      * 实现在 [GitRepoDiscovery]：远程模式下不能用本地 File 列目录，得走 engine 在容器/远端里扫。
      */
-    private suspend fun scanDirectSubdirs(): List<Pair<String, Boolean>> =
-        GitRepoDiscovery.scan(engine, workspaceRepository.currentPath())
+    private suspend fun scanDirectSubdirs(root: String = workspaceRoot()): List<Pair<String, Boolean>> =
+        GitRepoDiscovery.scan(engine, root)
 
     /**
      * 发现工作区里的 git 仓库：工作区根 + 一层直接子目录，根优先、子目录按名称排序。
@@ -105,7 +110,7 @@ class GitRepository @Inject constructor(
         val root = workspaceRepository.currentPath()
         val repos = mutableListOf<String>()
         if (isGitRepo(root)) repos.add(root)
-        repos += scanDirectSubdirs().filter { (_, isRepo) -> isRepo }.map { (path, _) -> path }
+        repos += scanDirectSubdirs(root).filter { (_, isRepo) -> isRepo }.map { (path, _) -> path }
         return repos
     }
 
@@ -244,11 +249,11 @@ class GitRepository @Inject constructor(
         gitCheckedWithTimeout(CommandEngine.MAX_TIMEOUT_MS, "fetch", "--unshallow")
 
     /** 是否已配置至少一个远程仓库（`git remote` 输出非空）。拉取/推送前据此门控。 */
-    suspend fun hasRemote(): Boolean = git("remote").trim().isNotEmpty()
+    suspend fun hasRemote(): Boolean = gitChecked("remote").lineSequence().any { it.isNotBlank() && it.none(Char::isWhitespace) }
 
     /** `git status` 聚合视图。 */
     suspend fun status(): GitStatus {
-        val raw = git("status", "--porcelain=v1", "-b")
+        val raw = gitChecked("status", "--porcelain=v1", "-b")
         val lines = raw.split('\n').map { it.removeSuffix("\r") }
 
         var branch = "(unknown)"
@@ -284,12 +289,11 @@ class GitRepository @Inject constructor(
                 }
                 continue
             }
-            if (line.length < 3) continue
+            if (line.length < 4 || line[2] != ' ') continue
             val x = line[0]
             val y = line[1]
-            val rawPath = line.substring(3)
-            // 重命名形如 "old -> new"，展示新路径。
-            val path = unquoteGitPath(rawPath.substringAfter(" -> ").trim())
+            if (x !in " MADRCUT?" || y !in " MADRCUT?") continue
+            val path = gitStatusPath(x, y, line.substring(3))
 
             if (x == '?' && y == '?') {
                 untracked.add(path)
@@ -566,20 +570,24 @@ class GitRepository @Inject constructor(
      */
     suspend fun pull(): String = gitChecked("pull")
 
-    /**
-     * 推送：有上游则 `git push`；当前分支无上游时自动 `git push --set-upstream <remote> <branch>` 首推建关联，
-     * 仿 Win/Mac git 客户端「首次推送自动建上游」体验，避免用户撞到 `fatal: has no upstream branch` 原始报错。
-     * remote 取 `git remote` 首个（多 remote 默认第一；无 remote 已被上层 hasRemote 门控挡掉）；
-     * 分支取 `git rev-parse --abbrev-ref HEAD`。凭据仍由容器 credential.helper 链兜底注入。
-     */
     suspend fun push(): String {
-        if (upstreamRef() != null) return gitChecked("push")
-        val remote = git("remote").split('\n').firstOrNull { it.removeSuffix("\r").isNotBlank() }?.removeSuffix("\r")?.trim()
-            ?: throw GitCommandFailureException("未配置远程仓库")
-        val branch = git("rev-parse", "--abbrev-ref", "HEAD").removeSuffix("\r").trim()
-            .takeIf { it.isNotBlank() && it != "HEAD" }
-            ?: throw GitCommandFailureException("无法确定当前分支（处于 detached HEAD）")
-        return gitChecked("push", "--set-upstream", remote, branch)
+        val branch = firstPushBranch() ?: return gitChecked("push")
+        val remote = configuredRemote("branch.$branch.pushRemote") ?: configuredRemote("remote.pushDefault")
+            ?: configuredRemote("branch.$branch.remote") ?: gitChecked("remote").lineSequence()
+                .map { it.trim() }.filter { it.isNotEmpty() && it.none(Char::isWhitespace) }.toList()
+                .let { if ("origin" in it) "origin" else it.singleOrNull() }
+        // 多个远端都不是默认目标时交给 Git 自己裁决，不能按字母顺序猜一个。
+        return if (remote == null) gitChecked("push", "--set-upstream")
+        else gitChecked("push", "--set-upstream", "--", remote, branch)
+    }
+
+    private suspend fun configuredRemote(key: String): String? {
+        val cmd = buildGitCommand(arrayOf("config", "--get", key))
+        val result = engine.runCommandSyncUnbounded(cmd, repoCwd())
+        if (result.outputTruncated) throw GitOutputTooLargeException()
+        if (result.exitCode == 1) return null
+        if (result.exitCode != 0) throw GitCommandFailureException(result.output)
+        return result.output.lineSequence().first().trim().ifEmpty { null }
     }
 
     /** 空仓库时 `git log` 的 fatal 文案（这几种属于「还没有提交」，不是读失败）。 */
@@ -590,30 +598,15 @@ class GitRepository @Inject constructor(
             lower.contains("unknown revision")
     }
 
-    /**
-     * 当前分支的 upstream 引用；没有建立跟踪关系时返回 null。
-     *
-     * [git] 把 stderr 折进返回文本，「没有 upstream」与「命令真的失败」都长成 `fatal:`。
-     * 只看前缀会把仓库异常（不是仓库、SSH 断开）误判成「没有 upstream」，随后 [push] 会
-     * 带 `--set-upstream` 重写跟踪关系——推错分支比报错更难发现，所以这里让真失败抛出来。
-     */
-    private suspend fun upstreamRef(): String? {
-        val raw = git("rev-parse", "--abbrev-ref", "@{upstream}").trim()
-        if (raw.isBlank() || raw == "HEAD") return null
-        if (!raw.startsWith("fatal")) return raw
-        if (raw.contains("no upstream configured", ignoreCase = true)) return null
-        throw GitCommandFailureException(raw.lineSequence().first())
+    // 用同一份机器输出判断当前分支和上游，不依赖 Git 本地化后的 fatal 文案。
+    private suspend fun firstPushBranch(): String? {
+        val refs = gitChecked("for-each-ref", "--format=%(HEAD)%(refname)%09%(upstream)", "refs/heads")
+        val head = refs.lineSequence().firstOrNull { it.startsWith("*refs/heads/") } ?: return null
+        if ('\t' !in head || head.substringAfter('\t').isNotEmpty()) return null
+        return head.substringBefore('\t').removePrefix("*refs/heads/").ifEmpty { null }
     }
 
-    /**
-     * 当前是否为 master 分支的首次推送（即当前分支为 master 且尚未建立 upstream 跟踪关系）。
-     * 供 UI 弹窗询问用户是否重命名为现代通用的 main 分支。
-     */
-    suspend fun isFirstPushOfMaster(): Boolean {
-        if (upstreamRef() != null) return false
-        val branch = git("rev-parse", "--abbrev-ref", "HEAD").removeSuffix("\r").trim()
-        return branch == "master"
-    }
+    suspend fun isFirstPushOfMaster(): Boolean = firstPushBranch() == "master"
 
     /** 将当前 master 分支重命名为 main 并执行首次推送。 */
     suspend fun renameMasterToMainAndPush(): String {
