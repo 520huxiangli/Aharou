@@ -54,8 +54,9 @@ internal class OfflineAsrEngine @Inject constructor() {
         }
 
     /** 预热：提前加载识别器（首次要 1~2 秒），避免卡在提交那一刻。 */
-    suspend fun warmUp(modelDir: File) = withContext(Dispatchers.Default) {
+    suspend fun warmUp(modelDir: File): Unit = withContext(Dispatchers.Default) {
         ensureLoaded(modelDir)
+        Unit
     }
 
     private fun ensureLoaded(modelDir: File): OfflineRecognizer? {

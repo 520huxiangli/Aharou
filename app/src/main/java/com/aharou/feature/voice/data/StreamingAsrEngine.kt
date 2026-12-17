@@ -42,8 +42,9 @@ internal class StreamingAsrEngine @Inject constructor() {
      * 首次加载要 4 秒多（带 161MB 模型），如果等到唤醒词命中才开始加载，
      * 这几秒里录音还没开，用户接着说的指令会被整段丢掉（实测空窗 4.2s）。
      */
-    suspend fun warmUp(modelDir: File) = withContext(Dispatchers.Default) {
+    suspend fun warmUp(modelDir: File): Unit = withContext(Dispatchers.Default) {
         ensureLoaded(modelDir)
+        Unit
     }
 
     /**

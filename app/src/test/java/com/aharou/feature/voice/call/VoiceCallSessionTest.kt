@@ -14,9 +14,11 @@ import com.aharou.feature.voice.data.WakeWordEngine
 import com.aharou.feature.voice.domain.VoiceModelManager
 import com.aharou.feature.voice.playback.PlaybackSession
 import com.aharou.feature.voice.playback.SpeechPlayback
+import io.mockk.Runs
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
+import io.mockk.just
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
@@ -67,8 +69,8 @@ class VoiceCallSessionTest {
         every { models.modelDir(any()) } returns File("models")
         coEvery { models.ensureModel(any(), any(), any()) } returns File("models")
         val offline = mockk<OfflineAsrEngine>()
-        coEvery { offline.warmUp(any()) } returns null
-        coEvery { engine.warmUp(any()) } returns null
+        coEvery { offline.warmUp(any()) } just Runs
+        coEvery { engine.warmUp(any()) } just Runs
         coEvery { engine.startSession(any(), any()) } returns asr
         coEvery { wakeEngine.startSession(any(), any(), any()) } returns wake
         val cloud = mockk<CloudSttClient>()
