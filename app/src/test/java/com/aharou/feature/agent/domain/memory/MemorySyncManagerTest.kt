@@ -49,9 +49,21 @@ class MemorySyncManagerTest {
     private fun sync(root: File = local, respond: (String) -> CommandResult? = { null }): MemorySyncOutcome {
         val engine = mockk<CommandEngine>()
         coEvery { engine.runCommandSyncWithExit(any(), null, any()) } answers {
-            val command = firstArg<String>().substringAfter(" && ")
+            val full = firstArg<String>().substringAfter(" && ")
+            val redirect = " > '/root/.aharou/"
+            val command = full.substringBeforeLast(redirect)
             commands += command
-            respond(command) ?: CommandResult("", 0)
+            val result = respond(command) ?: CommandResult("", 0)
+            if (full == command) {
+                result
+            } else {
+                val name = full.substringAfterLast(redirect).removeSuffix("'")
+                assertTrue(name.startsWith(".memory-git-") && '/' !in name)
+                val data = File(temporary.root, name)
+                assertTrue(data.isFile)
+                data.writeText(result.output)
+                result.copy(output = "[本次执行排队 3000ms]\n")
+            }
         }
         val store = mockk<AharouMemoryStore> { every { dir } returns root }
         val workspaceRepository = mockk<WorkspaceRepository> {
@@ -59,7 +71,9 @@ class MemorySyncManagerTest {
         }
         val installer = mockk<ContainerInstaller> { every { aharouDir } returns temporary.root }
         val manager = MemorySyncManager(engine, settings, store, workspaceRepository, installer, unusedModeHolder = null)
-        return runBlocking { manager.sync() }
+        val outcome = runBlocking { manager.sync() }
+        assertFalse(temporary.root.listFiles()!!.any { it.name.startsWith(".memory-git-") })
+        return outcome
     }
 
     private fun assertFailed(outcome: MemorySyncOutcome) {
@@ -189,6 +203,127 @@ class MemorySyncManagerTest {
         assertEquals(listOf("global/note.md"), result.collectedFiles)
         assertEquals("mine", File(repo, "note.md").readText())
         assertFalse(commands.any { it.startsWith("git ls-remote") })
+    }
+
+    @Test
+    fun malformedRemoteHeadDoesNotBecomeAnEmptyRemote() {
+        val result = sync { command ->
+            if (command.startsWith("git ls-remote")) CommandResult("partial", 0) else null
+        }
+        assertFailed(result)
+        assertFalse(commands.any { it.startsWith("git fetch") })
+    }
+
+    @Test
+    fun remoteTreeKeepsLastRecordAfterLongListing() {
+        File(local, "note.md").writeText("mine")
+        File(repo, "last.md").writeText("old")
+        val listing = (1..5_000).joinToString("") { "projects/demo/entry-$it.md\u0000" } + "global/last.md\u0000"
+        val result = sync { command ->
+            when {
+                command.startsWith("git ls-remote") -> CommandResult("remote123\trefs/heads/main", 0)
+                command.contains("ls-tree") -> CommandResult(listing, 0)
+                else -> null
+            }
+        }
+        assertTrue(result.message, result.success)
+        assertTrue(commands.any { it.startsWith("git ls-tree -r -z") })
+        assertTrue(result.pendingDeletions.isEmpty())
+    }
+
+    private val remoteStage = "100644 ${"a".repeat(40)} 2\tglobal/note.md\u0000"
+    private val localStage = "100644 ${"b".repeat(40)} 3\tglobal/note.md\u0000"
+
+    private fun conflict(
+        index: CommandResult = CommandResult(remoteStage + localStage, 0),
+        blob: CommandResult = CommandResult("remote", 0),
+        continued: CommandResult = CommandResult("", 0),
+    ): MemorySyncOutcome {
+        File(local, "note.md").writeText("mine")
+        val repoNote = File(repo, "note.md").apply { writeText("mine") }
+        val marker = File(temporary.root, "memory-repo/.git/rebase-merge")
+        val result = sync { command ->
+            when {
+                command.startsWith("git ls-remote") -> CommandResult("remote123\trefs/heads/main", 0)
+                command.contains("ls-tree") -> CommandResult("global/note.md\u0000", 0)
+                command.contains(" rebase ") && command.contains("remote123") -> {
+                    marker.mkdirs()
+                    CommandResult("CONFLICT", 1)
+                }
+                command == "git ls-files --unmerged -z" -> index
+                command == "git cat-file blob ':2:global/note.md'" -> blob
+                command.contains("rebase --continue") -> {
+                    marker.deleteRecursively()
+                    continued
+                }
+                command == "git rebase --abort" -> {
+                    marker.deleteRecursively()
+                    CommandResult("", 0)
+                }
+                command.contains("checkout --theirs") -> {
+                    repoNote.writeText("mine")
+                    CommandResult("", 0)
+                }
+                else -> null
+            }
+        }
+        assertFalse(marker.exists())
+        return result
+    }
+
+    @Test
+    fun conflictKeepsLongLineAndFinalBytesWithoutQueueNotice() {
+        val remoteContent = "远端".repeat(40_000) + "\n最后一行"
+        val result = conflict(blob = CommandResult(remoteContent, 0))
+        assertTrue(result.message, result.success)
+        assertEquals(1, result.conflicts)
+        val archived = File(repo, "archive/remote-note.md").readText()
+        assertTrue(archived.contains("pending: true"))
+        assertEquals(remoteContent, archived.substringAfter("\n---\n"))
+        assertTrue(File(local, "note.md").readText().contains("pending: true"))
+    }
+
+    @Test
+    fun missingRemoteStageSkipsOnlyTheRemoteArchive() {
+        val result = conflict(index = CommandResult(localStage, 0))
+        assertTrue(result.message, result.success)
+        assertFalse(commands.any { it.startsWith("git cat-file") })
+        assertFalse(File(repo, "archive/remote-note.md").exists())
+    }
+
+    @Test
+    fun truncatedIndexStopsBeforeCheckout() {
+        assertFailed(conflict(index = CommandResult(localStage, 0, outputTruncated = true)))
+        assertTrue("git rebase --abort" in commands)
+        assertFalse(commands.any { "checkout --theirs" in it })
+    }
+
+    @Test
+    fun incompleteIndexRecordCannotHideRemoteStage() {
+        assertFailed(conflict(index = CommandResult(localStage + remoteStage.dropLast(1), 0)))
+        assertTrue("git rebase --abort" in commands)
+        assertFalse(commands.any { "checkout --theirs" in it })
+    }
+
+    @Test
+    fun blobTimeoutCannotBeMistakenForRemoteDeletion() {
+        assertFailed(conflict(blob = CommandResult("partial", null)))
+        assertTrue("git rebase --abort" in commands)
+        assertFalse(commands.any { "checkout --theirs" in it })
+        assertEquals("mine", File(local, "note.md").readText())
+        assertFalse(File(repo, "archive/remote-note.md").exists())
+    }
+
+    @Test
+    fun nonzeroBlobExitStopsBeforeCheckout() {
+        assertFailed(conflict(blob = CommandResult("failure", 128)))
+        assertTrue("git rebase --abort" in commands)
+        assertFalse(commands.any { "checkout --theirs" in it })
+    }
+
+    @Test
+    fun failedContinueCannotFallThroughToPush() {
+        assertFailed(conflict(continued = CommandResult("failure", 1)))
     }
 
     @Test

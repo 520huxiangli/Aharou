@@ -8,7 +8,9 @@ import com.aharou.feature.agent.domain.container.ContainerInstaller
 import com.aharou.feature.agent.domain.container.LinuxContainerEngine
 import com.aharou.feature.workspace.data.repository.WorkspaceRepository
 import com.aharou.feature.workspace.domain.model.Workspace
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -155,14 +157,14 @@ class MemorySyncManager private constructor(
         }
     }
 
-    private suspend fun syncLocked(): MemorySyncOutcome {
+    private suspend fun syncLocked(): MemorySyncOutcome = withContext(Dispatchers.IO) {
         val url = settings.repoUrl
-        if (url.isBlank()) return finish(MemorySyncOutcome(false, "还没有填记忆仓库地址"))
+        if (url.isBlank()) return@withContext finish(MemorySyncOutcome(false, "还没有填记忆仓库地址"))
         val branch = settings.branch
         var collectDetail = CollectDetail()
         var distributeDetail = DistributeDetail()
         var conflicts = 0
-        return try {
+        try {
             val repoDir = files.directory(repoDir())
             files.checked(repoDir, GLOBAL_DIR)
             files.checked(repoDir, PROJECTS_DIR)
@@ -179,7 +181,7 @@ class MemorySyncManager private constructor(
             val locallyModified = mutableSetOf<String>()
             collectDetail = collect(repoDir, roots, locallyModified)
             if (collectDetail.failed.isNotEmpty()) {
-                return finish(outcomeOf(false, "记忆收集失败：${collectDetail.failed.first()}", collectDetail, distributeDetail))
+                return@withContext finish(outcomeOf(false, "记忆收集失败：${collectDetail.failed.first()}", collectDetail, distributeDetail))
             }
             val localPaths = collectDetail.hashes.values.flatMapTo(mutableSetOf()) { it.keys }
             val collectedCount = collectDetail.copied.size
@@ -207,7 +209,7 @@ class MemorySyncManager private constructor(
                 } catch (e: Exception) {
                     val failure = "$rel：${e.message ?: e.javaClass.simpleName}"
                     collectDetail = collectDetail.copy(failed = listOf(failure))
-                    return finish(outcomeOf(false, "记忆删除同步失败：$failure", collectDetail, distributeDetail))
+                    return@withContext finish(outcomeOf(false, "记忆删除同步失败：$failure", collectDetail, distributeDetail))
                 }
             }
 
@@ -216,24 +218,23 @@ class MemorySyncManager private constructor(
             addAndCommit()
 
             // 远端分支在不在、有没有新提交，先问一次，别拿「拉不到」当「没有」。
-            val ls = run("git ls-remote --heads origin ${quote("refs/heads/$branch")}")
-            if (ls.exitCode != 0) {
-                val reason = ls.output.trim().takeLast(400).ifBlank { "git 退出码 ${ls.exitCode}" }
-                return finish(outcomeOf(false, "无法访问远端仓库：$reason", collectDetail, distributeDetail))
+            val remoteRef = gitData("git ls-remote --heads origin ${quote("refs/heads/$branch")}", "无法访问远端仓库") { data ->
+                data.bufferedReader().useLines { lines ->
+                    val line = lines.firstOrNull() ?: return@useLines null
+                    val ref = line.substringBefore('\t')
+                    if (ref.isBlank() || line.substringAfter('\t', "") != "refs/heads/$branch") {
+                        throw IOException("远端分支记录不完整")
+                    }
+                    ref
+                }
             }
-            val remoteRef = ls.output.lineSequence()
-                .map { it.trim() }
-                .firstOrNull { it.isNotEmpty() }
-                ?.substringBefore('\t')
-                ?.trim()
-                ?.takeIf { it.isNotEmpty() }
 
             var remotePaths: Set<String> = emptySet()
             if (remoteRef != null) {
                 val fetch = run("git fetch --quiet origin ${quote(branch)}")
                 if (fetch.exitCode != 0) {
                     val reason = fetch.output.trim().takeLast(400).ifBlank { "git 退出码 ${fetch.exitCode}" }
-                    return finish(outcomeOf(false, "拉取远端失败：$reason", collectDetail, distributeDetail))
+                    return@withContext finish(outcomeOf(false, "拉取远端失败：$reason", collectDetail, distributeDetail))
                 }
                 remotePaths = readRemotePaths(remoteRef)
                 // 把本地提交重放到远端最新提交之上：rebase 的三方基正是「上次与远端共享的提交」，
@@ -242,16 +243,17 @@ class MemorySyncManager private constructor(
                     "git -c user.name=$GIT_AUTHOR_NAME -c user.email=$GIT_AUTHOR_EMAIL rebase ${quote(remoteRef)}"
                 )
                 if (rebase.exitCode != 0) {
-                    if (conflictedPaths().isEmpty() && !rebaseInProgress(repoDir)) {
+                    if (!rebaseInProgress(repoDir) || rebase.exitCode == null) {
+                        if (rebaseInProgress(repoDir)) run("git rebase --abort")
                         // 不是冲突能解释的失败（无共同祖先、工作树不干净、网络等）：干净中止并回报。
                         val reason = rebase.output.trim().takeLast(400).ifBlank { "git 退出码 ${rebase.exitCode}" }
-                        return finish(outcomeOf(false, "拉取失败：$reason", collectDetail, distributeDetail))
+                        return@withContext finish(outcomeOf(false, "拉取失败：$reason", collectDetail, distributeDetail))
                     }
                     val resolution = resolveRebaseConflicts(repoDir, locallyModified, collectDetail)
                     conflicts = resolution.conflicts
                     val failure = resolution.failure
                     if (failure != null) {
-                        return finish(outcomeOf(false, failure, collectDetail, distributeDetail, conflicts))
+                        return@withContext finish(outcomeOf(false, failure, collectDetail, distributeDetail, conflicts))
                     }
                 }
             }
@@ -261,13 +263,13 @@ class MemorySyncManager private constructor(
             distributeDetail = distribute(repoDir, locallyModified, collectDetail)
             if (distributeDetail.failed.isNotEmpty()) {
                 val message = "记忆补回失败：${distributeDetail.failed.first()}"
-                return finish(outcomeOf(false, message, collectDetail, distributeDetail, conflicts))
+                return@withContext finish(outcomeOf(false, message, collectDetail, distributeDetail, conflicts))
             }
             val restored = distributeDetail.restored
             val push = run("git push -u origin ${quote(branch)}")
             if (push.exitCode != 0) {
                 val reason = push.output.trim().takeLast(400).ifBlank { "git 退出码 ${push.exitCode}" }
-                return finish(outcomeOf(false, "推送失败：$reason", collectDetail, distributeDetail, conflicts))
+                return@withContext finish(outcomeOf(false, "推送失败：$reason", collectDetail, distributeDetail, conflicts))
             }
             // 删除同步：本机真实删除的条目已在 collect 之后从仓库移除（见 deletedLocally）；
             // 这里只报告「base 有、本机与远端都没了」的条目，那是别的设备的删除，本机不跟随。
@@ -461,24 +463,30 @@ class MemorySyncManager private constructor(
         var conflicts = 0
         var rounds = 0
         while (rebaseInProgress(repoDir) && rounds++ < MAX_REBASE_ROUNDS) {
-            conflictedPaths().forEach { path ->
-                try {
-                    val archived = archiveRemoteVersion(repoDir, path)
-                    val checkout = run("git checkout --theirs -- ${quote(path)}")
+            try {
+                val stages = conflictStages()
+                if (stages.isEmpty()) throw IOException("缺少冲突索引记录")
+                for ((path, sides) in stages) {
+                    if (3 !in sides) throw IOException("缺少本机冲突版本")
+                    val archived = if (2 in sides) archiveRemoteVersion(repoDir, path) else null
+                    val checkout = run("git --literal-pathspecs checkout --theirs -- ${quote(path)}")
                     if (checkout.exitCode != 0) throw IOException("无法保留本机版本")
                     // 必须在 git add 之前打标：待确认标记要跟着这次 rebase 提交一起进仓库。
                     markConflictPending(repoDir, path, archived, collected)
-                    if (run("git add -- ${quote(path)}").exitCode != 0) throw IOException("冲突暂存失败")
-                } catch (e: IOException) {
-                    run("git rebase --abort")
-                    return RebaseResolution(conflicts, "冲突处理失败：$path：${e.message}")
+                    if (run("git --literal-pathspecs add -- ${quote(path)}").exitCode != 0) throw IOException("冲突暂存失败")
+                    locallyModified += path
+                    conflicts++
                 }
-                locallyModified += path
-                conflicts++
+                val next = run(
+                    "GIT_EDITOR=true git -c user.name=$GIT_AUTHOR_NAME -c user.email=$GIT_AUTHOR_EMAIL rebase --continue"
+                )
+                if (next.exitCode == null || (next.exitCode != 0 && !rebaseInProgress(repoDir))) {
+                    throw IOException("继续变基失败")
+                }
+            } catch (e: IOException) {
+                if (rebaseInProgress(repoDir)) run("git rebase --abort")
+                return RebaseResolution(conflicts, "冲突处理失败：${e.message}")
             }
-            run(
-                "GIT_EDITOR=true git -c user.name=$GIT_AUTHOR_NAME -c user.email=$GIT_AUTHOR_EMAIL rebase --continue"
-            )
         }
         if (rebaseInProgress(repoDir)) {
             run("git rebase --abort")
@@ -487,15 +495,7 @@ class MemorySyncManager private constructor(
         return RebaseResolution(conflicts, null)
     }
 
-    /**
-     * 把冲突条目的远端版本写进同目录的 `archive/remote-<名>`（`remote-` 前缀防重名）。
-     *
-     * @return 归档文件的仓库相对路径；没有远端版本时 null。
-     */
-    private suspend fun archiveRemoteVersion(repoDir: File, path: String): String? {
-        val remote = run("git show ${quote(":2:$path")}")
-        if (remote.exitCode != 0) return null
-        if (remote.outputTruncated) throw IOException("远端版本不完整")
+    private suspend fun archiveRemoteVersion(repoDir: File, path: String): String {
         val dir = path.substringBeforeLast('/', "")
         val name = path.substringAfterLast('/')
         val archiveRel = if (dir.isEmpty()) {
@@ -503,7 +503,10 @@ class MemorySyncManager private constructor(
         } else {
             "$dir/$ARCHIVE_DIR/$REMOTE_ARCHIVE_PREFIX$name"
         }
-        files.atomicWrite(files.checked(repoDir, archiveRel), remote.output.toByteArray())
+        gitData("git cat-file blob ${quote(":2:$path")}", "远端版本不完整") { data ->
+            val hash = files.fingerprint(data) ?: throw IOException("远端版本不完整")
+            files.atomicCopy(data, files.checked(repoDir, archiveRel), hash)
+        }
         return archiveRel
     }
 
@@ -574,20 +577,62 @@ class MemorySyncManager private constructor(
         return File(gitDir, "rebase-merge").exists() || File(gitDir, "rebase-apply").exists()
     }
 
-    private suspend fun conflictedPaths(): List<String> {
-        val out = run("git -c core.quotePath=false diff --name-only --diff-filter=U")
-        if (out.exitCode != 0) return emptyList()
-        return out.output.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+    // 索引能区分远端删除和读取失败。路径可含换行，使用 Git 的 NUL 分隔格式。
+    private suspend fun conflictStages(): Map<String, Set<Int>> =
+        gitData("git ls-files --unmerged -z", "读取冲突索引失败") { data ->
+            val result = linkedMapOf<String, MutableSet<Int>>()
+            forEachRecord(data) { record ->
+                val stage = record.substringBefore('\t').substringAfterLast(' ').toIntOrNull()
+                val path = record.substringAfter('\t', "")
+                if (stage == null || stage !in 1..3 || path.isEmpty()) throw IOException("冲突索引不完整")
+                result.getOrPut(path) { mutableSetOf() }.add(stage)
+            }
+            result
+        }
+
+    private suspend fun readRemotePaths(ref: String): Set<String> =
+        gitData("git ls-tree -r -z --name-only ${quote(ref)}", "读取远端记忆目录失败") { data ->
+            val result = mutableSetOf<String>()
+            forEachRecord(data) { path ->
+                if (path.startsWith("$GLOBAL_DIR/") || path.startsWith("$PROJECTS_DIR/")) result.add(path)
+            }
+            result
+        }
+
+    private fun forEachRecord(data: File, accept: (String) -> Unit) {
+        data.bufferedReader().use { input ->
+            val record = StringBuilder()
+            while (true) {
+                val ch = input.read()
+                if (ch == -1) break
+                if (ch != 0) record.append(ch.toChar()) else {
+                    if (record.isEmpty()) throw IOException("Git 路径记录为空")
+                    accept(record.toString())
+                    record.setLength(0)
+                }
+            }
+            if (record.isNotEmpty()) throw IOException("Git 路径记录不完整")
+        }
     }
 
-    /** 远端分支上参与同步的条目（仓库相对路径），供疑似删除判定。 */
-    private suspend fun readRemotePaths(ref: String): Set<String> {
-        val out = run("git -c core.quotePath=false ls-tree -r --name-only ${quote(ref)}")
-        if (out.exitCode != 0 || out.outputTruncated) throw IOException("读取远端记忆目录失败")
-        return out.output.lineSequence()
-            .map { it.trim() }
-            .filter { it.startsWith("$GLOBAL_DIR/") || it.startsWith("$PROJECTS_DIR/") }
-            .toSet()
+    // 命令返回文本会合并 stderr、截断长行并追加排队说明。原始数据单独落到工作树外，避免 git add 收进去。
+    private suspend fun <T> gitData(command: String, failure: String, read: (File) -> T): T {
+        val dir = files.directory(containerInstaller.aharouDir)
+        val data = Files.createTempFile(dir.toPath(), ".memory-git-", ".tmp").toFile()
+        try {
+            val result = run("$command > ${quote("/root/.aharou/${data.name}")}")
+            if (result.exitCode != 0 || result.outputTruncated) {
+                val reason = when {
+                    result.exitCode == null -> "命令超时或未正常结束"
+                    result.outputTruncated -> "命令输出不完整"
+                    else -> "git 退出码 ${result.exitCode}"
+                }
+                throw IOException("$failure：$reason")
+            }
+            return read(files.checked(data))
+        } finally {
+            Files.deleteIfExists(data.toPath())
+        }
     }
 
     /** 参与同步的本地根：仓库前缀 ↔ 本机落盘目录。global 一处、每个可用工作区一处、每个远程 key 一处。 */
@@ -719,12 +764,9 @@ class MemorySyncManager private constructor(
             .take(8)
 
     /** 命令自带 cd，不依赖引擎的路径映射（仓库目录不在工作区映射表里）。 */
-    private suspend fun run(command: String): CommandResult =
-        engine.runCommandSyncWithExit(
-            "cd ${quote(CONTAINER_REPO_DIR)} && $command",
-            projectPath = null,
-            timeoutMs = TIMEOUT_MS,
-        )
+    private suspend fun run(command: String): CommandResult = engine.runCommandSyncWithExit(
+        "cd ${quote(CONTAINER_REPO_DIR)} && $command", projectPath = null, timeoutMs = TIMEOUT_MS
+    )
 
     /** 单引号包裹并转义内部单引号，保证仓库地址/分支名里的特殊字符不会被 shell 解释。 */
     private fun quote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
