@@ -113,6 +113,11 @@ class RuleCurator @Inject constructor(
             updated[File(fragmentDir, name)] = (fragment.content.trimEnd() + "\n").toByteArray()
         }
         val expected = RuleSnapshot(target, updated)
+        if (!RuleOperationRetention.preserves(original, expected)) {
+            // 规则可能含私有参数，日志和返回值都不带原文。
+            FileLogger.w(TAG, "整理稿未保留操作示例或步骤，保留原规则")
+            return@withContext Result(changed = false, error = "RULE_OPERATIONS_CHANGED")
+        }
         try {
             synchronized(RuleFiles) {
                 context.ensureActive()

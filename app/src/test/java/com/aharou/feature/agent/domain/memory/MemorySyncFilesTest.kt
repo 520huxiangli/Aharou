@@ -9,9 +9,52 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 
 class MemorySyncFilesTest {
     @get:Rule val temporary = TemporaryFolder()
+
+    @Test
+    fun systemAliasBeforeFilesDirAllowsSyncButNotOtherRoots() {
+        val data = temporary.newFolder("data")
+        val alias = File(temporary.root, "user")
+        Files.createSymbolicLink(alias.toPath(), data.toPath())
+        val filesDir = File(alias, "files").apply { mkdir() }
+        val target = File(filesDir, "aharou/memory-repo/.gitignore")
+        val original = assertThrows(IOException::class.java) { MemorySyncFiles().read(target) }
+        assertEquals("symbolic_link", original.message)
+
+        val files = MemorySyncFiles(filesDir)
+        val bytes = "*.tmp\n".toByteArray()
+        files.atomicWrite(target, bytes)
+        assertArrayEquals(bytes, requireNotNull(files.read(target)).bytes)
+        assertEquals(MemorySyncFiles.hash(bytes), files.fingerprint(target))
+        assertThrows(IOException::class.java) { files.checked(File(alias, "files-other/note.md")) }
+        assertThrows(IllegalArgumentException::class.java) { files.checked(filesDir, "../other") }
+    }
+
+    @Test
+    fun rejectsLinksAtFilesDirAndEveryLevelBelowIt() {
+        val external = temporary.newFolder("outside")
+        val file = File(external, "note.md").apply { writeText("original") }
+        val linkedRoot = File(temporary.root, "linked-root")
+        Files.createSymbolicLink(linkedRoot.toPath(), external.toPath())
+        val rootFiles = MemorySyncFiles(linkedRoot)
+        assertThrows(IOException::class.java) { rootFiles.checked(linkedRoot) }
+        assertThrows(IOException::class.java) { rootFiles.read(File(linkedRoot, "note.md")) }
+
+        val filesDir = temporary.newFolder("files")
+        val files = MemorySyncFiles(filesDir)
+        val linkedDir = File(filesDir, "memory")
+        Files.createSymbolicLink(linkedDir.toPath(), external.toPath())
+        val linkedFile = File(filesDir, "entry.md")
+        Files.createSymbolicLink(linkedFile.toPath(), file.toPath())
+        for (target in listOf(File(linkedDir, "note.md"), linkedFile)) {
+            assertThrows(IOException::class.java) { files.atomicWrite(target, byteArrayOf()) }
+            assertThrows(IOException::class.java) { files.fingerprint(target) }
+        }
+        assertEquals("original", file.readText())
+    }
 
     @Test
     fun interruptedPublicationKeepsOriginalAndRemovesTemporaryFile() {

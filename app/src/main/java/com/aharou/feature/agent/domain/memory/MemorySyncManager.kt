@@ -141,7 +141,8 @@ class MemorySyncManager private constructor(
      * 对着刚被改过的工作树再跑一遍，徒增一次空转。
      */
     private val syncMutex = Mutex()
-    private val files = MemorySyncFiles()
+    // aharouDir 固定为 Context.filesDir 下的 aharou，不能从可配置的工作区路径推断信任边界。
+    private val files by lazy { MemorySyncFiles(containerInstaller.aharouDir.parentFile) }
 
     /** 同步一次：拿锁 → 收集 → 提交 → 拉取合并 → 推送 → 补回本机缺的。 */
     suspend fun sync(): MemorySyncOutcome {
@@ -162,7 +163,9 @@ class MemorySyncManager private constructor(
         var distributeDetail = DistributeDetail()
         var conflicts = 0
         return try {
-            val repoDir = repoDir().apply { mkdirs() }
+            val repoDir = files.directory(repoDir())
+            files.checked(repoDir, GLOBAL_DIR)
+            files.checked(repoDir, PROJECTS_DIR)
             // 上一次异常中断可能把工作树留在 rebase / merge 中间态；先收干净，
             // 否则 base 快照会掺进冲突标记、提交也会把冲突标记当内容写进仓库。
             abortInterruptedState(repoDir)

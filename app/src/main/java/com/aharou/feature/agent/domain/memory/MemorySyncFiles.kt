@@ -13,16 +13,21 @@ import java.util.UUID
 
 internal data class MemorySyncFile(val bytes: ByteArray, val hash: String)
 
-internal class MemorySyncFiles {
+internal class MemorySyncFiles(appFilesDir: File? = null) {
+    // Android 可能用别名挂载应用数据目录。只信任系统提供的 filesDir 之前的路径，
+    // filesDir 自身和下级仍逐层检查，外部工作区则从文件系统根开始。
+    private val filesRoot = appFilesDir?.toPath()?.toAbsolutePath()?.normalize()
+
     fun checked(root: File, relative: String = ""): File {
         val base = root.toPath().toAbsolutePath().normalize()
         require(!File(relative).isAbsolute && '\\' !in relative) { "unsafe_path" }
         require(relative.split('/').none { it == ".." || it == "." }) { "unsafe_path" }
         val path = base.resolve(relative).normalize()
         require(path.startsWith(base)) { "unsafe_path" }
-        var ancestor = path.root
-        for (part in path) {
-            ancestor = ancestor.resolve(part)
+        val start = filesRoot?.takeIf { path.startsWith(it) } ?: requireNotNull(path.root)
+        var ancestor = start
+        for (depth in start.nameCount..path.nameCount) {
+            if (depth > start.nameCount) ancestor = ancestor.resolve(path.getName(depth - 1))
             if (Files.isSymbolicLink(ancestor)) throw IOException("symbolic_link")
             if (ancestor != path && Files.exists(ancestor, NOFOLLOW_LINKS) &&
                 !Files.isDirectory(ancestor, NOFOLLOW_LINKS)

@@ -10,10 +10,12 @@ import io.mockk.every
 import io.mockk.mockk
 import java.io.File
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -25,15 +27,170 @@ class RuleCuratorTest {
     private val provider = mockk<AIProvider>()
     private val prompts = mockk<PromptFileResolver>()
 
-    private fun curator(duringGeneration: () -> Unit = {}): RuleCurator {
+    private fun curator(
+        main: String = "updated",
+        fragment: String = "merged",
+        duringGeneration: () -> Unit = {},
+    ): RuleCurator {
         coEvery { factory.create(null) } returns provider
         every { prompts.resolve(any()) } returns "test"
         coEvery { provider.complete(any(), any(), any()) } answers {
             check(!Thread.holdsLock(RuleFiles))
             duringGeneration()
-            AIResponse("""{"main":"updated","fragments":[{"name":"new.md","content":"merged"}]}""")
+            AIResponse(
+                """{"main":${JsonPrimitive(main)},"fragments":[{"name":"new.md","content":${JsonPrimitive(fragment)}}]}"""
+            )
         }
         return RuleCurator(factory, prompts)
+    }
+
+    private suspend fun assertBatchRejected(
+        vararg bodyMarkers: String,
+        main: String = "样例总览与补充说明",
+        fragment: String = "样例附录与补充说明",
+        proposedMain: String = "样例总览",
+        proposedFragment: String = "样例附录",
+    ) {
+        val mainFile = tmp.newFile("CLAUDE.md").apply { writeText("$main\r\n") }
+        val folder = tmp.newFolder("rules.d")
+        val part = File(folder, "part.md").apply { writeText("$fragment  \r\n") }
+        val result = curator(proposedMain, proposedFragment).curate(tmp.root)
+
+        coVerify(exactly = 1) { provider.complete(any(), any(), any()) }
+        assertFalse(result.changed)
+        assertNull(result.backupDir)
+        assertEquals(setOf(mainFile, folder), tmp.root.listFiles()!!.toSet())
+        assertEquals(setOf(part), folder.listFiles()!!.toSet())
+        assertArrayEquals("$main\r\n".toByteArray(), mainFile.readBytes())
+        assertArrayEquals("$fragment  \r\n".toByteArray(), part.readBytes())
+        val error = result.error.orEmpty()
+        assertTrue(error.isNotBlank())
+        for (marker in bodyMarkers.toList() + listOf("样例总览", "样例附录")) {
+            assertFalse(error.contains(marker))
+        }
+    }
+
+    @Test
+    fun rejectsReplacingInlineCommandWithDirections() = runBlocking {
+        assertBatchRejected(
+            "绘制图形", "shapetool", "hexagon", "参阅绘图指南",
+            main = "绘制图形时执行 `shapetool draw --shape hexagon`。",
+            proposedMain = "参阅绘图指南。",
+        )
+    }
+
+    @Test
+    fun rejectsReorderedInlineCommandsOnSameLine() = runBlocking {
+        assertBatchRejected(
+            "shapetool", "draw", "export",
+            main = "先 `shapetool draw`，再 `shapetool export`。",
+            proposedMain = "先 `shapetool export`，再 `shapetool draw`。",
+        )
+    }
+
+    @Test
+    fun rejectsChangedArgumentInsideFencedFragment() = runBlocking {
+        assertBatchRejected(
+            "shapetool", "--palette", "amber", "violet",
+            fragment = "```sh\nshapetool draw --palette amber\n```",
+            proposedFragment = "```sh\nshapetool draw --palette violet\n```",
+        )
+    }
+
+    @Test
+    fun rejectsLostBareHomePath() = runBlocking {
+        assertBatchRejected(
+            "纸片模板", "paper-demo", "folds", "模板目录",
+            main = "纸片模板位于 ~/paper-demo/folds.txt 。",
+            proposedMain = "请查看模板目录。",
+        )
+    }
+
+    @Test
+    fun rejectsLostBareCommandEvenWhenPathRemains() = runBlocking {
+        assertBatchRejected(
+            "paper-demo", "foldtool", "--preview",
+            fragment = "~/paper-demo/foldtool --preview",
+            proposedFragment = "工具位置为 ~/paper-demo/foldtool 。",
+        )
+    }
+
+    @Test
+    fun rejectsDroppedArgumentFromBareCommand() = runBlocking {
+        assertBatchRejected(
+            "shapetool", "--shape", "hexagon", "--outline",
+            main = "shapetool draw --shape hexagon --outline",
+            proposedMain = "shapetool draw --shape hexagon",
+        )
+    }
+
+    @Test
+    fun rejectsChangingPositionalArgumentOnContinuationLine() = runBlocking {
+        assertBatchRejected(
+            "shapetool", "hexagon", "square",
+            main = "shapetool draw \\\n  hexagon",
+            proposedMain = "shapetool draw \\\n  square",
+        )
+    }
+
+    @Test
+    fun allowsEditingOrdinaryMarkdownHeading() = runBlocking {
+        tmp.newFile("AGENTS.md").writeText("# 纸片折叠流程概述\n说明")
+        val result = curator(main = "# 折纸\n说明").curate(tmp.root)
+        assertTrue(result.changed)
+    }
+
+    private val steps = "1. 展开方纸\n2. 标出中线\n3. 沿线对折"
+
+    @Test
+    fun rejectsMissingNumberedStep() = runBlocking {
+        assertBatchRejected(
+            "展开方纸", "标出中线", "沿线对折",
+            fragment = steps,
+            proposedFragment = "1. 展开方纸\n2. 沿线对折",
+        )
+    }
+
+    @Test
+    fun rejectsReorderedStepsEvenWhenEveryLineRemains() = runBlocking {
+        assertBatchRejected(
+            "展开方纸", "标出中线", "沿线对折",
+            fragment = steps,
+            proposedFragment = "1. 展开方纸\n3. 沿线对折\n2. 标出中线",
+        )
+    }
+
+    @Test
+    fun allowsMovingCommandAndWholeProcedureWhileShorteningProse() = runBlocking {
+        val command = "`shapetool draw --shape hexagon`"
+        val main = tmp.newFile("CLAUDE.md").apply { writeText("以下是绘图示例的详细说明。\n$command") }
+        val folder = tmp.newFolder("rules.d")
+        File(folder, "part.md").writeText(steps)
+        val moved = "$command\n\n$steps"
+        val result = curator("绘图示例。", moved).curate(tmp.root)
+
+        assertTrue(result.changed)
+        assertNull(result.error)
+        assertEquals("绘图示例。\n", main.readText())
+        val destination = File(folder, "new.md")
+        assertEquals(setOf(destination), folder.listFiles()!!.toSet())
+        assertEquals("$moved\n", destination.readText())
+    }
+
+    @Test
+    fun allowsMergingIdenticalCommandsAcrossFiles() = runBlocking {
+        val command = "`shapetool draw --shape hexagon`"
+        val main = tmp.newFile("CLAUDE.md").apply { writeText("绘图示例。\n$command") }
+        val folder = tmp.newFolder("rules.d")
+        File(folder, "part.md").writeText(command)
+        val result = curator("绘图示例。", command).curate(tmp.root)
+
+        assertTrue(result.changed)
+        assertNull(result.error)
+        assertEquals("绘图示例。\n", main.readText())
+        val destination = File(folder, "new.md")
+        assertEquals(setOf(destination), folder.listFiles()!!.toSet())
+        assertEquals("$command\n", destination.readText())
     }
 
     @Test
