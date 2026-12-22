@@ -90,6 +90,27 @@ val syncAiDocs = tasks.register<Sync>("syncAiDocs") {
     into(layout.buildDirectory.dir("generated/aiDocs/docs"))
 }
 
+val mihomoScript = rootProject.file("scripts/build-mihomo.sh")
+val mihomoAssets = layout.buildDirectory.dir("generated/mihomo/assets")
+val stageMihomoGeo = tasks.register<Exec>("stageMihomoGeo") {
+    inputs.file(mihomoScript)
+    outputs.file(mihomoAssets.map { it.file("mihomo/geoip.metadb") })
+    commandLine("bash", mihomoScript, "assets", mihomoAssets.get().asFile)
+}
+val mihomoLibraries = listOf("arm64-v8a", "x86_64").associateWith { abi ->
+    val out = layout.buildDirectory.dir("generated/mihomo/native-$abi")
+    val suffix = if (abi == "arm64-v8a") "Arm64" else "X86_64"
+    val compile = tasks.register<Exec>("buildMihomo$suffix") {
+        inputs.file(mihomoScript)
+        inputs.dir(rootProject.file("native/mihomo"))
+        inputs.property("abi", abi)
+        outputs.file(out.map { it.file("lib/$abi/libaharou_mihomo.so") })
+        commandLine("bash", mihomoScript, abi, out.get().asFile)
+    }
+    // jniLibs 的根目录下必须直接是 ABI 目录，APK 内的 lib/ 层由 AGP 添加。
+    files(out.map { it.dir("lib") }).builtBy(compile)
+}
+
 android {
     namespace = "com.aharou"
     compileSdk = 36
@@ -178,6 +199,10 @@ android {
         getByName("universal") { assets.srcDir(x86Assets) }
         getByName("armsolo") { assets.srcDir(armAssets) }
         getByName("x86solo") { assets.srcDir(x86Assets) }
+        getByName("main").assets.srcDir(mihomoAssets)
+        getByName("universal").jniLibs.srcDirs(mihomoLibraries.values.map { it.singleFile })
+        getByName("armsolo").jniLibs.srcDir(mihomoLibraries.getValue("arm64-v8a").singleFile)
+        getByName("x86solo").jniLibs.srcDir(mihomoLibraries.getValue("x86_64").singleFile)
         getByName("universal") { jniLibs.srcDirs("src/_armJniLibs", "src/_x86JniLibs") }
         getByName("armsolo") { jniLibs.srcDir("src/_armJniLibs") }
         getByName("x86solo") { jniLibs.srcDir("src/_x86JniLibs") }
@@ -252,7 +277,8 @@ android {
                 "**/libandroid-shmem.so",
                 // 自编的 SIGPIPE 库：本机没有可用的 NDK strip 工具（aarch64 容器），
                 // 让它原样打包，不要交给构建流程后处理。
-                "**/libaharou-sigpipe.so"
+                "**/libaharou-sigpipe.so",
+                "**/libaharou_mihomo.so"
             )
         }
         resources {
@@ -310,6 +336,18 @@ android {
     sourceSets {
         getByName("debug").assets.srcDir("$projectDir/schemas")
     }
+}
+
+// sourceSets 会把文件集合转换成普通目录，不能仅靠 builtBy 传递任务依赖。
+androidComponents.onVariants { variant ->
+    val prefix = variant.name.replaceFirstChar { it.uppercase() }
+    val libraries = when (variant.flavorName) {
+        "armsolo" -> listOf(mihomoLibraries.getValue("arm64-v8a"))
+        "x86solo" -> listOf(mihomoLibraries.getValue("x86_64"))
+        else -> mihomoLibraries.values
+    }
+    tasks.matching { it.name == "merge${prefix}JniLibFolders" }.configureEach { dependsOn(libraries) }
+    tasks.matching { it.name == "merge${prefix}Assets" }.configureEach { dependsOn(stageMihomoGeo) }
 }
 
 // 彻底禁用 lintVital<Flavor>Release 任务（三 flavor 各一个），

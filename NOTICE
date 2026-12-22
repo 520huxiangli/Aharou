@@ -165,3 +165,18 @@ accordance with the respective license terms.
    GPL-2.0-or-later 条款；该条款允许按 GPL-3.0 使用，与本产品的 GPL-3.0
    许可兼容。随行的共享库（libtalloc.so、libandroid-shmem.so）各自遵循其
    上游许可。源码可从上述项目地址获取。
+
+========================================================================
+13. Mihomo（内置代理内核）
+------------------------------------------------------------------------
+   Project:  https://github.com/MetaCubeX/mihomo
+   Revision: v1.19.35
+   License:  GNU General Public License v3.0 (GPL-3.0)
+
+   内核对应的上游源码可从项目地址按版本取得。Android 桥接、模块版本
+   清单及构建入口见本仓库 native/mihomo/ 与 scripts/build-mihomo.sh。
+   GPL-3.0 全文见本仓库 LICENSE。
+
+   地域分流数据库 geoip.metadb 取自 MetaCubeX/meta-rules-dat 的 release
+   快照 bf58fc37f5e7356cbf35ab8c8c1eb7f243070420（GPL-3.0）。
+   数据来源及对应的快照校验值见 scripts/build-mihomo.sh。

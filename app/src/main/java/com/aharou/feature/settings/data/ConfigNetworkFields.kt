@@ -26,11 +26,13 @@ import javax.inject.Singleton
 @Singleton
 class ConfigNetworkFields @Inject constructor(
     @param:ApplicationContext private val context: Context,
+    private val proxyFields: ConfigProxyFields,
     private val proxySettings: ProxySettingsRepository,
     private val syncSettings: SyncSettingsRepository,
 ) {
 
     fun registerInto(registry: ConfigRegistry) {
+        proxyFields.registerInto(registry)
         registry.register(
             DataStoreBoolField(
                 path = "network.proxy_enabled",

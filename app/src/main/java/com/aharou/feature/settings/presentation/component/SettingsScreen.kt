@@ -287,8 +287,6 @@ fun SettingsScreen(
     val downloadedImages by viewModel.downloadedImages.collectAsStateWithLifecycle()
     val sourceUnavailableIds by viewModel.sourceUnavailableIds.collectAsStateWithLifecycle()
     val terminalSettings by viewModel.terminalSettings.collectAsStateWithLifecycle()
-    val proxyConfig by viewModel.proxyConfig.collectAsStateWithLifecycle()
-    val proxyTestState by viewModel.proxyTestState.collectAsStateWithLifecycle()
     var showTerminalSettingsSheet by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
@@ -1277,18 +1275,7 @@ fun SettingsScreen(
                     onImport = { entryId, fileUri -> viewModel.importDownloadedImage(entryId, fileUri) },
                     onDelete = { entryId -> viewModel.deleteDownloadedImage(entryId) }
                 )
-                SettingsSection.Proxy -> ProxySection(
-                    config = proxyConfig,
-                    testState = proxyTestState,
-                    onTestProxy = viewModel::testProxy,
-                    onSetEnabled = viewModel::setProxyEnabled,
-                    onSetType = viewModel::setProxyType,
-                    onSetHost = viewModel::setProxyHost,
-                    onSetPort = viewModel::setProxyPort,
-                    onSetUsername = viewModel::setProxyUsername,
-                    onSetPassword = viewModel::setProxyPassword,
-                    onSetNoProxy = viewModel::setProxyNoProxy
-                )
+                SettingsSection.Proxy -> ProxyDashboard(viewModel)
                 SettingsSection.TelegramBot, SettingsSection.WeixinBot, SettingsSection.FeishuBot,
                 SettingsSection.QqBot, SettingsSection.DingTalkBot, SettingsSection.WeComBot -> ImBotChannelSection(current)
                 SettingsSection.Log -> LogSection(

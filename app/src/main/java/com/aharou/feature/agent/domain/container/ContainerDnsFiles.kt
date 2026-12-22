@@ -66,7 +66,10 @@ internal object ContainerDnsFiles {
         val conf = File(rootfs, "etc/resolv.conf")
         val text = runCatching { if (conf.isFile) conf.readText() else null }.getOrNull() ?: return
         if (!text.contains("aharou-dns-mode: ${ContainerDnsMode.SYSTEM.name}")) return
-        val servers = systemDnsServers(context).ifEmpty { return }
+        val servers = systemDnsServers(context).ifEmpty {
+            if (text.lineSequence().none { it.trim() == "nameserver 172.19.0.2" }) return
+            ALI_DNSPOD_DNS
+        }
         val current = text.lineSequence().map { it.trim() }.filter { it.startsWith("nameserver ") }.toList()
         if (current == servers.map { "nameserver $it" }) return
         writeFile(conf, servers, ContainerDnsMode.SYSTEM.name)
@@ -88,7 +91,8 @@ internal object ContainerDnsFiles {
         val manager = context.getSystemService(ConnectivityManager::class.java) ?: return emptyList()
         manager.getLinkProperties(manager.activeNetwork)?.dnsServers
             ?.mapNotNull { it.hostAddress }
-            ?.filter { IPV4.matches(it) }
+            // 内置隧道的虚拟 DNS 只在连接期间有效，不能固化到容器文件。
+            ?.filter { IPV4.matches(it) && it != "172.19.0.2" }
             ?.distinct()
             ?.take(MAX_DNS_SERVERS)
             .orEmpty()

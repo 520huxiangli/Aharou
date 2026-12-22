@@ -9,6 +9,8 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -145,11 +147,29 @@ object GitHubDnsFallback {
     private val probeExecutor = Executors.newCachedThreadPool()
 
     /** 测试可替换的探活与测速钩子，生产环境默认直连真测。 */
-    internal var reachableProber: (String) -> Boolean = ::isReachable
+    internal var reachableProber: (String, String) -> Boolean = ::isReachable
     internal var speedProber: (host: String, ip: String) -> SpeedProbeResult = ::probeHttpsSpeed
     internal var candidateCollector: ((String) -> List<String>)? = null
 
-    internal fun clearTestCaches() {
+    private val hostsLock = Any()
+    private var generation = 0L
+    private var suspended = false
+    private var lastRoot: File? = null
+
+    // 只串行化文件提交，不能让 VPN 切换等候网络探测。旧网络的探测即便稍后返回也不得回写。
+    internal fun tunnelChanged(filesDir: File, active: Boolean) = synchronized(hostsLock) {
+        generation++
+        suspended = active
+        invalidateCaches()
+        filesDir.listFiles()?.filter { it.name == "rootfs" || it.name.startsWith("rootfs_") }?.forEach { root ->
+            runCatching { updateBlock(root, "") }.onFailure { FileLogger.w(TAG, "未能移除容器的域名兜底块") }
+        }
+    }
+
+    internal fun clearTestCaches() = invalidateCaches()
+
+    private fun invalidateCaches() {
+        lastRoot = null
         lastCheckAt = 0L
         lastTargets = emptyList()
         reachabilityCache.clear()
@@ -183,13 +203,19 @@ object GitHubDnsFallback {
         // 节流按「目标集合」判定：同一批域名 5 分钟内不重复检查，但换了新域名（比如从
         // github 换到 cnb.cool）要立刻处理，否则用户克隆失败后重试依然被跳过。
         val now = System.currentTimeMillis()
-        if (!forceRefresh && targets == lastTargets && now - lastCheckAt < CHECK_INTERVAL_MS) return null
-        lastTargets = targets
-        lastCheckAt = now
-
-        val hostsFile = File(File(rootfs, "etc").apply { mkdirs() }, "hosts")
-        val existing = runCatching { if (hostsFile.isFile) hostsFile.readText() else "" }
-            .getOrDefault("")
+        val epoch = synchronized(hostsLock) {
+            if (suspended) {
+                runCatching { updateBlock(rootfs, "") }
+                return null
+            }
+            if (!forceRefresh && lastRoot == rootfs && targets == lastTargets && now - lastCheckAt in 0 until CHECK_INTERVAL_MS) return null
+            lastRoot = rootfs
+            lastTargets = targets
+            lastCheckAt = now
+            generation
+        }
+        val hostsFile = File(rootfs, "etc/hosts")
+        val existing = runCatching { if (hostsFile.isFile && hostsFile.canonicalFile == hostsFile.absoluteFile) hostsFile.readText() else "" }.getOrNull() ?: return null
 
         // 已注入的块覆盖了本次全部目标、未过期，且里面的 IP 还连得上，才不动。新鲜度写进文件本身，
         // 进程重启后依然有效（lastCheckAt 只是进程内的节流）。
@@ -198,8 +224,7 @@ object GitHubDnsFallback {
             // 假 IP（198.18.x.x 之类）也要当成失效：它们被 VPN 接管后照样「可达」，
             // 但容器里的 git 会一直失败——不这样判，旧条目会一直续命。
             val alive = injected.entries
-                .filter { (_, host) -> host in targets }
-                .all { (ip, _) -> isUsableIp(ip) && isReachableCached(ip) }
+                .all { (ip, host) -> host in targets && isUsableIp(ip) && isReachableCached(host, ip) }
             if (alive) return null
             FileLogger.i(
                 TAG,
@@ -210,6 +235,11 @@ object GitHubDnsFallback {
 
         val resolved = targets.mapNotNull { host -> pickBestIp(host, forceRefresh)?.let { host to it } }
         if (resolved.isEmpty()) {
+            synchronized(hostsLock) {
+                if (epoch == generation && hostsFile.isFile && runCatching { hostsFile.readText() == existing }.getOrDefault(false)) {
+                    runCatching { updateBlock(rootfs, "") }
+                }
+            }
             FileLogger.w(TAG, "解析不出可用地址，放弃注入：${targets.joinToString()}")
             return null
         }
@@ -222,7 +252,10 @@ object GitHubDnsFallback {
             appendLine(END_MARKER)
         }
         return runCatching {
-            hostsFile.writeText((stripBlock(existing).trimEnd() + "\n\n" + content).trimStart('\n'))
+            synchronized(hostsLock) {
+                if (epoch != generation || suspended) return null
+                updateBlock(rootfs, content)
+            }
             val summary = resolved.joinToString { (host, picked) ->
                 if (picked.speedKBps > 0.0) {
                     "$host→${picked.ip}(${"%.1f".format(picked.speedKBps)} KB/s, ${picked.elapsedMs}ms)"
@@ -261,16 +294,30 @@ object GitHubDnsFallback {
         return InjectedBlock(stamp, entries)
     }
 
-    private fun stripBlock(content: String): String {
-        var skipping = false
-        return content.lineSequence().filterNot { line ->
-            val trimmed = line.trim()
-            when {
-                trimmed == BEGIN_MARKER -> { skipping = true; true }
-                trimmed == END_MARKER -> { skipping = false; true }
-                else -> skipping
-            }
-        }.joinToString("\n")
+    private val managedBlock = Regex(
+        "(?m)^${Regex.escape(BEGIN_MARKER)}\\r?\\n${Regex.escape(STAMP_PREFIX)}[0-9]+\\r?\\n" +
+            "(?:[0-9.]+[ \\t]+[A-Za-z0-9.-]+\\r?\\n)*${Regex.escape(END_MARKER)}(?:\\r?\\n|$)"
+    )
+
+    internal fun stripBlock(content: String): String = managedBlock.replace(content, "")
+
+    private fun updateBlock(root: File, block: String) {
+        val file = File(root, "etc/hosts")
+        if (block.isEmpty() && !file.isFile) return
+        if (file.canonicalFile != file.absoluteFile || Files.isSymbolicLink(file.toPath())) return
+        val before = if (file.exists()) file.readText() else ""
+        val clean = stripBlock(before)
+        val next = clean + (if (block.isNotEmpty() && clean.isNotEmpty() && !clean.endsWith('\n')) "\n" else "") + block
+        if (next == before) return
+        val dir = requireNotNull(file.parentFile)
+        check(dir.isDirectory || dir.mkdirs())
+        val tmp = File.createTempFile("hosts-", ".new", dir)
+        try {
+            tmp.writeText(next)
+            Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            tmp.delete()
+        }
     }
 
     private fun isStale(stamp: Long, now: Long): Boolean = now - stamp > REFRESH_AFTER_MS
@@ -278,13 +325,14 @@ object GitHubDnsFallback {
     private data class PickedIp(val ip: String, val speedKBps: Double = 0.0, val elapsedMs: Long = 0L)
 
     /** 带缓存的探活：同一 IP 在 [REACHABILITY_TTL_MS] 内只真正连一次。 */
-    private fun isReachableCached(ip: String): Boolean {
+    private fun isReachableCached(host: String, ip: String): Boolean {
         val now = System.currentTimeMillis()
-        reachabilityCache[ip]?.let { (alive, at) ->
+        val key = "$host/$ip"
+        reachabilityCache[key]?.let { (alive, at) ->
             if (now - at < REACHABILITY_TTL_MS) return alive
         }
-        val alive = reachableProber(ip)
-        reachabilityCache[ip] = alive to now
+        val alive = reachableProber(host, ip)
+        reachabilityCache[key] = alive to now
         return alive
     }
 
@@ -324,7 +372,7 @@ object GitHubDnsFallback {
             val now = System.currentTimeMillis()
             if (!forceRefresh) {
                 speedSelectionCache[host]?.let { cached ->
-                    if (now - cached.at < SPEED_CACHE_TTL_MS && isUsableIp(cached.ip) && isReachableCached(cached.ip)) {
+                    if (now - cached.at < SPEED_CACHE_TTL_MS && isUsableIp(cached.ip) && isReachableCached(host, cached.ip)) {
                         return PickedIp(cached.ip, cached.speedKBps, cached.elapsedMs)
                     }
                 }
@@ -339,7 +387,7 @@ object GitHubDnsFallback {
                 if (picked != null) {
                     val speed = picked.throughputKBps
                     speedSelectionCache[host] = CachedSpeedSelection(picked.ip, speed, picked.elapsedMs, now)
-                    reachabilityCache[picked.ip] = true to now
+                    reachabilityCache["$host/${picked.ip}"] = true to now
                     FileLogger.d(
                         TAG,
                         "$host 候选测速: " + results.joinToString { r ->
@@ -402,6 +450,7 @@ object GitHubDnsFallback {
                 val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
                 (factory.createSocket(raw, host, 443, true) as SSLSocket).use { ssl ->
                     ssl.soTimeout = SPEED_READ_TIMEOUT_MS
+                    ssl.sslParameters = ssl.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
                     ssl.startHandshake()
                     tlsReached = true
                     val req = "GET $probePath HTTP/1.1\r\nHost: $host\r\nUser-Agent: git/2.40\r\nConnection: close\r\n\r\n"
@@ -427,26 +476,27 @@ object GitHubDnsFallback {
 
     /** 按优先级挑一个 443 实测可达的真实 IP；超出总预算就放弃。 */
     private fun pickIp(host: String): String? {
+        candidateCollector?.let { return it(host).firstOrNull { ip -> isUsableIp(ip) && isReachableCached(host, ip) } }
         val deadline = System.currentTimeMillis() + TOTAL_BUDGET_MS
 
         // 宿主侧解析走 Android 系统 resolver，命中缓存时极快，拿到的 IP 也最贴近本机网络。
         // 宿主能解析不代表容器能解析，但 IP 只要真通就能用，所以这里只把它当候选。
-        resolveOnHost(host)?.let { if (isUsableIp(it) && isReachableCached(it)) return it }
+        resolveOnHost(host)?.let { if (isUsableIp(it) && isReachableCached(host, it)) return it }
 
         if (System.currentTimeMillis() < deadline) {
-            resolveViaDoh(host)?.let { if (isUsableIp(it) && isReachableCached(it)) return it }
+            resolveViaDoh(host)?.let { if (isUsableIp(it) && isReachableCached(host, it)) return it }
         }
         SEED_IPS[host]?.let { seeds ->
             for (ip in seeds) {
                 if (System.currentTimeMillis() >= deadline) break
-                if (isUsableIp(ip) && isReachableCached(ip)) return ip
+                if (isUsableIp(ip) && isReachableCached(host, ip)) return ip
             }
         }
         // 前面全落空才拉在线列表：它有网给开销，不能拖慢每一条命令
         if (host in DEFAULT_HOSTS) {
             for (ip in onlineSeedFor(host)) {
                 if (System.currentTimeMillis() >= deadline) break
-                if (isUsableIp(ip) && isReachableCached(ip)) return ip
+                if (isUsableIp(ip) && isReachableCached(host, ip)) return ip
             }
         }
         return null
@@ -512,9 +562,17 @@ object GitHubDnsFallback {
             }
     }.onFailure { FileLogger.d(TAG, "DoH 查询失败：$host（${it.message}）") }.getOrNull()
 
-    /** TCP 探测 443：解析出来但连不上同样没用。 */
-    private fun isReachable(ip: String): Boolean = runCatching {
-        Socket().use { it.connect(InetSocketAddress(ip, 443), PROBE_TIMEOUT_MS) }
+    // 端口可达不代表证书属于目标域名，同一 IP 上其他网站的握手不能复用。
+    private fun isReachable(host: String, ip: String): Boolean = runCatching {
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress(ip, 443), PROBE_TIMEOUT_MS)
+            val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+            (factory.createSocket(socket, host, 443, true) as SSLSocket).use { tls ->
+                tls.soTimeout = PROBE_TIMEOUT_MS
+                tls.sslParameters = tls.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
+                tls.startHandshake()
+            }
+        }
         true
     }.getOrDefault(false)
 }

@@ -57,15 +57,25 @@ object AppProxy {
         providerRegistry = registry
     }
 
+    // 仅随实际隧道生命周期暂停手动全局代理，不把临时状态写回用户配置。
+    @Volatile
+    private var tunnelActive = false
+
+    fun setTunnelActive(active: Boolean) {
+        tunnelActive = active
+        appContext?.let { GitHubDnsFallback.tunnelChanged(it.filesDir, active) }
+    }
+
     /** 是否已启用且配置完整的全局代理（供 Git 克隆决定直连优先还是国内加速镜像优先）。 */
     fun isGlobalProxyActive(): Boolean {
+        if (tunnelActive) return true
         val cfg = config()
         return cfg.enabled && cfg.valid
     }
 
     private fun config(): ProxyConfig {
         val ctx = appContext ?: return ProxyConfig()
-        return ProxySettingsRepository.readConfig(ctx)
+        return ProxySettingsRepository.readConfig(ctx).let { if (tunnelActive) it.copy(enabled = false) else it }
     }
 
     /** 某次 select 选中的代理（provider 级优先于全局）与对应凭据。 */
@@ -76,6 +86,7 @@ object AppProxy {
 
     /** 按目标 host+路径分派：provider 级代理优先（路径前缀最具体者胜），否则全局代理；不可用返回 null。 */
     private fun selectProxy(host: String, path: String?): SelectedProxy? {
+        if (tunnelActive) return null
         providerRegistry?.findByUrl(host, path)?.takeIf { it.valid }?.let { e ->
             return SelectedProxy(e.type, e.host, e.port, e.username, e.password)
         }
@@ -114,11 +125,13 @@ object AppProxy {
         override fun authenticate(route: Route?, response: okhttp3.Response): okhttp3.Request? {
             if (response.code != 407) return null
             val url = response.request.url
-            providerRegistry?.findByUrl(url.host, url.encodedPath)?.takeIf { it.username.isNotBlank() }?.let { e ->
+            if (!tunnelActive) providerRegistry?.findByUrl(url.host, url.encodedPath)
+                ?.takeIf { it.username.isNotBlank() }?.let { e ->
                 return response.request.newBuilder()
                     .header("Proxy-Authorization", Credentials.basic(e.username, e.password))
                     .build()
             }
+            if (tunnelActive) return null
             val cfg = config()
             if (!cfg.enabled || cfg.username.isBlank()) return null
             return response.request.newBuilder()
@@ -142,6 +155,7 @@ object AppProxy {
     private val httpUrlConnectionAuthenticator: java.net.Authenticator =
         object : java.net.Authenticator() {
             override fun getPasswordAuthentication(): PasswordAuthentication? {
+                if (tunnelActive) return null
                 val protocol = getRequestingProtocol()?.lowercase()
                 if (protocol == "socks5") {
                     val proxyHost = getRequestingHost()
@@ -170,6 +184,7 @@ object AppProxy {
 
     /** 容器内进程的代理环境变量；未启用或配置不完整时返回空 map（直连）。 */
     fun proxyEnv(context: Context): Map<String, String> {
+        if (tunnelActive) return emptyMap()
         val cfg = ProxySettingsRepository.readConfig(context)
         if (!cfg.enabled || !cfg.valid) return emptyMap()
         val noProxy = cfg.noProxy.ifBlank { DEFAULT_NO_PROXY }

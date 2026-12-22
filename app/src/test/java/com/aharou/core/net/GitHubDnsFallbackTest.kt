@@ -3,6 +3,7 @@ package com.aharou.core.net
 import java.io.File
 import java.nio.file.Files
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -25,14 +26,13 @@ class GitHubDnsFallbackTest {
     /** 192.0.2.1 属 RFC5737 的 TEST-NET-1，保证连不上。 */
     private val deadIp = "192.0.2.1"
 
+    private val originalProbe = GitHubDnsFallback.reachableProber
+    private val originalSpeed = GitHubDnsFallback.speedProber
+
     @After
     fun resetHooks() {
-        GitHubDnsFallback.reachableProber = GitHubDnsFallback::class.java
-            .getDeclaredMethod("isReachable", String::class.java)
-            .let { m ->
-                m.isAccessible = true
-                { ip: String -> m.invoke(GitHubDnsFallback, ip) as Boolean }
-            }
+        GitHubDnsFallback.reachableProber = originalProbe
+        GitHubDnsFallback.speedProber = originalSpeed
         GitHubDnsFallback.candidateCollector = null
         GitHubDnsFallback.clearTestCaches()
     }
@@ -52,6 +52,40 @@ class GitHubDnsFallbackTest {
     }
 
     private fun hostsText(rootfs: File) = File(rootfs, "etc/hosts").readText()
+
+    @Test fun tunnelRemovesOnlyCompleteManagedBlocksAndStopsReinjection() {
+        val dir = Files.createTempDirectory("vpn-dns").toFile()
+        val root = File(dir, "rootfs_custom")
+        val file = File(root, "etc/hosts")
+        file.parentFile!!.mkdirs()
+        val user = "127.0.0.1 localhost\n# keep\n"
+        file.writeText(user + "$begin\n# injected-at: 1\n1.1.1.1 example.org\n$end\n")
+        try {
+            GitHubDnsFallback.tunnelChanged(dir, true)
+            GitHubDnsFallback.candidateCollector = { error("unexpected probe") }
+            GitHubDnsFallback.ensureResolvable(root, forceRefresh = true)
+            assertTrue(file.readText() == user)
+            val broken = user + "$begin\n# injected-at: 1\n# not managed\n"
+            assertTrue(GitHubDnsFallback.stripBlock(broken) == broken)
+        } finally {
+            GitHubDnsFallback.tunnelChanged(dir, false)
+        }
+    }
+
+    @Test fun managedBlockStripPreservesUserEntries() {
+        val text = "127.0.0.1 localhost\n$begin\n# injected-at: 1\n1.1.1.1 example.org\n$end\n"
+        assertEquals("127.0.0.1 localhost\n", GitHubDnsFallback.stripBlock(text))
+    }
+
+    @Test fun sameIpDoesNotShareIdentityAcrossDomains() {
+        val root = Files.createTempDirectory("vpn-identity").toFile()
+        GitHubDnsFallback.candidateCollector = { listOf("1.1.1.1") }
+        GitHubDnsFallback.speedProber = { _, ip -> GitHubDnsFallback.SpeedProbeResult(ip, false, 0, 1) }
+        GitHubDnsFallback.reachableProber = { host, _ -> host == "one.example" }
+        GitHubDnsFallback.ensureResolvable(root, listOf("one.example", "two.example"), true)
+        assertTrue(hostsText(root).contains("one.example"))
+        assertFalse(hostsText(root).contains("two.example"))
+    }
 
     private fun freshBlockWithDeadIps() = rootfsWithBlock(
         System.currentTimeMillis(),
@@ -85,7 +119,7 @@ class GitHubDnsFallbackTest {
                 else -> listOf(fastIp)
             }
         }
-        GitHubDnsFallback.reachableProber = { ip -> ip != deadCandidate }
+        GitHubDnsFallback.reachableProber = { _, ip -> ip != deadCandidate }
         GitHubDnsFallback.speedProber = { host, ip ->
             when (ip) {
                 slowIp -> GitHubDnsFallback.SpeedProbeResult(ip, reachable = true, bytesRead = 10_000, elapsedMs = 500)

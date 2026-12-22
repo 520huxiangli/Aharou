@@ -166,7 +166,7 @@ class ConfigTool @Inject constructor(
                 }
                 "add" -> {
                     val raw = (args["value"] as? JsonPrimitive)?.contentOrNull
-                    addChild(registry, path, raw, autoMode)
+                    addChild(registry, path, raw, autoMode, caller)
                 }
                 "remove" -> {
                     val id = (args["id"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
@@ -386,15 +386,19 @@ class ConfigTool @Inject constructor(
             ?: return ToolResult.Error("value 不是合法 JSON：$rawValue", "BAD_JSON")
         field.valueSchema.validate(parsed)
         val old = field.read()
+        val vpnValue = path == "network.vpn_select" ||
+            path == "network.vpn_test_delay" ||
+            path == "network.vpn_active_id"
+        val displayOld = if (vpnValue) ConfigValue.Str("••• (VPN value omitted)") else old
+        val displayNew = if (vpnValue) ConfigValue.Str("••• (VPN value omitted)") else parsed
 
         val sensitive = field.risk == ConfigRisk.SENSITIVE
         val item = PendingConfigChangeItem(
             displayName = field.displayName,
             path = field.path,
-            oldDisplay = preview(old.maskedForDisplay(sensitive)),
-            // 新值给明文：弹窗存在的意义就是让人看清即将写入什么，
-            // 两边都打码等于让用户盲签。旧值继续遮住（可能早已泄露过的历史值）。
-            newDisplay = preview(parsed),
+            oldDisplay = preview(displayOld.maskedForDisplay(sensitive)),
+            // VPN 节点等输入可能携带地址或认证信息，确认面板只显示省略标记。
+            newDisplay = preview(displayNew),
             verb = "修改",
             risk = field.risk,
         )
@@ -407,20 +411,20 @@ class ConfigTool @Inject constructor(
             is ConfirmOutcome.Approved -> {
                 field.write(parsed)
                 appendAudit(
-                    field, old, parsed, ConfigAuditStatus.APPLIED, System.currentTimeMillis(),
+                    field, displayOld, displayNew, ConfigAuditStatus.APPLIED, System.currentTimeMillis(),
                     if (outcome.auto) ConfigConfirmationGate.AUTO_APPROVE_CAPTION else null,
                 )
                 ToolResult.Success(buildJsonObject {
                     put("message", "已修改 ${field.path}${approvalNote(outcome.auto)}")
-                    put("value", parsed.jsonString())
+                    put("value", displayNew.jsonString())
                 })
             }
             ConfirmOutcome.Rejected -> {
-                appendAudit(field, old, parsed, ConfigAuditStatus.REJECTED, null)
+                appendAudit(field, displayOld, displayNew, ConfigAuditStatus.REJECTED, null)
                 ToolResult.Error("用户驳回了这次修改：${field.path}", "USER_REJECTED")
             }
             ConfirmOutcome.TimedOut -> {
-                appendAudit(field, old, parsed, ConfigAuditStatus.TIMEOUT, null)
+                appendAudit(field, displayOld, displayNew, ConfigAuditStatus.TIMEOUT, null)
                 ToolResult.Error("确认超时（120 秒），修改未生效：${field.path}", "CONFIRM_TIMEOUT")
             }
         }
@@ -439,7 +443,13 @@ class ConfigTool @Inject constructor(
      * 在集合下新增一项。payload 走 [ConfigValue.redactingSecrets] 后进确认弹窗：
      * 真实（未打码）的值仍传给集合的 add() 落盘，只有给用户看的副本被遮住。
      */
-    private suspend fun addChild(registry: ConfigRegistry, basePath: String, rawPayload: String?, autoMode: Boolean): ToolResult {
+    private suspend fun addChild(
+        registry: ConfigRegistry,
+        basePath: String,
+        rawPayload: String?,
+        autoMode: Boolean,
+        caller: AgentContext?,
+    ): ToolResult {
         if (basePath.isBlank()) return ToolResult.Error("需要 path（集合名，如 providers）", "MISSING_PATH")
         val coll = registry.collection(basePath)
             ?: return ToolResult.Error("未知集合：$basePath（先用 action=list 看看）", "UNKNOWN_COLLECTION")
@@ -448,17 +458,15 @@ class ConfigTool @Inject constructor(
             ?: return ToolResult.Error("add 需要 value（新项的 JSON）", "MISSING_VALUE")
         coll.addPayloadSchema.validate(payload)
 
-        val display = payload.redactingSecrets().jsonString()
+        val vpnCollection = basePath == "network.vpn_profiles"
+        val display = if (vpnCollection) "••• (VPN source omitted)" else payload.redactingSecrets().jsonString()
         val item = PendingConfigChangeItem(
             displayName = coll.displayName,
             path = basePath,
             oldDisplay = "—",
             newDisplay = preview(ConfigValue.Str(display)),
             verb = "新增",
-            // AUTO 模式下集合增删也要能自动批准：默认的 SENSITIVE 是为「改结构比改标量更敏感」
-            // 设的，但结果是一致的——用户开了 AUTO/协作，每建一条覆盖、每加一个 server 都弹窗，
-            // 远程协助时人不在手机旁就彻底卡死。仍保留敏感路径保护（api_key/token 这类照旧弹）。
-            risk = if (autoMode && !ConfigAutoApprovePolicy.isSensitivePath(basePath)) {
+            risk = if (vpnCollection) ConfigRisk.SENSITIVE else if (autoMode && !ConfigAutoApprovePolicy.isSensitivePath(basePath)) {
                 ConfigRisk.NORMAL
             } else {
                 coll.risk
@@ -470,14 +478,27 @@ class ConfigTool @Inject constructor(
         )
         return when (val outcome = ConfigConfirmationGate.requestConfirmation(change, autoMode)) {
             is ConfirmOutcome.Approved -> {
-                val newId = coll.add(payload)
+                val newId = if (vpnCollection) {
+                    val proxyFields = coll as? com.aharou.feature.settings.data.ConfigProxyFields
+                        ?: return ToolResult.Error("VPN 配置集合不可用", "UNKNOWN_COLLECTION")
+                    proxyFields.add(payload, caller?.projectRoot)
+                } else {
+                    coll.add(payload)
+                }
+                if (vpnCollection) appendCollectionAudit(basePath, newId, ConfigAuditStatus.APPLIED, System.currentTimeMillis())
                 ToolResult.Success(buildJsonObject {
                     put("message", "已在 $basePath 新增一项${approvalNote(outcome.auto)}")
                     put("id", newId)
                 })
             }
-            ConfirmOutcome.Rejected -> ToolResult.Error("用户驳回了这次新增：$basePath", "USER_REJECTED")
-            ConfirmOutcome.TimedOut -> ToolResult.Error("确认超时（120 秒），未新增：$basePath", "CONFIRM_TIMEOUT")
+            ConfirmOutcome.Rejected -> {
+                if (vpnCollection) appendCollectionAudit(basePath, "", ConfigAuditStatus.REJECTED, null)
+                ToolResult.Error("用户驳回了这次新增：$basePath", "USER_REJECTED")
+            }
+            ConfirmOutcome.TimedOut -> {
+                if (vpnCollection) appendCollectionAudit(basePath, "", ConfigAuditStatus.TIMEOUT, null)
+                ToolResult.Error("确认超时（120 秒），未新增：$basePath", "CONFIRM_TIMEOUT")
+            }
         }
     }
 
@@ -503,7 +524,7 @@ class ConfigTool @Inject constructor(
             newDisplay = "（已删除）",
             verb = "删除",
             // 同 addChild：AUTO 模式下删集合项也不弹（否则远程协助彻底用不了）
-            risk = if (autoMode && !ConfigAutoApprovePolicy.isSensitivePath("$basePath.$id")) {
+            risk = if (basePath == "network.vpn_profiles") ConfigRisk.SENSITIVE else if (autoMode && !ConfigAutoApprovePolicy.isSensitivePath("$basePath.$id")) {
                 ConfigRisk.NORMAL
             } else {
                 coll.risk
@@ -516,12 +537,42 @@ class ConfigTool @Inject constructor(
         return when (val outcome = ConfigConfirmationGate.requestConfirmation(change, autoMode)) {
             is ConfirmOutcome.Approved -> {
                 coll.remove(id)
+                if (basePath == "network.vpn_profiles") {
+                    appendCollectionAudit(basePath, id, ConfigAuditStatus.APPLIED, System.currentTimeMillis())
+                }
                 ToolResult.Success(buildJsonObject {
                     put("message", "已从 $basePath 删除 $id${approvalNote(outcome.auto)}")
                 })
             }
-            ConfirmOutcome.Rejected -> ToolResult.Error("用户驳回了这次删除：$basePath.$id", "USER_REJECTED")
-            ConfirmOutcome.TimedOut -> ToolResult.Error("确认超时（120 秒），未删除：$basePath.$id", "CONFIRM_TIMEOUT")
+            ConfirmOutcome.Rejected -> {
+                if (basePath == "network.vpn_profiles") appendCollectionAudit(basePath, id, ConfigAuditStatus.REJECTED, null)
+                ToolResult.Error("用户驳回了这次删除：$basePath.$id", "USER_REJECTED")
+            }
+            ConfirmOutcome.TimedOut -> {
+                if (basePath == "network.vpn_profiles") appendCollectionAudit(basePath, id, ConfigAuditStatus.TIMEOUT, null)
+                ToolResult.Error("确认超时（120 秒），未删除：$basePath.$id", "CONFIRM_TIMEOUT")
+            }
+        }
+    }
+
+    private fun appendCollectionAudit(path: String, id: String, status: ConfigAuditStatus, confirmedAt: Long?) {
+        runCatching {
+            ConfigAuditLog.get().append(
+                ConfigAuditEntry(
+                    id = UUID.randomUUID().toString(),
+                    at = System.currentTimeMillis(),
+                    actor = ConfigAuditActor.AGENT,
+                    sessionId = null,
+                    scope = "network",
+                    key = path,
+                    oldValueJSON = if (id.isBlank()) "null" else "\"••• (hidden)\"",
+                    newValueJSON = if (status == ConfigAuditStatus.APPLIED && id.isNotBlank()) "\"••• (hidden)\"" else "null",
+                    confirmedAt = confirmedAt,
+                    status = status,
+                    revertOf = null,
+                    caption = "VPN 配置集合操作；来源内容未记录",
+                ),
+            )
         }
     }
 

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="proxy_service_channel">VPN 连接</string>
+    <string name="proxy_service_title">Aharou VPN</string>
+    <string name="proxy_service_connecting">正在建立 VPN 连接…</string>
+    <string name="proxy_service_app">已连接 · 仅 Aharou</string>
+    <string name="proxy_service_device">已连接 · 整台设备</string>
+    <string name="vpn_direct_active">VPN 已连接 · 当前直连</string>
+    <string name="proxy_service_disconnect">断开连接</string>
+</resources>

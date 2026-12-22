@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="proxy_service_channel">VPN connection</string>
+    <string name="proxy_service_title">Aharou VPN</string>
+    <string name="proxy_service_connecting">Connecting to VPN…</string>
+    <string name="proxy_service_app">Connected · Aharou only</string>
+    <string name="proxy_service_device">Connected · Entire device</string>
+    <string name="vpn_direct_active">VPN connected · Direct mode</string>
+    <string name="proxy_service_disconnect">Disconnect</string>
+</resources>

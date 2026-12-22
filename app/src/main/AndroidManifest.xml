@@ -216,6 +216,22 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
+        <service
+            android:name=".feature.proxy.AharouVpnService"
+            android:exported="false"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:foregroundServiceType="specialUse">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON"
+                android:value="false" />
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-initiated VPN for this app or the device" />
+        </service>
+
         <!-- 终端保活：常驻前台通知，让后台会话不被系统回收。
              用 specialUse 而不是 dataSync：Android 15(35) 起 dataSync 前台服务在 24 小时内累计只能跑 6 小时，
              超时会被系统强杀，保活形同虚设；specialUse 面向「用户可见的自定义用途」，正对本场景。 -->

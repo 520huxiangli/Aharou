@@ -72,6 +72,12 @@
 
 ## 4. 模型与供应商配置
 
+网络代理入口为「更多 → 网络代理」的 `ProxyDashboard`。`ConfigNetworkFields` 接入 `ConfigProxyFields`，沿用 `config` 工具：
+
+- `network.vpn_profiles` 通过 add 导入本地当前工作区的 YAML 附件或 HTTPS 订阅，通过 remove 按 ID 移除。订阅项提供 `refresh` 和 `interval_hours`。界面可使用系统文件选择器，工具仅接收当前工作区的附件，不读取任意设备文件，不返回原配置或订阅地址。
+- `network.vpn_active_id`、`network.vpn_scope`（app/device）、`network.vpn_mode`（rule/global/direct）、`network.vpn_node_sort`（latency/speed/stability/quality）、`network.vpn_select`、`network.vpn_select_best`、`network.vpn_test_delay`、`network.vpn_test_all`、`network.vpn_health_check` 对应切换配置、范围、分流、节点排序、手动/最佳节点选择、单节点/批量测速和网络体检。
+- `network.vpn_enabled` 请求连接或断开，`network.vpn_status` 读取实际状态、当前规则兜底、失败节点、体检结果和断网恢复标志。系统要求 VPN 授权时必须由用户在界面授权；切换范围后应重新核实运行状态。旧 `network.proxy_*` 仍为手动代理。
+
 | 用户能做什么 | 界面入口（file:line） | Agent 有对应工具吗 | 工具名与入口（file:line） | 差距说明 |
 |---|---|---|---|---|
 | 新增供应商 | `component/SettingsScreen.kt:745-752`（顶栏 +） | 有 | `config` `action=add path=providers`（`domain/tool/config/ConfigTool.kt:349`；集合 `feature/settings/data/ConfigProviderFields.kt:86`、`:446`） | 无；api_key 类字段是 SENSITIVE，需弹确认 |
