@@ -39,7 +39,14 @@ class ProxyYamlTest {
         assertEquals(listOf("DIRECT", "REJECT", "First", "Second", "Choice", "Auto", "Failover"), parsed.groups.last().choices)
         val selected = parsed.selections(mapOf("Choice" to "Second", "Auto" to "First", "Gone" to "Second"))
         assertEquals(mapOf("GLOBAL" to "Auto", "Choice" to "Second"), selected)
-        assertEquals(mapOf("GLOBAL" to "Auto"), parsed.selections(mapOf("GLOBAL" to "Choice", "Choice" to "Gone")))
+        assertEquals(
+            mapOf("GLOBAL" to "Choice", "Choice" to "Auto"),
+            parsed.selections(mapOf("GLOBAL" to "Choice", "Choice" to "Gone"))
+        )
+        assertEquals(
+            mapOf("GLOBAL" to "Auto", "Choice" to "Second"),
+            parsed.selections(mapOf("GLOBAL" to "Gone", "Choice" to "Second"))
+        )
         assertEquals("Choice", parsed.ruleTarget)
         for (mode in RoutingMode.entries) {
             val result = load(parsed.render(mode, selected))

@@ -216,8 +216,9 @@ internal fun proxyImportInput(payload: ConfigValue): ProxyImportInput {
     val data = payload as? ConfigValue.Obj ?: throw ConfigError.TypeMismatch("{name,path} / {name,url}")
     val source = if ("path" in data.value) "path" else "url"
     val input = data.objectWith("name", source)
-    val name = input.getValue("name").text().trim()
-    if (name.length !in 1..128 || name.any { it.isISOControl() }) {
+    val rawName = input.getValue("name").text()
+    val name = rawName.trim()
+    if (name.length !in 1..128 || rawName.any { it.isISOControl() }) {
         throw ConfigError.InvalidValue("配置名应为 1 至 128 字，不能含控制字符")
     }
     return ProxyImportInput(name, input["path"]?.text(), input["url"]?.text())
