@@ -10,6 +10,7 @@
 
 环境变量：
   CNB_TOKEN   cnb 访问令牌；--apply 必填。dry-run 可省，省略时跳过「cnb 是否已有同名资产」查重
+  GITHUB_TOKEN 仅用于 Manjaro 的 GitHub 版本查询，缺省匿名
   CNB_OWNER   cnb 组织，默认 huxiangli
   CNB_REPO    cnb 发布仓，默认 aharou-releases
   CNB_TAG     资产所在 Release 的 tag，默认 container-images
@@ -40,7 +41,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from preinstalled_publish import clear_preinstalled_source, run_general, slim_rootfs as build_slim_rootfs
+from preinstalled_publish import PublishError, clear_preinstalled_source, run_general, slim_rootfs as build_slim_rootfs
+from rolling_images import manjaro_release, publish_rolling, repair_manjaro
 
 UA = "aharou-container-sync"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -76,7 +78,6 @@ DISCOVERY_BASES = {
 #  - Arch：文件名固定 latest，内容随时间变，用体积/更新时间判断是否要重同步；
 #  - Manjaro：GitHub 上每天一个 release（tag 即日期），查 latest 拿版本。
 ARCH_ARM_URL = "http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz"
-MANJARO_ARM_API = "https://api.github.com/repos/manjaro-arm/rootfs/releases/latest"
 
 # Manjaro ARM 默认 mirrorlist 全是国外源（nchc.org.tw / up.pt / dotsrc.org），国内常直接
 # 解析失败导致 pacman -Sy 跑不下去。精简时换成国内镜像（实测 200）。
@@ -302,7 +303,7 @@ def discover(entry: dict, base: str) -> dict:
 
     if d == "manjaro":
         # GitHub release tag 即日期版本（如 20261012），资产固定叫 latest。
-        rel = json.loads(http_text(MANJARO_ARM_API))
+        rel = manjaro_release(UA)
         assets = {a.get("name"): a for a in (rel.get("assets") or []) if a.get("name")}
         asset = assets.get("Manjaro-ARM-aarch64-latest.tar.gz")
         if not asset:
@@ -745,7 +746,14 @@ def main() -> int:
             failures.append((eid, f"探测失败：{err}"))
             continue
         if not is_newer(info["version"], entry["version"]):
-            print(f"[{eid}] 已最新 {entry['version']}（上游 {info['version']}）")
+            print(f"[{eid}] 当前 {entry['version']}（上游 {info['version']}）")
+            if args.apply and eid == "manjaro-lite" and info["version"] == entry["version"]:
+                try:
+                    repair_manjaro(sys.modules[__name__], entry)
+                except Exception as error:
+                    reason = str(error) if isinstance(error, PublishError) else type(error).__name__
+                    print(f"[{eid}] 同版本附件核验失败：{reason}")
+                    failures.append((eid, reason))
             latest.append((entry, info))
             continue
 
@@ -783,7 +791,7 @@ def main() -> int:
     report_unlisted_series(data)
 
     if not changes:
-        print("\n全部已最新，无需同步。")
+        print("\n已确认的版本无需更新，但有检查未通过。" if failures else "\n全部已最新，无需同步。")
         pending = []
         pending_ids = [c[0] for c in eol_changes] + [e["id"] for e, _ in hash_backfills]
         if eol_changes:
@@ -801,7 +809,7 @@ def main() -> int:
                 else:
                     return 1
         if failures:
-            print(f"另有 {len(failures)} 条探测/自检失败，见上。")
+            print(f"另有 {len(failures)} 条探测或核验失败，见上。")
             return 1
         return 0
 
@@ -824,7 +832,7 @@ def main() -> int:
         if extras:
             print(f"另有 {'、'.join(extras)} 一并写入。")
         if failures:
-            print(f"另有 {len(failures)} 条探测/自检失败，见上——失败项不会被同步。")
+            print(f"另有 {len(failures)} 条探测或核验失败，见上——失败项不会被同步。")
             return 1
         return 0
 
@@ -842,6 +850,7 @@ def main() -> int:
         if eol_changes:
             print(f"其中含 {len(eol_changes)} 条 EOL 标注变更。")
         print("清单： " + " / ".join(os.path.relpath(p, ROOT) for p in MANIFESTS))
+    failed.extend(eid for eid, _ in failures)
     if failed:
         print(f"\n完成但有失败：成功 {len(applied)} 条，失败 {len(failed)} 条 → {'；'.join(failed)}")
         return 1
@@ -870,43 +879,15 @@ def apply_changes(changes: list) -> tuple:
         eid = entry["id"]
         print(f"\n[{eid}] {entry['version']} → {info['version']}")
 
-        # arch/manjaro：下载官方包 → 精简 → 重打包 → 自算哈希 → 上传（只 arm64，见清单 abiNames）。
-        # 幂等判据是精简包哈希而非体积：官方包天天变，体积判断对不上精简产物。
         if entry["distro"] in ("arch", "manjaro"):
-            names = {abi: asset_name(entry, abi) for abi in info["urls"]}
-            tmpdir = tempfile.mkdtemp(prefix=f"cimg-{eid}-")
-            ok = True
             try:
-                for abi, url in info["urls"].items():
-                    name = names[abi]
-                    dest = os.path.join(tmpdir, name)
-                    print(f"  下载官方包 {name}（{url}）...")
-                    started = time.time()
-                    if not download(url, dest):
-                        print(f"  [失败] {name} 官方包下载失败")
-                        ok = False
-                        break
-                    print(f"  官方包下载完成（{time.time() - started:.0f}s），开始精简...")
-                    slim = os.path.join(tmpdir, "slim-" + name)
-                    slim_rootfs(dest, slim, entry["distro"])
-                    got = sha256_file(slim)
-                    old = entry.get("sha256ByAbi", {}).get(abi)
-                    if old == got:
-                        print(f"  精简包哈希与清单一致（{got[:16]}…），跳过上传")
-                        continue
-                    if not upload(release_id, slim):
-                        print(f"  [失败] {name} 精简包上传失败")
-                        ok = False
-                        break
-                    print(f"  [成功] {name} 精简包 → cnb {CNB_TAG}（SHA256 {got[:16]}…）")
-                    info.setdefault("hashes", {})[abi] = got
-                    info.setdefault("slimSizes", {})[abi] = os.path.getsize(slim)
-            finally:
-                shutil.rmtree(tmpdir, ignore_errors=True)
-            if ok:
-                applied.append(c)
-            else:
+                publish_rolling(sys.modules[__name__], rel, entry, info)
+            except Exception as error:
+                reason = str(error) if isinstance(error, PublishError) else type(error).__name__
+                print(f"  [失败] {eid} 精简包同步失败：{reason}")
                 failed.append(f"{eid}（{entry['version']} → {info['version']}）")
+            else:
+                applied.append(c)
             continue
 
         # 官方 SHA256 在「cnb 上已有同体积资产、跳过下载」那条捷径上也要取：
