@@ -32,6 +32,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -63,6 +64,7 @@ import com.aharou.R
 import com.aharou.core.theme.Brand
 import com.aharou.core.theme.Spacing
 import com.aharou.core.theme.semanticColors
+import com.aharou.feature.agent.domain.provider.cacheHitRatePercent
 import com.aharou.feature.agent.presentation.AgentUIMessage
 import com.aharou.feature.agent.presentation.hasVisibleContent
 import com.aharou.feature.agent.presentation.MessageRole
@@ -99,11 +101,54 @@ private data class AgentTurn(
  * 一轮任务内的 token 合计：轮内**每一步**（每次 LLM 调用）的输入/输出/缓存命中求和。
  * 与 [computeTaskDurations] 同挂在轮末那条助手消息下，见 [computeTurnUsage]。
  */
+@Immutable
 internal data class TurnUsage(
-    val inputTokens: Int = 0,
-    val outputTokens: Int = 0,
-    val cachedInputTokens: Int = 0
+    val inputTokens: Long = 0,
+    val outputTokens: Long = 0,
+    val cachedInputTokens: Long = 0,
+    val inconsistentCache: Boolean = false
 )
+
+/** 单次遍历合并产出的每轮元信息：耗时、token 合计与操作行归属，避免对 messages 重复拆分。 */
+@Immutable
+internal data class TurnMessageMetadata(
+    val taskDurations: Map<String, Long>,
+    val turnUsages: Map<String, TurnUsage>,
+    val actionableMessageIds: Set<String>
+)
+
+internal fun computeTurnMessageMetadata(
+    messages: List<AgentUIMessage>,
+    lastTurnFinished: Boolean
+): TurnMessageMetadata {
+    val turns = splitTurns(messages, lastTurnFinished)
+    val taskDurations = LinkedHashMap<String, Long>(turns.size)
+    val turnUsages = LinkedHashMap<String, TurnUsage>(turns.size)
+    for (turn in turns) {
+        val endId = turn.endMessage.id
+        if (turn.endMessage.timestamp > turn.startMillis) {
+            taskDurations[endId] = turn.endMessage.timestamp - turn.startMillis
+        }
+        turnUsages[endId] = turn.usage()
+    }
+
+    val (leading, chatTurns) = splitChatTurns(messages)
+    val actionableIds = HashSet<String>(chatTurns.size + 2)
+    for (msg in leading) {
+        if (msg.rendersActionRow()) actionableIds += msg.id
+    }
+    for (i in chatTurns.indices) {
+        val turn = chatTurns[i]
+        val isLastTurn = i == chatTurns.lastIndex
+        val turnFinished = !isLastTurn || lastTurnFinished
+        if (turnFinished) {
+            val resultMsg = turn.messages.lastOrNull { it.isResultCandidate() && it.rendersActionRow() }
+                ?: turn.messages.lastOrNull { it.rendersActionRow() }
+            if (resultMsg != null) actionableIds += resultMsg.id
+        }
+    }
+    return TurnMessageMetadata(taskDurations, turnUsages, actionableIds)
+}
 
 /**
  * 把消息按「用户消息 → 下一个用户消息之前」切成轮。
@@ -159,22 +204,26 @@ internal fun computeTaskDurations(
     .filter { it.endMessage.timestamp > it.startMillis }
     .associate { it.endMessage.id to (it.endMessage.timestamp - it.startMillis) }
 
-/**
- * 每轮任务的 token 合计：轮内**所有步骤**的输入/输出/缓存命中求和，返回「消息 id → [TurnUsage]」，
- * 同样只有轮末的那条助手消息才有条目。
- *
- * 口径是「这一轮总共花了多少」，不是「这一步花了多少」：一轮里可能调了 n 次模型（工具循环），
- * 逐步显示会把一次任务的开销拆成碎片，中间步骤的数字对用户也没有意义。
- */
+/** 只在轮末展示合计，避免把一次任务拆成多次调用的零散开销。 */
 internal fun computeTurnUsage(
     messages: List<AgentUIMessage>,
     lastTurnFinished: Boolean
 ): Map<String, TurnUsage> = splitTurns(messages, lastTurnFinished).associate { turn ->
-    turn.endMessage.id to TurnUsage(
-        inputTokens = turn.assistantMessages.sumOf { it.inputTokens },
-        outputTokens = turn.assistantMessages.sumOf { it.outputTokens },
-        cachedInputTokens = turn.assistantMessages.sumOf { it.cachedInputTokens }
-    )
+    turn.endMessage.id to turn.usage()
+}
+
+private fun AgentTurn.usage(): TurnUsage {
+    var input = 0L
+    var output = 0L
+    var cached = 0L
+    var inconsistent = false
+    for (message in assistantMessages) {
+        input += message.inputTokens
+        output += message.outputTokens
+        if (message.cachedInputTokens in 0..message.inputTokens) cached += message.cachedInputTokens
+        else inconsistent = true
+    }
+    return TurnUsage(input, output, cached, inconsistent)
 }
 
 /** 任务耗时格式化：不足 1 分钟显示 `12s`，不足 1 小时显示 `2:05`，更长显示 `1:02:05`。 */
@@ -191,13 +240,10 @@ internal fun formatTaskDuration(millis: Long): String {
     }
 }
 
-/**
- * 单条消息的缓存命中率：命中缓存的输入 / 总输入（inputTokens 含缓存命中部分），与设置页 Token 统计同口径。
- * 无输入统计或本次未命中缓存时返回 null（不占位，避免把「渠道不报缓存数据」误示为 0% 命中）。
- */
-internal fun formatCacheHitRate(inputTokens: Int, cachedInputTokens: Int): String? {
-    if (inputTokens <= 0 || cachedInputTokens <= 0) return null
-    val rate = (cachedInputTokens * 100.0 / inputTokens).coerceAtMost(100.0)
+/** 消息未记录渠道是否上报命中数，零值不占位，矛盾值显示未知。 */
+internal fun formatCacheHitRate(inputTokens: Long, cachedInputTokens: Long): String? {
+    if (cachedInputTokens == 0L && inputTokens >= 0) return null
+    val rate = cacheHitRatePercent(inputTokens, cachedInputTokens) ?: return "-"
     return "${rate.roundToInt()}%"
 }
 
@@ -494,12 +540,12 @@ internal fun AgentMessageItem(
                 val tokenStats = turnUsage
                     ?.takeIf { it.inputTokens > 0 || it.outputTokens > 0 }
                     ?.let {
-                        val inStr = formatTokenCount(it.inputTokens.toLong())
-                        val outStr = formatTokenCount(it.outputTokens.toLong())
+                        val inStr = formatTokenCount(it.inputTokens)
+                        val outStr = formatTokenCount(it.outputTokens)
                         "↑$inStr ↓$outStr"
                     }
                 val cacheHitRate = turnUsage?.let {
-                    formatCacheHitRate(it.inputTokens, it.cachedInputTokens)
+                    if (it.inconsistentCache) "-" else formatCacheHitRate(it.inputTokens, it.cachedInputTokens)
                 }
                 val durationText = taskDurationMs?.let { formatTaskDuration(it) }
                 val hasMeta = isUser || tokenStats != null || cacheHitRate != null || durationText != null
@@ -700,10 +746,13 @@ private val BG_SUMMARY_REGEX = Regex("<summary>(.*?)</summary>")
 @Composable
 private fun BackgroundNotificationBar(message: AgentUIMessage) {
     val content = message.content
-    val statuses = BG_STATUS_REGEX
-        .findAll(content).map { it.groupValues.getOrNull(1)?.trim()?.lowercase() }.filterNotNull().toList()
-    val summaries = BG_SUMMARY_REGEX
-        .findAll(content).map { it.groupValues.getOrNull(1)?.trim() }.filterNotNull().toList()
+    val (statuses, summaries) = remember(message.id, content) {
+        val parsedStatuses = BG_STATUS_REGEX
+            .findAll(content).mapNotNull { it.groupValues.getOrNull(1)?.trim()?.lowercase() }.toList()
+        val parsedSummaries = BG_SUMMARY_REGEX
+            .findAll(content).mapNotNull { it.groupValues.getOrNull(1)?.trim() }.toList()
+        parsedStatuses to parsedSummaries
+    }
     val dotColor = when {
         // status 为 message 的是代理间消息（非失败），用主色；其余非 completed 视为失败。
         statuses.any { it != "completed" && it != "message" } -> MaterialTheme.colorScheme.error

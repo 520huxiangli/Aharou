@@ -255,11 +255,15 @@ class SkillMarketRepository @Inject constructor(
         )
     }
 
+    /** 检索型源：返回首个已配置的检索源 id（如 skills.sh）；没有则返回 null。 */
+    fun defaultSearchSourceId(): String? = sources().entries.firstOrNull { it.value.isSearch }?.key
+
     /**
-     * 详情页要的数据：文件清单 + SKILL.md 原文 + 风险提示。
+     * 详情页要的数据：文件清单 + SKILL.md 原文 + 风险提示 + 回填元数据。
      *
      * 文件清单优先用列表阶段已经拿到的；没有时（索引型源只给了个 zip 路径）按目录名补拉一次文件树。
      * 拉不到 SKILL.md 不算失败——[SkillDetail.skillMd] 为 null，由 UI 说明该源不提供在线预览。
+     * 目录源拉到 SKILL.md 后同时解析 frontmatter，把描述/版本等回填进 [SkillDetail.enrichedSkill] 并同步更新列表缓存。
      */
     suspend fun loadDetail(skill: MarketSkill): SkillDetail = withContext(Dispatchers.IO) {
         val coord = SkillRepoAccess.Coord(skill.host, skill.repo, skill.branch)
@@ -271,14 +275,53 @@ class SkillMarketRepository @Inject constructor(
         }
         val path = listOf(skill.dir, SKILL_FILE).filter { it.isNotBlank() }.joinToString("/")
         val text = fetchLimiter.withPermit { httpGetFirst(SkillRepoAccess.fileUrls(coord, path)) }
-        SkillDetail(files = files, skillMd = text, safety = SkillSafetyScan.scan(files, text))
+        val safety = SkillSafetyScan.scan(files, text)
+        val enriched = if (skill.isDirectory && text != null) {
+            val fallback = skill.dir.substringAfterLast('/').ifEmpty { skill.name }
+            val meta = SkillFrontmatter.parse(text, fallback, appLanguage)
+            skill.copy(
+                name = meta.name.ifBlank { skill.name },
+                displayName = meta.displayName.ifBlank { skill.displayName },
+                description = meta.description.ifBlank { skill.description },
+                version = meta.version.ifBlank { skill.version },
+                author = meta.author.ifBlank { skill.author },
+                license = meta.license.ifBlank { skill.license },
+                files = files,
+                safety = safety
+            ).also { updated ->
+                if (updated != skill) updateCachedSkill(skill, updated)
+            }
+        } else {
+            skill.copy(files = files, safety = safety)
+        }
+        SkillDetail(files = files, skillMd = text, safety = safety, enrichedSkill = enriched)
+    }
+
+    /** 目录源详情读到 SKILL.md 后回填磁盘列表缓存，让 MAX_ENRICH 之后的条目也能保留描述/版本与更新检测。 */
+    private suspend fun updateCachedSkill(original: MarketSkill, updated: MarketSkill) {
+        val source = sources()[original.sourceId] ?: return
+        if (!source.isDirectory) return
+        val cacheKey = marketCacheKey(original.sourceId, source, appLanguage)
+        val cached = readCache(cacheKey) ?: return
+        var changed = false
+        val patched = cached.map { item ->
+            if (item.sourceId == original.sourceId && item.host == original.host &&
+                item.repo == original.repo && item.branch == original.branch &&
+                item.dir == original.dir && item.isDirectory == original.isDirectory
+            ) {
+                changed = true
+                updated
+            } else item
+        }
+        if (changed) writeCache(cacheKey, patched)
     }
 
     /** 详情页的数据。[skillMd] 为 null = 这个技能在源里没有可读取的 SKILL.md（如只提供 zip 包）。 */
     data class SkillDetail(
         val files: List<String>,
         val skillMd: String?,
-        val safety: SkillSafety
+        val safety: SkillSafety,
+        val enrichedSkill: MarketSkill? = null
     )
 
     /**
@@ -292,6 +335,9 @@ class SkillMarketRepository @Inject constructor(
     ): SkillImportReport {
         if (location == null || scope == SkillScope.BUILTIN) {
             return SkillImportReport(emptyList(), fatal = SkillImportError.IO_FAILED)
+        }
+        if (scope == SkillScope.PROJECT && !location.hasProjectAccess) {
+            return SkillImportReport(emptyList(), fatal = SkillImportError.NO_WORKSPACE)
         }
         // 检索型源只给了技能名与所在仓库，不知道它在仓库里的哪个目录
         // （skills.sh 的 `pdf` 在 `anthropics/skills` 里其实是 `skills/pdf`），先定位再下载。
@@ -327,13 +373,15 @@ class SkillMarketRepository @Inject constructor(
             return SkillImportReport(emptyList())
         }
 
+        val provider = location.provider(scope)
+            ?: return SkillImportReport(emptyList(), fatal = SkillImportError.IO_FAILED)
         return withContext(Dispatchers.IO) {
             val report = skillRepository.importZip(
                 input = zipBytes.inputStream(),
                 fallbackName = skill.name,
                 scope = scope,
                 overwrite = true,
-                provider = location.provider(scope)
+                provider = provider
             )
             if (report.imported.isNotEmpty()) {
                 installRepository.save(location.root(scope), skill, report.imported)

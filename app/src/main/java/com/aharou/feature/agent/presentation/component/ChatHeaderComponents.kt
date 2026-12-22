@@ -89,9 +89,9 @@ internal fun ChatHeader(
     pluginLanguageTag: String = "zh-CN",
     onPluginEntry: (com.aharou.feature.plugin.domain.PluginUiEntry) -> Unit = {}
 ) {
-    // 顶栏工具收纳：Git / 终端 / 浏览器 收进一个按钮，展开时在原位覆盖成那三个入口。
-    // 展开态只改这一段，不弹浮层也不撑开新行。
-    var toolsExpanded by remember { mutableStateOf(false) }
+    // 顶栏工具收纳：窄屏下收进一个按钮；大屏模式（!showMenuButton）宽敞，默认直接展开
+    // Git / 终端 / 浏览器三入口，减少大屏频繁切换工作台时的二次点击。
+    var toolsExpanded by remember(showMenuButton) { mutableStateOf(!showMenuButton) }
     Surface(
         color = MaterialTheme.colorScheme.background
     ) {

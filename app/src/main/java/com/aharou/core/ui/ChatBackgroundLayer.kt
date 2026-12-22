@@ -32,10 +32,10 @@ internal fun ChatBackgroundLayer(
 ) {
     if (imageName.isNullOrBlank()) return
     val context = LocalContext.current
+    // 不在组合期主线程调 File.exists()：直接交给 Coil 在后台线程解码，文件缺失时 AsyncImage 静默不绘。
     val file = remember(imageName, dirName) {
-        File(context.filesDir, "$dirName/$imageName").takeIf { it.exists() }
+        File(context.filesDir, "$dirName/$imageName")
     }
-    if (file == null) return
 
     Box(modifier = modifier.fillMaxSize()) {
         AsyncImage(

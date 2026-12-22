@@ -720,9 +720,7 @@ class ContextCompactor @Inject constructor(
             // 摘要请求同样会把对话正文发给供应商，脱敏开着就走一遍掩码与回填
             val masker = outboundMaskerOrNull(generalSettingsRepository.privacyMaskingEnabled())
             val result = provider.complete(
-                systemPrompt = systemPrompt,
-                messages = messages.maskIfNeeded(masker),
-                tools = tools
+                systemPrompt = systemPrompt, messages = messages.maskIfNeeded(masker), tools = tools, reasoningEffort = "low"
             ).let { if (masker == null) it else it.restoredFromOutbound(masker) }
             response = result
             error = summarizeFailure(result)

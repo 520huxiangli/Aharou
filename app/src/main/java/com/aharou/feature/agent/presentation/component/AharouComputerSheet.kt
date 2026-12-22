@@ -101,6 +101,7 @@ internal fun AharouComputerSheet(
     messages: List<AgentUIMessage>,
     initialMessageId: String,
     browserPool: BrowserTabPool?,
+    liveOutputFor: (String) -> String? = { null },
     vdCapture: (suspend (Int) -> Bitmap?)? = null,
     onDismiss: () -> Unit,
 ) {
@@ -152,7 +153,10 @@ internal fun AharouComputerSheet(
                     fontWeight = FontWeight.SemiBold,
                 )
                 Spacer(Modifier.weight(1f))
-                ComputerActionButton(message = current)
+                ComputerActionButton(
+                    message = current,
+                    liveOutput = current?.id?.let(liveOutputFor),
+                )
             }
             HorizontalDivider(thickness = 0.5.dp)
 
@@ -171,8 +175,10 @@ internal fun AharouComputerSheet(
                 state = pagerState,
                 modifier = Modifier.fillMaxSize(),
             ) { page ->
+                val pageMsg = toolMessages[page]
                 ToolComputerPage(
-                    message = toolMessages[page],
+                    message = pageMsg,
+                    liveOutput = liveOutputFor(pageMsg.id),
                     browserPool = browserPool,
                     vdCapture = vdCapture,
                 )
@@ -183,11 +189,20 @@ internal fun AharouComputerSheet(
 
 /** 右上角动作钮：随工具类型分发（终端预填 / 打开浏览器 / 复制结果）。 */
 @Composable
-private fun ComputerActionButton(message: AgentUIMessage?) {
+private fun ComputerActionButton(
+    message: AgentUIMessage?,
+    liveOutput: String? = null,
+) {
     val clipboard = LocalClipboardManager.current
     val browserOpener = LocalBrowserOpener.current
     val terminalOpener = LocalTerminalOpener.current
-    var copyDone by remember { mutableStateOf(false) }
+    var copyDone by remember(message?.id) { mutableStateOf(false) }
+    LaunchedEffect(copyDone, message?.id) {
+        if (copyDone) {
+            delay(2000)
+            copyDone = false
+        }
+    }
 
     val shellCommand = message?.let {
         if (it.toolName == "Bash" || it.toolName == "terminal") extractComputerShellCommand(it.toolArgs) else null
@@ -217,7 +232,8 @@ private fun ComputerActionButton(message: AgentUIMessage?) {
         }
         else -> {
             IconButton(onClick = {
-                clipboard.setText(AnnotatedString(message?.content.orEmpty()))
+                val text = liveOutput?.takeIf { it.isNotBlank() } ?: message?.content.orEmpty()
+                clipboard.setText(AnnotatedString(text))
                 copyDone = true
             }) {
                 Icon(
@@ -233,13 +249,22 @@ private fun ComputerActionButton(message: AgentUIMessage?) {
 @Composable
 private fun ToolComputerPage(
     message: AgentUIMessage,
+    liveOutput: String?,
     browserPool: BrowserTabPool?,
     vdCapture: (suspend (Int) -> Bitmap?)? = null,
 ) {
-    val running = message.content.startsWith(SessionUseCase.PENDING_TOOL_MARKER) ||
+    val running = liveOutput != null ||
+        message.content.startsWith(SessionUseCase.PENDING_TOOL_MARKER) ||
         message.content.startsWith(SessionUseCase.LEGACY_PENDING_TOOL_MARKER)
-    // 结果解析只做一次：原实现每次重组都对完整工具结果跑一遍 JSONObject，超长结果自身就够卡。
-    val output = remember(message.id, message.content, running) { formatComputerOutput(message.content, running) }
+    // 运行中工具优先展示实时流式输出，只有尚未收到任何实时输出时才回退 "…"；
+    // 结果解析按 (id, content, liveOutput, running) 记忆化，避免重组重复跑 JSONObject。
+    val output = remember(message.id, message.content, liveOutput, running) {
+        if (!liveOutput.isNullOrBlank()) {
+            liveOutput
+        } else {
+            formatComputerOutput(message.content, running)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -314,12 +339,21 @@ private fun ToolComputerPage(
             }
         }
 
-        if (message.toolName == "Bash" || message.toolName == "terminal" || message.toolName == "browser") {
-            Text(
-                text = stringResource(R.string.computer_open_in_terminal_hint),
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+        when {
+            message.toolName == "Bash" || message.toolName == "terminal" -> {
+                Text(
+                    text = stringResource(R.string.computer_open_in_terminal_hint),
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            message.toolName == "browser" -> {
+                Text(
+                    text = stringResource(R.string.tool_action_open_browser),
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }

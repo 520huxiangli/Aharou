@@ -7,6 +7,8 @@ import com.aharou.feature.agent.data.local.dao.TodoItemDao
 import com.aharou.feature.agent.data.local.dao.ToolCallReceiptDao
 import com.aharou.feature.agent.data.local.entity.ChatSessionEntity
 import com.aharou.feature.agent.domain.checkpoint.CheckpointManager
+import com.aharou.feature.agent.domain.tool.ToolRegistry
+import dagger.Lazy
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
@@ -48,8 +50,14 @@ class SessionUseCaseWorkspaceDeletionTest {
         )
         coEvery { chatDao.getSubSessionsByParentOnce("grandchild") } returns emptyList()
 
-        val useCase = SessionUseCase(chatDao, messageDao, archives, todoDao, taskDao, receiptDao, checkpoints)
+        val registry = ToolRegistry()
+        registry.activate(listOf("a"), "/ws/other", "grandchild")
+        registry.activate(listOf("a"), "/ws/other", "unrelated")
+        val useCase = SessionUseCase(chatDao, messageDao, archives, todoDao, taskDao, receiptDao,
+            Lazy { checkpoints }, Lazy { registry })
         val deleted = useCase.deleteSessionsByWorkspace("/ws/a")
+        assertEquals(false, registry.isActivated("a", "/ws/other", "grandchild"))
+        assertEquals(true, registry.isActivated("a", "/ws/other", "unrelated"))
 
         assertEquals(3, deleted)
         val expectedIds = listOf("root", "sub", "grandchild")
@@ -89,8 +97,14 @@ class SessionUseCaseWorkspaceDeletionTest {
         coEvery { chatDao.getSubSessionsByParentOnce("sub2") } returns emptyList()
         coEvery { chatDao.getSubSessionsByParentOnce("grand1") } returns emptyList()
 
-        val useCase = SessionUseCase(chatDao, messageDao, archives, todoDao, taskDao, receiptDao, checkpoints)
+        val registry = ToolRegistry()
+        registry.activate(listOf("a"), "/ws", "root")
+        registry.activate(listOf("b"), "/ws", "grand1")
+        val useCase = SessionUseCase(chatDao, messageDao, archives, todoDao, taskDao, receiptDao,
+            Lazy { checkpoints }, Lazy { registry })
         val deletedIds = useCase.deleteSession("root")
+        assertEquals(false, registry.isActivated("a", "/ws", "root"))
+        assertEquals(false, registry.isActivated("b", "/ws", "grand1"))
 
         val expected = listOf("root", "sub1", "sub2", "grand1")
         assertEquals(expected, deletedIds)

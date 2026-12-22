@@ -34,6 +34,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.aharou.R
+import androidx.compose.runtime.Immutable
 import com.aharou.core.theme.Brand
 import com.aharou.core.theme.Spacing
 import com.aharou.core.ui.ChevronRotationStyle
@@ -231,6 +232,7 @@ internal fun dedupeChatItemKeys(items: List<ChatRenderItem>): List<ChatRenderIte
  *
  * internal（而非 private）是为了让 [buildChatItems] 的用例能断言渲染项，见 ToolGroupExpansionTest。
  */
+@Immutable
 internal data class ChatRenderItem(
     val message: AgentUIMessage,
     val key: String,

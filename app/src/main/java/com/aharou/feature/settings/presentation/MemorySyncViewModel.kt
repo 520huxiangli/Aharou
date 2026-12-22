@@ -35,10 +35,18 @@ class MemorySyncViewModel @Inject constructor(
     private val _outcome = MutableStateFlow<MemorySyncOutcome?>(null)
     val outcome: StateFlow<MemorySyncOutcome?> = _outcome.asStateFlow()
 
+    private val _hasToken = MutableStateFlow(false)
+    val hasToken: StateFlow<Boolean> = _hasToken.asStateFlow()
+
+    init {
+        refreshTokenState()
+    }
+
     fun repoUrl(): String = settings.repoUrl
 
     fun saveRepoUrl(url: String) {
         settings.repoUrl = url
+        refreshTokenState()
         // 排不排周期任务取决于「开关 + 地址」两者，地址改了要重排；顺手推一次，省得等下一个周期。
         scheduler.apply(force = true)
         if (settings.autoSync) syncNow()
@@ -84,34 +92,56 @@ class MemorySyncViewModel @Inject constructor(
     }
 
     /**
-     * 是否已为当前仓库主机配过访问令牌。
+     * 刷新当前仓库主机是否已配置访问令牌的状态。
      *
-     * 只看「有没有」不看值：[FileCredentialRepository] 在内存里缓存了整份凭据，这里不会读盘。
+     * 只看「有没有」不看值：[FileCredentialRepository] 在内存里缓存了整份凭据，这里不会阻塞主线程。
      */
-    suspend fun hasToken(): Boolean = repoHost()?.let { credentials.findForHost(it) != null } ?: false
+    fun refreshTokenState() {
+        viewModelScope.launch {
+            _hasToken.value = repoHost()?.let {
+                runCatching { credentials.findForHost(it) != null }.getOrDefault(false)
+            } ?: false
+        }
+    }
 
     /**
      * 保存访问令牌。
      *
      * 容器里的 git **只读** `~/.aharou/git-credentials`（credential helper 直读该文件），**不读凭据库**，
-     * 所以直接写 git 凭据；主机从仓库地址解析，用户名按 cnb 平台惯例固定。空串表示清除该主机凭据。
+     * 所以直接写 git 凭据；主机从仓库地址解析，用户名按平台惯例推导。空串表示清除该主机凭据。
      * 写后立刻同步一次，好让用户马上看到凭据到底能不能用。
+     *
+     * @return 成功触发保存返回 true；未填或无法解析仓库地址时通过 [outcome] 报错并返回 false。
      */
-    fun saveToken(token: String) {
-        val host = repoHost() ?: return
+    fun saveToken(token: String): Boolean {
+        val host = repoHost()
+        if (host == null) {
+            _outcome.value = MemorySyncOutcome(false, "请先填写有效的记忆仓库地址（https://…），再保存访问令牌")
+            return false
+        }
+        val username = defaultUsernameForHost(host)
         viewModelScope.launch {
             val existing = runCatching { credentials.findForHost(host) }.getOrNull()
             if (token.isBlank()) {
                 existing?.let { runCatching { credentials.delete(it.id) } }
+                _hasToken.value = false
             } else {
-                runCatching {
+                val saved = runCatching {
                     credentials.save(
-                        GitCredential(id = host, host = host, username = GIT_USERNAME, token = token),
+                        GitCredential(id = host, host = host, username = username, token = token),
                     )
+                }.isSuccess
+                if (saved) {
+                    _hasToken.value = true
+                } else {
+                    _outcome.value = MemorySyncOutcome(false, "访问令牌保存失败")
+                    refreshTokenState()
+                    return@launch
                 }
             }
             if (token.isNotBlank() && settings.autoSync) syncNow()
         }
+        return true
     }
 
     /** 仓库地址的主机名；没填或解析不出来时返回 null。 */
@@ -119,8 +149,11 @@ class MemorySyncViewModel @Inject constructor(
         java.net.URI(settings.repoUrl.trim()).host?.lowercase()?.takeIf { it.isNotBlank() }
     }.getOrNull()
 
-    private companion object {
-        /** cnb 平台的 git 用户名。 */
-        const val GIT_USERNAME = "cnb"
+    /** 按主流 Git 托管平台推导令牌登录的默认用户名，避免非 cnb 仓库认证失败。 */
+    private fun defaultUsernameForHost(host: String): String = when {
+        host == "cnb.cool" || host.endsWith(".cnb.cool") -> "cnb"
+        host == "github.com" || host.endsWith(".github.com") -> "x-access-token"
+        host.contains("gitlab") -> "oauth2"
+        else -> "git"
     }
 }

@@ -20,5 +20,6 @@ fun BrowserScreen(
         tabPool = tabPool,
         onDismiss = onNavigateBack,
         onTakeoverAgent = onTakeoverAgent,
+        embedded = embedded,
     )
 }

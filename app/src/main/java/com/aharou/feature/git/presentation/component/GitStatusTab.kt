@@ -42,6 +42,7 @@ import com.aharou.core.theme.Radius
 import com.aharou.core.theme.Spacing
 import com.aharou.core.theme.semanticColors
 import com.aharou.feature.git.domain.model.GitFileChange
+import com.aharou.feature.git.domain.model.GitPendingOperation
 import com.aharou.feature.git.domain.model.GitStash
 import com.aharou.feature.git.domain.model.GitStatus
 import compose.icons.FeatherIcons
@@ -90,7 +91,14 @@ internal fun StatusTab(
     onNavigateToCredentials: () -> Unit = {}
 ) {
     val s = status
-    val clean = s == null || (s.staged.isEmpty() && s.unstaged.isEmpty() && s.untracked.isEmpty() && s.conflicted.isEmpty())
+    val clean = s == null || (
+        s.staged.isEmpty() &&
+            s.unstaged.isEmpty() &&
+            s.untracked.isEmpty() &&
+            s.conflicted.isEmpty() &&
+            !s.isMerging &&
+            s.pendingOperation == GitPendingOperation.NONE
+        )
     val hasChanges = !clean
     var showUnstageAllConfirm by remember { mutableStateOf(false) }
     var showRevertAllConfirm by remember { mutableStateOf(false) }
@@ -286,13 +294,23 @@ internal fun StatusTab(
                 }
             }
         } else {
+            val activeOp = when {
+                ss.pendingOperation != GitPendingOperation.NONE -> ss.pendingOperation
+                ss.isMerging -> GitPendingOperation.MERGE
+                else -> GitPendingOperation.NONE
+            }
+            val abortLabelRes = when (activeOp) {
+                GitPendingOperation.REBASE -> R.string.git_action_abort_rebase
+                GitPendingOperation.CHERRY_PICK -> R.string.git_action_abort_cherry_pick
+                GitPendingOperation.MERGE, GitPendingOperation.NONE -> R.string.git_action_abort_merge
+            }
             // 存在冲突时高亮提示并列出冲突文件
             if (ss.conflicted.isNotEmpty()) {
                 item(key = "conflicted-header") {
                     GroupHeaderWithAction(
                         title = stringResource(R.string.git_conflicted_count, ss.conflicted.size),
-                        actionLabel = if (ss.isMerging) stringResource(R.string.git_action_abort_merge) else "",
-                        actionEnabled = !busy,
+                        actionLabel = if (activeOp == GitPendingOperation.NONE) "" else stringResource(abortLabelRes),
+                        actionEnabled = !busy && activeOp != GitPendingOperation.NONE,
                         onAction = { showAbortMergeConfirm = true }
                     )
                 }
@@ -309,7 +327,17 @@ internal fun StatusTab(
                         )
                     }
                 }
-            } else if (ss.isMerging) {
+            } else if (activeOp != GitPendingOperation.NONE) {
+                val bannerTitleRes = when (activeOp) {
+                    GitPendingOperation.REBASE -> R.string.git_rebase_pending_title
+                    GitPendingOperation.CHERRY_PICK -> R.string.git_cherry_pick_pending_title
+                    GitPendingOperation.MERGE, GitPendingOperation.NONE -> R.string.git_merge_pending_title
+                }
+                val bannerHintRes = when (activeOp) {
+                    GitPendingOperation.REBASE -> R.string.git_rebase_pending_hint
+                    GitPendingOperation.CHERRY_PICK -> R.string.git_cherry_pick_pending_hint
+                    GitPendingOperation.MERGE, GitPendingOperation.NONE -> R.string.git_merge_pending_hint
+                }
                 item(key = "merging-banner") {
                     Surface(
                         color = MaterialTheme.semanticColors.warning.copy(alpha = 0.12f),
@@ -324,19 +352,19 @@ internal fun StatusTab(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    stringResource(R.string.git_merge_pending_title),
+                                    stringResource(bannerTitleRes),
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.semanticColors.warning
                                 )
                                 Text(
-                                    stringResource(R.string.git_merge_pending_hint),
+                                    stringResource(bannerHintRes),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                             TextButton(onClick = { showAbortMergeConfirm = true }, enabled = !busy) {
-                                Text(stringResource(R.string.git_action_abort_merge), color = MaterialTheme.colorScheme.error)
+                                Text(stringResource(abortLabelRes), color = MaterialTheme.colorScheme.error)
                             }
                         }
                     }
@@ -461,15 +489,26 @@ internal fun StatusTab(
     }
 
     if (showAbortMergeConfirm) {
+        val op = status?.pendingOperation ?: GitPendingOperation.NONE
+        val titleRes = when (op) {
+            GitPendingOperation.REBASE -> R.string.git_action_abort_rebase
+            GitPendingOperation.CHERRY_PICK -> R.string.git_action_abort_cherry_pick
+            GitPendingOperation.MERGE, GitPendingOperation.NONE -> R.string.git_action_abort_merge
+        }
+        val confirmRes = when (op) {
+            GitPendingOperation.REBASE -> R.string.git_abort_rebase_confirm
+            GitPendingOperation.CHERRY_PICK -> R.string.git_abort_cherry_pick_confirm
+            GitPendingOperation.MERGE, GitPendingOperation.NONE -> R.string.git_abort_merge_confirm
+        }
         AlertDialog(
             onDismissRequest = { showAbortMergeConfirm = false },
-            title = { Text(stringResource(R.string.git_action_abort_merge)) },
-            text = { Text(stringResource(R.string.git_abort_merge_confirm)) },
+            title = { Text(stringResource(titleRes)) },
+            text = { Text(stringResource(confirmRes)) },
             confirmButton = {
                 TextButton(onClick = {
                     showAbortMergeConfirm = false
                     onAbortMerge()
-                }) { Text(stringResource(R.string.git_action_abort_merge), color = MaterialTheme.colorScheme.error) }
+                }) { Text(stringResource(titleRes), color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
                 TextButton(onClick = { showAbortMergeConfirm = false }) { Text(stringResource(R.string.common_cancel)) }

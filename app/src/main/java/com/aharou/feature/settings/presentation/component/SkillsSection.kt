@@ -81,7 +81,7 @@ internal fun SkillsSection(
     onExport: (SkillUiEntry) -> Unit,
     onOpenDetail: (SkillUiEntry) -> Unit,
     archived: List<SkillRepository.ArchivedSkill> = emptyList(),
-    onRestoreArchived: (SkillRepository.ArchivedSkill) -> Unit = {}
+    onRestoreArchived: (SkillRepository.ArchivedSkill, (Boolean, Int?) -> Unit) -> Unit = { _, _ -> }
 ) {
     // 已禁用的沉到组末尾：禁用项一多，混在中间会把启用的冲散。
     val builtinSkills = entries.filter { it.builtin }.sortedBy { it.disabled }
@@ -613,5 +613,6 @@ private fun SkillImportError.messageRes(): Int = when (this) {
     SkillImportError.NO_SKILL_FOUND -> R.string.skills_import_error_no_skill
     SkillImportError.INVALID_ARCHIVE -> R.string.skills_import_error_invalid_archive
     SkillImportError.UNSUPPORTED_FILE -> R.string.skills_import_error_unsupported_file
+    SkillImportError.NO_WORKSPACE -> R.string.memory_error_no_workspace
     SkillImportError.IO_FAILED -> R.string.skills_import_error_io
 }

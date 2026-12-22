@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -19,6 +20,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -26,6 +28,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,6 +44,7 @@ import com.aharou.R
 import com.aharou.core.theme.Spacing
 import com.aharou.core.theme.semanticColors
 import com.aharou.core.ui.AppTextField
+import com.aharou.feature.agent.domain.skill.SkillScope
 import com.aharou.feature.agent.domain.skill.market.MarketSkill
 import com.aharou.feature.agent.domain.skill.market.SkillCategories
 import com.aharou.feature.agent.domain.skill.market.SkillSafety
@@ -63,7 +67,11 @@ internal fun SkillMarketSection(
     skills: List<MarketSkillUi>,
     translations: Map<String, SkillTranslation>,
     categories: Map<String, List<String>>,
+    categorizing: Boolean,
     updatedAt: Map<String, Long>,
+    scope: SkillScope,
+    installingSkillKey: String?,
+    onScopeChange: (SkillScope) -> Unit,
     onNeedCategories: () -> Unit,
     loading: Boolean,
     alert: MarketAlert?,
@@ -72,6 +80,7 @@ internal fun SkillMarketSection(
     onInstall: (MarketSkill) -> Unit,
     onLoadRepo: (String) -> Unit,
     onSearch: (String, String) -> Unit,
+    onSearchOnline: (String) -> Unit,
     onOpenDetail: (MarketSkill) -> Unit
 ) {
     var repoInput by remember { mutableStateOf("") }
@@ -79,6 +88,14 @@ internal fun SkillMarketSection(
     var category by remember { mutableStateOf<String?>(null) }
     var sortMode by remember { mutableStateOf(MarketSort.Default) }
     var sortMenuOpen by remember { mutableStateOf(false) }
+
+    val hasUpdatedAt = remember(updatedAt) { updatedAt.values.any { it > 0L } }
+    val availableSorts = remember(hasUpdatedAt) {
+        if (hasUpdatedAt) MarketSort.entries else MarketSort.entries.filter { it != MarketSort.Updated }
+    }
+    LaunchedEffect(hasUpdatedAt) {
+        if (!hasUpdatedAt && sortMode == MarketSort.Updated) sortMode = MarketSort.Default
+    }
 
     // 分类筛选与排序都在本地做：列表本来就在内存里，不必再问服务端一次
     val visible = remember(skills, category, sortMode, categories, updatedAt) {
@@ -119,6 +136,28 @@ internal fun SkillMarketSection(
                 }
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
+            ) {
+                Text(
+                    text = stringResource(R.string.skills_editor_scope),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FilterChip(
+                    selected = scope == SkillScope.GLOBAL,
+                    onClick = { onScopeChange(SkillScope.GLOBAL) },
+                    label = { Text(stringResource(R.string.skills_scope_global)) }
+                )
+                FilterChip(
+                    selected = scope == SkillScope.PROJECT,
+                    onClick = { onScopeChange(SkillScope.PROJECT) },
+                    label = { Text(stringResource(R.string.skills_scope_project)) }
+                )
+            }
+
             // 分类筛选（全部 + 固定词表）+ 排序：标签是写死的，列表一出来就显示，
             // 打标只负责往标签里填技能；没填完时点分类给「正在分类」提示
             if (skills.isNotEmpty()) {
@@ -157,7 +196,7 @@ internal fun SkillMarketSection(
                             )
                         }
                         DropdownMenu(expanded = sortMenuOpen, onDismissRequest = { sortMenuOpen = false }) {
-                            MarketSort.entries.forEach { mode ->
+                            availableSorts.forEach { mode ->
                                 DropdownMenuItem(
                                     text = { Text(stringResource(mode.labelRes)) },
                                     onClick = {
@@ -191,24 +230,32 @@ internal fun SkillMarketSection(
                 }
             }
 
-            // 两个框都常驻：上面填网页地址（可单独点「加载」），下面填关键词。
-            // 地址框填了内容时，搜索就在那个仓库里筛；空着才走全网检索。
+            // 本地输入即筛（不设 2 字门槛）；需要查全网技能站时点右侧按钮走在线检索。
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
             ) {
                 AppTextField(
                     value = query,
-                    onValueChange = { query = it },
+                    onValueChange = { next ->
+                        query = next
+                        if (repoInput.isBlank()) onSearch(next, "")
+                    },
                     modifier = Modifier.weight(1f),
                     placeholder = stringResource(R.string.skills_market_search_hint),
                     singleLine = true,
-                    keyboardActions = KeyboardActions(onDone = { onSearch(query, repoInput) })
+                    keyboardActions = KeyboardActions(onDone = {
+                        if (repoInput.isNotBlank()) onSearch(query, repoInput)
+                        else if (query.trim().length >= 2) onSearchOnline(query)
+                        else onSearch(query, "")
+                    })
                 )
-                // 检索接口要求关键词至少 2 个字，不够就置灰，省得白跑一趟
                 TextButton(
-                    onClick = { onSearch(query, repoInput) },
-                    enabled = query.trim().length >= 2 && !loading
+                    onClick = {
+                        if (repoInput.isNotBlank()) onSearch(query, repoInput)
+                        else onSearchOnline(query)
+                    },
+                    enabled = (if (repoInput.isNotBlank()) query.isNotBlank() else query.trim().length >= 2) && !loading
                 ) {
                     Text(stringResource(R.string.skills_market_search))
                 }
@@ -237,8 +284,7 @@ internal fun SkillMarketSection(
                 verticalArrangement = Arrangement.spacedBy(Spacing.sm)
             ) {
                 if (visible.isEmpty()) {
-                    // 打标还没铺满时别说「这个分类没有技能」——那会让人以为源里真没有
-                    val categorizing = categories.size < skills.size
+                    // 由控制器明确报告后台分类打标是否仍在进行
                     item {
                         MarketHint(
                             stringResource(
@@ -249,7 +295,13 @@ internal fun SkillMarketSection(
                     }
                 }
                 items(visible, key = { ui -> "${ui.skill.sourceId}@${ui.skill.repo}@${ui.skill.dir}@${ui.skill.name}" }) { ui ->
-                    MarketSkillRow(ui, translations, onInstall, onOpenDetail)
+                    MarketSkillRow(
+                        ui = ui,
+                        translations = translations,
+                        installingSkillKey = installingSkillKey,
+                        onInstall = onInstall,
+                        onOpenDetail = onOpenDetail
+                    )
                 }
                 item { Spacer(modifier = Modifier.padding(bottom = Spacing.xl)) }
             }
@@ -264,12 +316,16 @@ internal fun SkillMarketSection(
 private fun MarketSkillRow(
     ui: MarketSkillUi,
     translations: Map<String, SkillTranslation>,
+    installingSkillKey: String?,
     onInstall: (MarketSkill) -> Unit,
     onOpenDetail: (MarketSkill) -> Unit
 ) {
     val skill = ui.skill
+    val skillKey = skill.translationKey()
+    val isThisInstalling = installingSkillKey == skillKey
+    val anyInstalling = installingSkillKey != null
     // 仓库只给英文的条目：模型翻好后标题与描述都换成中文（英文原名留在下面那行小字里）
-    val translation = translations[skill.translationKey()]
+    val translation = translations[skillKey]
     val title = translation?.name?.takeIf { it.isNotBlank() }
         ?: skill.displayName.ifBlank { skill.name }
     val description = translation?.description?.takeIf { it.isNotBlank() } ?: skill.description
@@ -335,7 +391,14 @@ private fun MarketSkillRow(
         Spacer(modifier = Modifier.width(Spacing.sm))
 
         when {
-            ui.hasUpdate -> TextButton(onClick = { onInstall(skill) }) {
+            isThisInstalling -> CircularProgressIndicator(
+                modifier = Modifier.size(18.dp),
+                strokeWidth = 2.dp
+            )
+            ui.hasUpdate -> TextButton(
+                onClick = { onInstall(skill) },
+                enabled = !anyInstalling
+            ) {
                 Text(stringResource(R.string.skills_market_update))
             }
             ui.installed -> Text(
@@ -343,7 +406,10 @@ private fun MarketSkillRow(
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.semanticColors.subtleText
             )
-            else -> TextButton(onClick = { onInstall(skill) }) {
+            else -> TextButton(
+                onClick = { onInstall(skill) },
+                enabled = !anyInstalling
+            ) {
                 Text(stringResource(R.string.skills_market_install))
             }
         }

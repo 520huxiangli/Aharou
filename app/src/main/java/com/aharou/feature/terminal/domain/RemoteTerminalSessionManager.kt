@@ -48,6 +48,10 @@ private const val EXIT_MARKER_GRACE_MS = 1_500L
 private const val EXIT_MARKER_POLL_MS = 1_000L
 /** 匹配命令退出标记 `[command exited: N]` 的定位前缀。 */
 private const val EXIT_MARKER_PREFIX = "[command exited: "
+/** 兜底监控每轮只读屏幕尾部 60 行（含已滚出屏幕的历史行），不再每轮主线程拼 2000 行 transcript。 */
+private const val EXIT_MARKER_TAIL_ROWS = 60
+/** getSelectedText 列上界：传大于真实列数的值由 TerminalBuffer 内部钳制。 */
+private const val TAIL_SELECT_MAX_COLUMNS = 4096
 
 /** 插件原始输出队列容量；写端丢最早数据，读端按自己的 offset 感知截断。 */
 private const val OUTPUT_CHANNEL_CAPACITY = 64
@@ -220,7 +224,8 @@ class RemoteTerminalSessionManager @Inject constructor(
             connection.startShellSession().also { it.allocateDefaultPTY() }.startShell()
         }
         val backend = SshShellBackend(shell)
-        val termSession = TerminalSession(TRANSCRIPT_ROWS, AppRemoteSessionClient(), backend)
+        val client = AppRemoteSessionClient()
+        val termSession = TerminalSession(TRANSCRIPT_ROWS, client, backend)
         termSession.updateSize(DEFAULT_COLUMNS, DEFAULT_ROWS)
         // shell 登录后默认在 home，先 cd 到当前工作区，与命令执行链路（RemoteSshEngine.buildCdCommand）保持一致：
         // 先 cd 真实工作区路径，再在 ~/workspace 指向同一物理目录时才切过去（用户自建同名真实目录时
@@ -234,12 +239,8 @@ class RemoteTerminalSessionManager @Inject constructor(
             )
         }
         if (command != null) {
-            // sshj 的 Session.Shell 没有退出状态（SshShellBackend.waitForExit 恒 0），真实退出码只能靠命令
-            // 回显的 `[command exited: N]` 标记解析；notify 时 `exit $ec` 让 shell 自然结束触发 onFinished，
-            // 非 notify 时 `exec /bin/sh` 保活供后续复用（与本地 TerminalSessionManager 的三件套一致）。
-            val afterCommand = if (notify || exitOnFinish) "; exit \$ec" else "; exec /bin/sh"
-            val init = "$command; ec=\$?; echo \"[command exited: \$ec]\"$afterCommand"
-            termSession.write(init + "\n")
+            val resumeShell = if (notify || exitOnFinish) null else "/bin/sh"
+            termSession.write(terminalCommandScript(command, resumeShell) + "\n")
         }
         val tab = TerminalTab(
             id = id,
@@ -253,6 +254,7 @@ class RemoteTerminalSessionManager @Inject constructor(
             sourceSessionId = sourceSessionId,
             workspacePath = wsPath,
             ownerPluginId = ownerPluginId,
+            client = client,
             runState = RunState.Running
         )
         addTab(tab)
@@ -299,6 +301,17 @@ class RemoteTerminalSessionManager @Inject constructor(
      */
     private suspend fun readTabOutputOnMain(id: String): String? =
         withContext(Dispatchers.Main) { getTabOutput(id) }
+
+    /** 只读屏幕尾部 [rows] 行，供退出监控与退出码解析，避免每秒在主线程拼整份 2000 行 transcript。 */
+    private suspend fun readTabTailOnMain(id: String, rows: Int): String? =
+        withContext(Dispatchers.Main) {
+            val tab = tab(id) ?: return@withContext null
+            runCatching {
+                tab.session.emulator?.screen
+                    ?.getSelectedText(0, -rows, TAIL_SELECT_MAX_COLUMNS, Int.MAX_VALUE)
+                    ?.trimEnd('\n')
+            }.getOrNull() ?: ""
+        }
 
     override fun listTabs(): List<TabInfo> = _tabs.value
         .filter { it.ownerPluginId == null }
@@ -451,45 +464,41 @@ class RemoteTerminalSessionManager @Inject constructor(
         monitorScope.launch {
             var waited = 0L
             while (waited <= EXIT_MARKER_GRACE_MS) {
-                val output = readTabOutputOnMain(tabId) ?: ""
-                val code = extractExitCode(output)
+                val tail = readTabTailOnMain(tabId, EXIT_MARKER_TAIL_ROWS) ?: ""
+                val code = extractExitCode(tail)
                 if (code != null) {
-                    finalizeTab(tabId, code, output)
+                    finalizeTab(tabId, code, tail)
                     return@launch
                 }
                 delay(50)
                 waited += 50
             }
-            finalizeTab(tabId, fallbackExitCode, readTabOutputOnMain(tabId))
+            finalizeTab(tabId, fallbackExitCode, readTabTailOnMain(tabId, EXIT_MARKER_TAIL_ROWS))
         }
     }
 
     /**
      * 完成兜底监控：notify 命令以 `exit $ec` 结束本应触发 onFinished，但网络/回调异常时可能不触发。
-     * 轮询屏幕缓冲，一旦出现退出标记即收尾；输出无增长时跳过扫描，避免长命令期间持续占 CPU。
+     * 每轮仅读屏幕尾部 60 行检测退出标记，不再每秒在主线程拼 2000 行 transcript。
      */
     private fun monitorBackgroundExit(tabId: String) {
         monitorScope.launch {
-            var lastOutputLen = -1
             while (true) {
                 val tab = tab(tabId) ?: return@launch
                 if (tab.runState !is RunState.Running) return@launch
-                val output = readTabOutputOnMain(tabId) ?: return@launch
-                if (output.length != lastOutputLen) {
-                    lastOutputLen = output.length
-                    val code = extractExitCode(output)
-                    if (code != null) {
-                        finalizeTab(tabId, code, output)
-                        return@launch
-                    }
+                val tail = readTabTailOnMain(tabId, EXIT_MARKER_TAIL_ROWS) ?: return@launch
+                val code = extractExitCode(tail)
+                if (code != null) {
+                    finalizeTab(tabId, code, tail)
+                    return@launch
                 }
                 delay(EXIT_MARKER_POLL_MS)
             }
         }
     }
 
-    /** 远程模式的 [TerminalSessionClient] 实现，回调与本地一致。 */
-    private inner class AppRemoteSessionClient : TerminalSessionClient {
+    /** 远程模式的 [TerminalSessionClient] 实现，回调与本地一致，支持动态光标样式。 */
+    internal inner class AppRemoteSessionClient(var cursorStyle: Int = 0) : TerminalSessionClient {
         override fun onTextChanged(changedSession: TerminalSession) {
             _tabs.value.firstOrNull { it.session === changedSession }?.view?.onScreenUpdated()
         }
@@ -516,9 +525,11 @@ class RemoteTerminalSessionManager @Inject constructor(
             session?.write(bytes, 0, bytes.size)
         }
         override fun onBell(session: TerminalSession) {}
-        override fun onColorsChanged(session: TerminalSession) {}
+        override fun onColorsChanged(session: TerminalSession) {
+            _tabs.value.firstOrNull { it.session === session }?.view?.onScreenUpdated()
+        }
         override fun onTerminalCursorStateChange(state: Boolean) {}
-        override fun getTerminalCursorStyle(): Int? = null
+        override fun getTerminalCursorStyle(): Int? = cursorStyle
         override fun logError(tag: String?, message: String?) { FileLogger.e(tag ?: TAG, message ?: "") }
         override fun logWarn(tag: String?, message: String?) { FileLogger.w(tag ?: TAG, message ?: "") }
         override fun logInfo(tag: String?, message: String?) { FileLogger.i(tag ?: TAG, message ?: "") }

@@ -27,12 +27,31 @@ class MemoryRepository @Inject constructor(
     fun listMemories(projectRoot: String?, scope: MemoryScope? = null): List<Memory> =
         collectMemories(projectRoot, scope, includePending = true)
 
-    private fun collectMemories(projectRoot: String?, scope: MemoryScope?, includePending: Boolean): List<Memory> {
+    private fun collectMemories(
+        projectRoot: String?,
+        scope: MemoryScope?,
+        includePending: Boolean,
+        includeLocalConflicts: Boolean = false,
+    ): List<Memory> {
         val memories = if (scope != null) listMemoriesInScope(scope, projectRoot) else
             listMemoriesInScope(MemoryScope.GLOBAL, projectRoot) + listMemoriesInScope(MemoryScope.PROJECT, projectRoot)
-        // 项目里的待确认候选不能遮住全局同名的正式条目。
-        val eligible = if (includePending) memories else memories.filterNot { it.pending }
-        return if (scope != null) eligible else eligible.associateBy { it.name.lowercase() }.values.toList()
+        // 项目里的待确认候选不能遮住全局同名的正式条目；
+        // 但跨设备同步冲突的本机侧条目仍在本机生效，需放行进入提示词渲染（由 MemoryPromptRenderer 标出 LOCAL_CONFLICT_LABEL）。
+        val eligible = if (includePending) memories else memories.filter {
+            !it.pending || (includeLocalConflicts && isLocalSideConflict(it))
+        }
+        if (scope != null) return eligible
+        // listMemories（includePending=true）保持历史约定：同名始终项目级优先；
+        // listMemoriesForPrompt（includePending=false）归并时，确保全局已确认正式条目不被项目级 pending（含本机冲突）遮蔽。
+        if (includePending) return eligible.associateBy { it.name.lowercase() }.values.toList()
+        val merged = LinkedHashMap<String, Memory>(eligible.size)
+        for (memory in eligible) {
+            val key = memory.name.lowercase()
+            val previous = merged[key]
+            if (previous != null && !previous.pending && memory.pending) continue
+            merged[key] = memory
+        }
+        return merged.values.toList()
     }
 
     fun listMemoriesInScope(scope: MemoryScope, projectRoot: String?): List<Memory> =
@@ -82,7 +101,7 @@ class MemoryRepository @Inject constructor(
         allowedScope: MemoryScope? = null
     ): List<Memory> {
         val normalizedQuery = query?.trim()?.lowercase().orEmpty()
-        return collectMemories(projectRoot, allowedScope, includePending = false)
+        return collectMemories(projectRoot, allowedScope, includePending = false, includeLocalConflicts = true)
             // 事件类（某次测试结果、某天的排查记录）只留档：它们不是跨会话仍成立的知识，
             // 留在清单里只会把真正该被记住的东西挤淡。需要时靠 memory(action=search/read) 取回。
             .filter { it.type.injected }
@@ -177,25 +196,25 @@ class MemoryRepository @Inject constructor(
         frequencies: Map<String, Int>
     ): Double {
         if (query.isEmpty()) return 0.0
-        var score = weightedHits(memory.keywords.flatMap { termsOf(it) }, query, total, frequencies) *
-            KEYWORD_HIT_WEIGHT
-        score += weightedHits(termsOf(memory.name), query, total, frequencies) * NAME_HIT_WEIGHT
+        val termIndex = termIndexOf(memory)
+        var score = weightedHits(termIndex.keywordTerms, query, total, frequencies) * KEYWORD_HIT_WEIGHT
+        score += weightedHits(termIndex.nameTerms, query, total, frequencies) * NAME_HIT_WEIGHT
         // description 命中数封顶：散文越长越容易碰巧命中，不封顶会让它压过 keywords。
         score += weightedHits(
-            termsOf(memory.description), query, total, frequencies, MAX_DESCRIPTION_HITS
+            termIndex.descriptionTerms, query, total, frequencies, MAX_DESCRIPTION_HITS
         ) * DESCRIPTION_HIT_WEIGHT
         return score * recencyFactor(memory)
     }
 
-    /** [terms] 去重后，取出现在 [query] 里的词，按稀有度（IDF）降序累加，最多 [cap] 个。 */
+    /** [terms] 取出现在 [query] 里的词，按稀有度（IDF）降序累加，最多 [cap] 个。 */
     private fun weightedHits(
-        terms: List<String>,
+        terms: Set<String>,
         query: String,
         total: Int,
         frequencies: Map<String, Int>,
         cap: Int = Int.MAX_VALUE
     ): Double =
-        terms.toHashSet()
+        terms
             .filter { it in query }
             .map { idf(it, total, frequencies) }
             .sortedDescending()
@@ -206,14 +225,20 @@ class MemoryRepository @Inject constructor(
     private fun idf(term: String, total: Int, frequencies: Map<String, Int>): Double =
         ln((total + 1.0) / ((frequencies[term] ?: 0) + 1.0)) + 1.0
 
-    /** 每个可命中词出现在多少条记忆里：IDF 的原料。同一个词在一条记忆里出现多次只计一次。 */
-    private fun documentFrequencies(memories: List<Memory>): Map<String, Int> {
+    /**
+     * 每个可命中词出现在多少条记忆里：IDF 的原料。同一个词在一条记忆里出现多次只计一次。
+     *
+     * [includeContent] 为 false 时只统计元信息（供注入排序与相似度），为 true 时统计全字段
+     * （供 `searchMemories`），避免只在正文出现的常见词因为未进频次表而拿到虚高的满分 IDF。
+     */
+    private fun documentFrequencies(
+        memories: List<Memory>,
+        includeContent: Boolean = false
+    ): Map<String, Int> {
         val frequencies = HashMap<String, Int>()
         for (memory in memories) {
-            val terms = HashSet<String>()
-            memory.keywords.forEach { terms.addAll(termsOf(it)) }
-            terms.addAll(termsOf(memory.name))
-            terms.addAll(termsOf(memory.description))
+            val termIndex = termIndexOf(memory)
+            val terms = if (includeContent) termIndex.allTerms else termIndex.metadataTerms
             for (term in terms) frequencies[term] = (frequencies[term] ?: 0) + 1
         }
         return frequencies
@@ -247,7 +272,8 @@ class MemoryRepository @Inject constructor(
     internal fun termsOf(text: String): List<String> = rawTermsOf(text) + bigramsOf(text)
 
     /**
-     * 原始词：实体串 + 按「非字母数字」切分后的词。
+     * 原始词：实体串 + 按「非字母数字」切分，并进一步拆开中英混排（如 `Git推送`）与驼峰标识
+     * （如 `MemorySyncManager`）后的词。
      *
      * 检索噪音就靠这个区分——用户输的整串中文词几乎不会原样出现在条目里，能对上的只有
      * bigram 碎片（「完全生僻词」撞上「完全」），所以只有原始词命中才算真匹配。
@@ -257,15 +283,23 @@ class MemoryRepository @Inject constructor(
         val terms = LinkedHashSet<String>()
         terms += MemoryEntities.extract(text)
         for (raw in TERM_SPLIT.split(text)) {
-            val token = raw.lowercase()
-            if (token.length < MIN_TERM_LENGTH || token in STOP_WORDS) continue
-            terms += token
-            // 长句不带标点时整串连在一起，带疑问或连接虚词后缀会把 coverageOf 稀释到阈值以下；
-            // 按功能虚词拆出核心实词子段，保留原串兼容精确匹配，同时让实词片段能独立命中。
-            if (token.length >= CJK_PHRASE_SPLIT_MIN_LENGTH && token.all { isCjk(it) }) {
-                for (part in CJK_FUNCTION_SPLIT.split(token)) {
-                    if (part.length >= MIN_TERM_LENGTH && part !in STOP_WORDS) {
-                        terms += part
+            if (raw.isEmpty()) continue
+            val lower = raw.lowercase()
+            if (lower.length >= MIN_TERM_LENGTH && lower !in STOP_WORDS) {
+                terms += lower
+            }
+            for (segment in segmentMixedToken(raw)) {
+                val segLower = segment.lowercase()
+                if (segLower.length >= MIN_TERM_LENGTH && segLower !in STOP_WORDS) {
+                    terms += segLower
+                }
+                // 长句不带标点时整串连在一起，带疑问或连接虚词后缀会把 coverageOf 稀释到阈值以下；
+                // 按功能虚词拆出核心实词子段，保留原串兼容精确匹配，同时让实词片段能独立命中。
+                if (segLower.length >= CJK_PHRASE_SPLIT_MIN_LENGTH && segLower.all { isCjk(it) }) {
+                    for (part in CJK_FUNCTION_SPLIT.split(segLower)) {
+                        if (part.length >= MIN_TERM_LENGTH && part !in STOP_WORDS) {
+                            terms += part
+                        }
                     }
                 }
             }
@@ -273,19 +307,73 @@ class MemoryRepository @Inject constructor(
         return terms.toList()
     }
 
-    /** 纯 CJK 词的字符二元组：弥补中文无空格分词，整串中文词几乎不会原样出现在用户输入里。 */
+    /** 纯 CJK 词段的字符二元组：对中英混排拆分后的 CJK 段同样展开，弥补中文无空格分词。 */
     private fun bigramsOf(text: String): List<String> {
         if (text.isBlank()) return emptyList()
         val terms = ArrayList<String>()
         for (raw in TERM_SPLIT.split(text)) {
-            val token = raw.lowercase()
-            if (token.length < MIN_TERM_LENGTH || token in STOP_WORDS) continue
-            if (token.length < CJK_BIGRAM_MIN_LENGTH || !token.all { isCjk(it) }) continue
-            for (i in 0 until token.length - 1) {
-                terms += token.substring(i, i + 2)
+            if (raw.isEmpty()) continue
+            for (segment in segmentMixedToken(raw)) {
+                val token = segment.lowercase()
+                if (token.length < MIN_TERM_LENGTH || token in STOP_WORDS) continue
+                if (token.length < CJK_BIGRAM_MIN_LENGTH || !token.all { isCjk(it) }) continue
+                for (i in 0 until token.length - 1) {
+                    terms += token.substring(i, i + 2)
+                }
             }
         }
         return terms
+    }
+
+    /**
+     * 把单个字母数字串按「连续 CJK / 连续 ASCII / 驼峰边界」切开，同时保留整段 ASCII 以便精确命中。
+     *
+     * 例：`Git推送` → `["Git", "推送"]`；`Compose列表` → `["Compose", "列表"]`；
+     * `MemorySyncManager` → `["MemorySyncManager", "Memory", "Sync", "Manager"]`。
+     */
+    private fun segmentMixedToken(raw: String): List<String> {
+        if (raw.isEmpty()) return emptyList()
+        val runs = ArrayList<String>(4)
+        var start = 0
+        var prevCjk = isCjk(raw[0])
+        for (i in 1 until raw.length) {
+            val curCjk = isCjk(raw[i])
+            if (curCjk != prevCjk) {
+                runs += raw.substring(start, i)
+                start = i
+                prevCjk = curCjk
+            }
+        }
+        runs += raw.substring(start)
+
+        val out = ArrayList<String>(runs.size * 2)
+        for (run in runs) {
+            out += run
+            if (!isCjk(run[0])) {
+                splitCamelCase(run, out)
+            }
+        }
+        return out
+    }
+
+    /** 按驼峰边界（`aB` 或 `ABCd` → `AB` + `Cd`）拆分 ASCII 标识符。 */
+    private fun splitCamelCase(token: String, out: MutableList<String>) {
+        if (token.length < 3) return
+        var start = 0
+        for (i in 1 until token.length) {
+            val prev = token[i - 1]
+            val cur = token[i]
+            val next = if (i + 1 < token.length) token[i + 1] else '\u0000'
+            val boundary = (cur.isUpperCase() && (prev.isLowerCase() || prev.isDigit())) ||
+                (cur.isUpperCase() && prev.isUpperCase() && next.isLowerCase())
+            if (boundary) {
+                if (i - start >= MIN_TERM_LENGTH) out += token.substring(start, i)
+                start = i
+            }
+        }
+        if (start > 0 && token.length - start >= MIN_TERM_LENGTH) {
+            out += token.substring(start)
+        }
     }
 
     /**
@@ -293,12 +381,40 @@ class MemoryRepository @Inject constructor(
      */
     private fun isCjk(ch: Char): Boolean = ch.code in 0x4E00..0x9FFF
 
-    /** 条目全文索引：关键词、名称、描述与正文的切词合集，检索命中判定用。 */
-    private fun indexTermsOf(memory: Memory): Set<String> = buildSet {
-        memory.keywords.forEach { addAll(termsOf(it)) }
-        addAll(termsOf(memory.name))
-        addAll(termsOf(memory.description))
-        addAll(termsOf(memory.content))
+    /** 条目切词索引（走 [MemoryFileCache.termIndexOf] 惰性缓存，避免每次检索全库重切正文）。 */
+    private fun termIndexOf(memory: Memory): MemoryFileCache.TermIndex =
+        MemoryFileCache.termIndexOf(memory) { mem ->
+            val keywordTerms = HashSet<String>()
+            mem.keywords.forEach { keywordTerms.addAll(termsOf(it)) }
+            val nameTerms = termsOf(mem.name).toHashSet()
+            val descriptionTerms = termsOf(mem.description).toHashSet()
+            val contentTerms = termsOf(mem.content).toHashSet()
+            val metadataTerms = HashSet<String>(keywordTerms.size + nameTerms.size + descriptionTerms.size).apply {
+                addAll(keywordTerms)
+                addAll(nameTerms)
+                addAll(descriptionTerms)
+            }
+            val allTerms = HashSet<String>(metadataTerms.size + contentTerms.size).apply {
+                addAll(metadataTerms)
+                addAll(contentTerms)
+            }
+            MemoryFileCache.TermIndex(
+                keywordTerms = keywordTerms,
+                nameTerms = nameTerms,
+                descriptionTerms = descriptionTerms,
+                contentTerms = contentTerms,
+                metadataTerms = metadataTerms,
+                allTerms = allTerms,
+            )
+        }
+
+    /** 单个词在条目各字段里拿到的最高字段权重（keywords > name > description > content）。 */
+    private fun fieldWeightOf(term: String, termIndex: MemoryFileCache.TermIndex): Double = when {
+        term in termIndex.keywordTerms -> SEARCH_KEYWORD_WEIGHT
+        term in termIndex.nameTerms -> SEARCH_NAME_WEIGHT
+        term in termIndex.descriptionTerms -> SEARCH_DESCRIPTION_WEIGHT
+        term in termIndex.contentTerms -> SEARCH_CONTENT_WEIGHT
+        else -> 0.0
     }
 
     /**
@@ -320,7 +436,8 @@ class MemoryRepository @Inject constructor(
      * `memory` 工具 search 动作的排序。
      *
      * 与注入排序共用同一套 IDF 与时间衰减（打分口径只许一处），但匹配方向相反：注入时拿「任务
-     * 文本」去找条目，检索时拿「用户输入」去找条目，所以这里按「query 的词是否出现在条目索引里」计分。
+     * 文本」去找条目，检索时拿「用户输入」去找条目，所以这里按「query 的词是否出现在条目索引里」计分，
+     * 并叠加字段权重（keywords > name > description > content）与全字段 IDF 口径。
      *
      * 入围门槛不是分数，而是「至少有一个原始词命中」：实测 608 条语料里，纯噪音查询（乱码 +
      * 生僻词）的命中全部来自 bigram 碎片，而分数高低跟语料规模挂钩、换个作用域组合就变，拿绝对值
@@ -332,17 +449,20 @@ class MemoryRepository @Inject constructor(
         val rawSet = raw.toHashSet()
         val bigrams = bigramsOf(query).distinct().filterNot { it in rawSet }
         val total = candidates.size
-        val frequencies = documentFrequencies(candidates)
+        val frequencies = documentFrequencies(candidates, includeContent = true)
         return candidates.mapNotNull { memory ->
-            val indexed = indexTermsOf(memory)
+            val termIndex = termIndexOf(memory)
+            val indexed = termIndex.allTerms
             val exactHits = raw.filter { it in indexed }
             // 中文词在条目里是一条整串（切词不细分汉字），整串对不上是常态，所以再看 bigram
             // 覆盖率：真讲同一件事的词大部分二元组都在，碎片撞车只会中一两个。
             val qualified = exactHits.isNotEmpty() ||
                 raw.any { coverageOf(it, indexed) >= MIN_TERM_COVERAGE }
             if (!qualified) return@mapNotNull null
-            val score = exactHits.sumOf { idf(it, total, frequencies) } +
-                BIGRAM_HIT_DISCOUNT * bigrams.filter { it in indexed }.sumOf { idf(it, total, frequencies) }
+            val score = exactHits.sumOf { idf(it, total, frequencies) * fieldWeightOf(it, termIndex) } +
+                BIGRAM_HIT_DISCOUNT * bigrams.filter { it in indexed }.sumOf {
+                    idf(it, total, frequencies) * fieldWeightOf(it, termIndex)
+                }
             val weighted = score * recencyFactor(memory)
             if (weighted < MIN_SEARCH_SCORE) null else memory to weighted
         }.sortedWith(
@@ -377,6 +497,12 @@ class MemoryRepository @Inject constructor(
         const val KEYWORD_HIT_WEIGHT = 3
         const val NAME_HIT_WEIGHT = 2
         const val DESCRIPTION_HIT_WEIGHT = 1
+
+        /** 检索各字段命中权重：keywords > name > description > content，避免正文弱匹配压过精确元信息。 */
+        const val SEARCH_KEYWORD_WEIGHT = 3.0
+        const val SEARCH_NAME_WEIGHT = 2.0
+        const val SEARCH_DESCRIPTION_WEIGHT = 1.5
+        const val SEARCH_CONTENT_WEIGHT = 1.0
 
         /** description 命中数封顶，防止长篇描述凭字数压过 keywords。 */
         const val MAX_DESCRIPTION_HITS = 4
@@ -624,13 +750,14 @@ class MemoryRepository @Inject constructor(
         type: MemoryType? = null,
         keywords: List<String> = emptyList(),
         expiresAt: Long? = null,
-        pending: Boolean = false
+        pending: Boolean = false,
+        avoid: Boolean = false
     ): Boolean {
         return when (scope) {
-            MemoryScope.GLOBAL -> globalMemorySource.archiveContent(name, description, content, type, keywords, expiresAt, pending)
+            MemoryScope.GLOBAL -> globalMemorySource.archiveContent(name, description, content, type, keywords, expiresAt, pending, avoid)
             MemoryScope.PROJECT -> {
                 if (projectRoot.isNullOrBlank()) false
-                else projectSource(projectRoot).archiveContent(name, description, content, type, keywords, expiresAt, pending)
+                else projectSource(projectRoot).archiveContent(name, description, content, type, keywords, expiresAt, pending, avoid)
             }
         }
     }

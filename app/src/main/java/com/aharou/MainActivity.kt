@@ -113,10 +113,10 @@ import com.aharou.feature.voice.call.VoiceCallService
 import com.aharou.feature.settings.data.repository.BackgroundSettingsRepository
 import com.aharou.feature.settings.data.repository.ScreenOnSettingsRepository
 import com.aharou.feature.settings.data.repository.ThemeSettingsRepository
-import com.aharou.feature.settings.presentation.SettingsViewModel
+import com.aharou.feature.settings.presentation.ChatSettingsViewModel
 import com.aharou.feature.settings.presentation.UpdateCheckUiState
 import com.aharou.feature.settings.presentation.component.githubReleaseUrl
-import com.aharou.feature.settings.presentation.component.installDownloadedApk
+import com.aharou.feature.settings.presentation.component.rememberSettingsViewModel
 import com.aharou.feature.settings.presentation.component.AppThemeHost
 import com.aharou.feature.settings.presentation.component.SettingsScreen
 import com.aharou.feature.settings.presentation.component.rememberAppAppearance
@@ -381,14 +381,13 @@ class MainActivity : ComponentActivity() {
                             verifier = hostKeyVerifier
                         )
                         if (bgPath != null && bgAlpha > 0f) {
-                            val screen = LocalView.current
-                            val bitmap by produceState<ImageBitmap?>(initialValue = null, bgPath) {
+                            val cfg = androidx.compose.ui.platform.LocalConfiguration.current
+                            val density = androidx.compose.ui.platform.LocalDensity.current
+                            val targetW = with(density) { cfg.screenWidthDp.dp.roundToPx() }.coerceAtLeast(1)
+                            val targetH = with(density) { cfg.screenHeightDp.dp.roundToPx() }.coerceAtLeast(1)
+                            val bitmap by produceState<ImageBitmap?>(initialValue = null, bgPath, targetW, targetH) {
                                 value = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                                    decodeBackgroundBitmap(
-                                        bgPath!!,
-                                        screen.width.coerceAtLeast(1),
-                                        screen.height.coerceAtLeast(1)
-                                    )
+                                    decodeBackgroundBitmap(bgPath!!, targetW, targetH)
                                 }
                             }
                             bitmap?.let {
@@ -487,7 +486,7 @@ fun AppNavigation(
 
     // Activity 级别的 ViewModel——Drawer 和 AIChatPanel 共享同一个实例。
     val agentViewModel: AIAgentViewModel = hiltViewModel()
-    val settingsViewModel: SettingsViewModel = hiltViewModel()
+    val settingsViewModel: ChatSettingsViewModel = hiltViewModel()
     val workspaceViewModel: WorkspaceViewModel = hiltViewModel()
     val pluginHost = com.aharou.feature.plugin.presentation.rememberPluginHostState()
     // ── 首次启动引导 ──
@@ -667,12 +666,16 @@ fun AppNavigation(
     var browserSheetOpen by remember { mutableStateOf(false) }
     var terminalInitCommand by rememberSaveable { mutableStateOf<String?>(null) }
 
-    // 右栏打开时返回键先收起它。限定聊天页：其他页面右栏不渲染，不能在那里吞掉返回事件。
+    // 右栏打开时返回键先收起它。编辑器有未保存修改时同样走离开确认，避免系统返回直接丢改动。
     BackHandler(
         enabled = expanded && currentRoute == "chat" &&
             paneKind != WorkbenchPaneKind.NONE && !drawerState.isOpen
     ) {
-        paneKind = WorkbenchPaneKind.NONE
+        if (paneKind == WorkbenchPaneKind.EDITOR) {
+            editorLeaveGuard.requestLeave { paneKind = WorkbenchPaneKind.NONE }
+        } else {
+            paneKind = WorkbenchPaneKind.NONE
+        }
     }
 
     val openFile: (String, Int, Boolean) -> Unit = openFile@{ filePath, line, fromDrawer ->
@@ -890,11 +893,16 @@ fun AppNavigation(
                     FileAwareUriHandler(
                         delegate = defaultUriHandler,
                         onOpenUrl = browserOpener,
-                        toFileUrl = { path ->
-                            runCatching {
-                                val f = agentViewModel.fileAccess.copyToLocal(path)
-                                if (f.isFile) android.net.Uri.fromFile(f).toString() else null
-                            }.getOrNull()
+                        onOpenHtmlFile = { path, fallback ->
+                            scope.launch {
+                                val url = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        val f = agentViewModel.fileAccess.copyToLocal(path)
+                                        if (f.isFile) android.net.Uri.fromFile(f).toString() else null
+                                    }.getOrNull()
+                                }
+                                if (url != null) browserOpener(url) else fallback()
+                            }
                         },
                         onOpenFile = { filePath, line -> openFile(filePath, line, false) },
                     )
@@ -984,11 +992,9 @@ fun AppNavigation(
                 )
             }
             composable("settings") {
-                // 复用 Activity 级 settingsViewModel（MainActivity 顶部已创建并 init），
-                // 避免进入设置页时再建一个 NavBackStackEntry 级实例、重复跑 init 与 9 路 flow 订阅，
-                // 这是侧边栏点设置「卡一下」的主因。
+                // 只在进入设置时才取 Activity 级实例，和各设置分区共用，避免首页提前扫描技能和镜像。
                 SettingsScreen(
-                    viewModel = settingsViewModel,
+                    viewModel = rememberSettingsViewModel(),
                     onNavigateBack = {
                         navController.popBackStack()
                         // 大屏返回聊天页后侧栏本就常驻，不再弹 modal 抽屉。

@@ -363,7 +363,8 @@ internal fun SettingsMoreGroupScreen(onOpen: (SettingsSection) -> Unit) {
             .padding(bottom = Spacing.xl),
         verticalArrangement = Arrangement.spacedBy(Spacing.sm)
     ) {
-        SettingsGroupHeader(text = stringResource(R.string.settings_category_more))
+        // 运行环境与连接
+        SettingsGroupHeader(text = stringResource(R.string.settings_container))
         SettingsGroup {
             SettingsRow(
                 icon = FeatherIcons.HardDrive,
@@ -375,24 +376,6 @@ internal fun SettingsMoreGroupScreen(onOpen: (SettingsSection) -> Unit) {
                 icon = FeatherIcons.Globe,
                 title = stringResource(SettingsSection.Proxy.titleRes),
                 onClick = { onOpen(SettingsSection.Proxy) }
-            )
-            SettingsDivider()
-            SettingsRow(
-                icon = FeatherIcons.FileText,
-                title = stringResource(SettingsSection.Log.titleRes),
-                onClick = { onOpen(SettingsSection.Log) }
-            )
-            SettingsDivider()
-            SettingsRow(
-                icon = FeatherIcons.Monitor,
-                title = stringResource(SettingsSection.ShadowScreen.titleRes),
-                onClick = { onOpen(SettingsSection.ShadowScreen) }
-            )
-            SettingsDivider()
-            SettingsRow(
-                icon = FeatherIcons.Users,
-                title = stringResource(SettingsSection.SubAgents.titleRes),
-                onClick = { onOpen(SettingsSection.SubAgents) }
             )
             SettingsDivider()
             SettingsRow(
@@ -420,6 +403,21 @@ internal fun SettingsMoreGroupScreen(onOpen: (SettingsSection) -> Unit) {
             )
             SettingsDivider()
             SettingsRow(
+                icon = FeatherIcons.Monitor,
+                title = stringResource(SettingsSection.ShadowScreen.titleRes),
+                onClick = { onOpen(SettingsSection.ShadowScreen) }
+            )
+            SettingsDivider()
+            SettingsRow(
+                icon = FeatherIcons.Users,
+                title = stringResource(SettingsSection.SubAgents.titleRes),
+                onClick = { onOpen(SettingsSection.SubAgents) }
+            )
+        }
+        // 数据与诊断
+        SettingsGroupHeader(text = stringResource(R.string.settings_storage))
+        SettingsGroup {
+            SettingsRow(
                 icon = FeatherIcons.PieChart,
                 title = stringResource(SettingsSection.Storage.titleRes),
                 onClick = { onOpen(SettingsSection.Storage) }
@@ -429,6 +427,12 @@ internal fun SettingsMoreGroupScreen(onOpen: (SettingsSection) -> Unit) {
                 icon = FeatherIcons.BarChart2,
                 title = stringResource(SettingsSection.TokenStats.titleRes),
                 onClick = { onOpen(SettingsSection.TokenStats) }
+            )
+            SettingsDivider()
+            SettingsRow(
+                icon = FeatherIcons.FileText,
+                title = stringResource(SettingsSection.Log.titleRes),
+                onClick = { onOpen(SettingsSection.Log) }
             )
             SettingsDivider()
             SettingsRow(

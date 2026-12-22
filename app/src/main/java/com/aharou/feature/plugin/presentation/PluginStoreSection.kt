@@ -550,8 +550,16 @@ internal fun PluginStoreDetailSection(
                     it.code == PluginStoreErrorCode.PREVIEW_FAILED)
         }
         if (installError != null) {
+            val message = buildString {
+                append(storeErrorMessage(installError))
+                installError.detail?.takeIf { it.isNotBlank() }?.let { detail ->
+                    append(" (")
+                    append(detail)
+                    append(')')
+                }
+            }
             Text(
-                text = storeErrorMessage(installError),
+                text = message,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
                 modifier = Modifier.padding(top = Spacing.sm, start = Spacing.xs, end = Spacing.xs)

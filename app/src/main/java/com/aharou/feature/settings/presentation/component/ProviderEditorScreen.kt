@@ -502,6 +502,7 @@ fun ProviderEditorScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
+                            .imePadding()
                             .verticalScroll(configScrollState)
                             .padding(horizontal = Spacing.lg)
                             .padding(bottom = 70.dp),
@@ -529,9 +530,9 @@ fun ProviderEditorScreen(
                     // ── 登录账号 ──
                     ProviderOAuthGroup(providerId = providerId, providerType = type, ensureProviderSaved = { currentConfig() })
 
-                    // ── 选项 ──
-                    SettingsGroupHeader(text = stringResource(R.string.provider_section_options))
-                    SettingsGroup {
+                    var showAdvancedOptions by remember { mutableStateOf(useFullUrl || useResponseApi || useResponseWebSocket || openaiChatCacheKey || !anthropicCacheBreakpoints || multiKeyEnabled || proxyEnabled || fallbackProviderId.isNotBlank()) }
+                    SettingsGroupHeader(text = stringResource(R.string.provider_section_options), expanded = showAdvancedOptions, onToggle = { showAdvancedOptions = !showAdvancedOptions })
+                    if (showAdvancedOptions) SettingsGroup {
                         SettingsRow(
                             title = stringResource(R.string.provider_custom_icon),
                             subtitle = stringResource(R.string.provider_custom_icon_hint),

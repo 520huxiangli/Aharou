@@ -5,7 +5,6 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -19,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -60,7 +60,6 @@ import com.aharou.R
 import com.aharou.core.theme.Radius
 import com.aharou.core.theme.Spacing
 import com.aharou.core.theme.semanticColors
-import com.aharou.feature.settings.presentation.component.SettingsDivider
 import com.aharou.feature.settings.presentation.component.SettingsGroup
 import com.aharou.feature.git.domain.model.GitBranch
 import com.aharou.feature.git.domain.model.GitTag
@@ -417,15 +416,18 @@ internal fun BranchesTab(
 
     val localTree = remember(localBranches) { buildBranchTree(localBranches) }
     val remoteTree = remember(remoteBranches) { buildBranchTree(remoteBranches) }
+    val expandedSnapshot = expanded.toMap()
+    val localFlatItems = remember(localTree, expandedSnapshot) { flattenBranchTree(localTree, depth = 1, expandedSnapshot) }
+    val remoteFlatItems = remember(remoteTree, expandedSnapshot) { flattenBranchTree(remoteTree, depth = 1, expandedSnapshot) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         state = listState,
-        contentPadding = PaddingValues(start = Spacing.lg, end = Spacing.lg, bottom = 70.dp),
-        verticalArrangement = Arrangement.spacedBy(Spacing.md)
+        contentPadding = PaddingValues(start = Spacing.lg, end = Spacing.lg, bottom = 70.dp)
     ) {
-        item { BranchesOverview(currentBranch, localBranches.size, remoteBranches.size, tags.size, hasCurrentBranch) }
-        item {
+        item(key = "overview") { BranchesOverview(currentBranch, localBranches.size, remoteBranches.size, tags.size, hasCurrentBranch) }
+        item(key = "head-header") {
+            Spacer(Modifier.height(Spacing.md))
             RefSectionHeader(
                 title = "HEAD",
                 isExpanded = isExpanded("head"),
@@ -445,7 +447,8 @@ internal fun BranchesTab(
             }
         }
         if (localBranches.isNotEmpty()) {
-            item {
+            item(key = "local-header") {
+                Spacer(Modifier.height(Spacing.md))
                 RefSectionHeader(
                     title = "${stringResource(R.string.common_local)} (${localBranches.size})",
                     isExpanded = isExpanded("local"),
@@ -454,14 +457,16 @@ internal fun BranchesTab(
                 )
             }
             if (isExpanded("local")) {
-                item(key = "local-group") {
-                    SettingsGroup {
-                        renderBranchTree(
-                            localTree,
-                            depth = 1,
-                            expanded,
+                itemsIndexed(
+                    localFlatItems,
+                    key = { _, item -> "local:${item.key}" }
+                ) { index, item ->
+                    FileGroupRow(index = index, count = localFlatItems.size) {
+                        FlatBranchRow(
+                            item = item,
                             isRemote = false,
                             checkoutLoading = checkoutLoading,
+                            onToggleFolder = { path, open -> expanded[path] = !open },
                             onCheckout = { ref, remote -> pendingCheckout = ref to remote },
                             onMergeBranch = { pendingMerge = it },
                             onRenameBranch = { pendingRename = it },
@@ -473,7 +478,8 @@ internal fun BranchesTab(
             }
         }
         if (remoteBranches.isNotEmpty()) {
-            item {
+            item(key = "remote-header") {
+                Spacer(Modifier.height(Spacing.md))
                 RefSectionHeader(
                     title = "${stringResource(R.string.git_remote)} (${remoteBranches.size})",
                     isExpanded = isExpanded("remote"),
@@ -481,14 +487,16 @@ internal fun BranchesTab(
                 )
             }
             if (isExpanded("remote")) {
-                item(key = "remote-group") {
-                    SettingsGroup {
-                        renderBranchTree(
-                            remoteTree,
-                            depth = 1,
-                            expanded,
+                itemsIndexed(
+                    remoteFlatItems,
+                    key = { _, item -> "remote:${item.key}" }
+                ) { index, item ->
+                    FileGroupRow(index = index, count = remoteFlatItems.size) {
+                        FlatBranchRow(
+                            item = item,
                             isRemote = true,
                             checkoutLoading = checkoutLoading,
+                            onToggleFolder = { path, open -> expanded[path] = !open },
                             onCheckout = { ref, remote -> pendingCheckout = ref to remote },
                             onMergeBranch = { pendingMerge = it },
                             onRenameBranch = {},
@@ -500,7 +508,8 @@ internal fun BranchesTab(
             }
         }
         if (tags.isNotEmpty()) {
-            item {
+            item(key = "tags-header") {
+                Spacer(Modifier.height(Spacing.md))
                 RefSectionHeader(
                     title = "${stringResource(R.string.git_tags)} (${tags.size})",
                     isExpanded = isExpanded("tags"),
@@ -509,22 +518,22 @@ internal fun BranchesTab(
                 )
             }
             if (isExpanded("tags")) {
-                item(key = "tags-group") {
-                    SettingsGroup {
-                        tags.forEachIndexed { index, t ->
-                            if (index > 0) SettingsDivider()
-                            RefRow(
-                                name = t.name,
-                                subtitle = t.shortHash,
-                                icon = FeatherIcons.Tag,
-                                isCurrent = false,
-                                isLoading = checkoutLoading == t.name,
-                                actions = listOf(
-                                    RefAction.Switch(onClick = { pendingCheckout = t.name to false }),
-                                    RefAction.Delete(onClick = { pendingDeleteTag = t.name })
-                                )
+                itemsIndexed(
+                    tags,
+                    key = { _, t -> "tag:${t.name}" }
+                ) { index, t ->
+                    FileGroupRow(index = index, count = tags.size) {
+                        RefRow(
+                            name = t.name,
+                            subtitle = t.shortHash,
+                            icon = FeatherIcons.Tag,
+                            isCurrent = false,
+                            isLoading = checkoutLoading == t.name,
+                            actions = listOf(
+                                RefAction.Switch(onClick = { pendingCheckout = t.name to false }),
+                                RefAction.Delete(onClick = { pendingDeleteTag = t.name })
                             )
-                        }
+                        )
                     }
                 }
             }
@@ -858,65 +867,100 @@ private fun sortBranchTree(node: BranchNode) {
     node.children.forEach(::sortBranchTree)
 }
 
-/**
- * 递归向 [ColumnScope] 注入分支树节点。文件夹节点可折叠，行间用 [SettingsDivider] 分隔。
- */
-@Composable
-private fun ColumnScope.renderBranchTree(
+/** 展平后的分支树项，使每个文件夹和分支行作为独立的 LazyColumn item 虚拟化渲染。 */
+private sealed interface FlatBranchItem {
+    val key: String
+    val depth: Int
+
+    data class Folder(
+        val segment: String,
+        val fullPath: String,
+        override val depth: Int,
+        val isOpen: Boolean
+    ) : FlatBranchItem {
+        override val key: String = "dir:$fullPath"
+    }
+
+    data class Leaf(
+        val segment: String,
+        val branch: GitBranch,
+        override val depth: Int
+    ) : FlatBranchItem {
+        override val key: String = "branch:${branch.name}"
+    }
+}
+
+private fun flattenBranchTree(
     nodes: List<BranchNode>,
     depth: Int,
-    expanded: MutableMap<String, Boolean>,
+    expanded: Map<String, Boolean>,
+    out: MutableList<FlatBranchItem> = mutableListOf()
+): List<FlatBranchItem> {
+    for (node in nodes) {
+        val isFolder = node.children.isNotEmpty()
+        if (isFolder) {
+            val isOpen = expanded[node.fullPath] ?: true
+            out.add(FlatBranchItem.Folder(node.segment, node.fullPath, depth, isOpen))
+            if (isOpen) {
+                flattenBranchTree(node.children, depth + 1, expanded, out)
+            }
+        } else {
+            node.branch?.let { b ->
+                out.add(FlatBranchItem.Leaf(node.segment, b, depth))
+            }
+        }
+    }
+    return out
+}
+
+@Composable
+private fun FlatBranchRow(
+    item: FlatBranchItem,
     isRemote: Boolean,
     checkoutLoading: String?,
+    onToggleFolder: (String, Boolean) -> Unit,
     onCheckout: (String, Boolean) -> Unit,
     onMergeBranch: (String) -> Unit,
     onRenameBranch: (String) -> Unit,
     onDeleteBranch: (String) -> Unit,
     onDeleteRemoteBranch: (String) -> Unit
 ) {
-    nodes.forEachIndexed { index, node ->
-        val isFolder = node.children.isNotEmpty()
-        val isOpen = expanded[node.fullPath] ?: true
-        if (isFolder) {
-            if (index > 0) SettingsDivider()
+    when (item) {
+        is FlatBranchItem.Folder -> {
             RefSectionHeader(
-                title = node.segment,
-                isExpanded = isOpen,
-                indent = depth,
-                onToggle = { expanded[node.fullPath] = !isOpen }
+                title = item.segment,
+                isExpanded = item.isOpen,
+                indent = item.depth,
+                onToggle = { onToggleFolder(item.fullPath, item.isOpen) }
             )
-        } else {
-            node.branch?.let { b ->
-                if (index > 0) SettingsDivider()
-                val actions = if (isRemote) {
-                    listOf(
-                        RefAction.Switch(onClick = { onCheckout(b.name, true) }),
-                        RefAction.Merge(onClick = { onMergeBranch(b.name) }),
-                        RefAction.Delete(onClick = { onDeleteRemoteBranch(b.name) })
-                    )
-                } else {
-                    buildList {
-                        if (!b.current) {
-                            add(RefAction.Switch(onClick = { onCheckout(b.name, false) }))
-                            add(RefAction.Merge(onClick = { onMergeBranch(b.name) }))
-                        }
-                        add(RefAction.Rename(onClick = { onRenameBranch(b.name) }))
-                        if (!b.current) add(RefAction.Delete(onClick = { onDeleteBranch(b.name) }))
-                    }
-                }
-                RefRow(
-                    name = node.segment,
-                    subtitle = if (isRemote) null else branchSubtitle(b, stringResource(R.string.git_checked_out), stringResource(R.string.git_no_upstream)),
-                    icon = if (isRemote) FeatherIcons.Cloud else FeatherIcons.GitBranch,
-                    isCurrent = b.current,
-                    isLoading = checkoutLoading == b.name,
-                    indent = depth,
-                    actions = actions
-                )
-            }
         }
-        if (isFolder && isOpen) {
-            renderBranchTree(node.children, depth + 1, expanded, isRemote, checkoutLoading, onCheckout, onMergeBranch, onRenameBranch, onDeleteBranch, onDeleteRemoteBranch)
+        is FlatBranchItem.Leaf -> {
+            val b = item.branch
+            val actions = if (isRemote) {
+                listOf(
+                    RefAction.Switch(onClick = { onCheckout(b.name, true) }),
+                    RefAction.Merge(onClick = { onMergeBranch(b.name) }),
+                    RefAction.Delete(onClick = { onDeleteRemoteBranch(b.name) })
+                )
+            } else {
+                buildList {
+                    if (!b.current) {
+                        add(RefAction.Switch(onClick = { onCheckout(b.name, false) }))
+                        add(RefAction.Merge(onClick = { onMergeBranch(b.name) }))
+                    }
+                    add(RefAction.Rename(onClick = { onRenameBranch(b.name) }))
+                    if (!b.current) add(RefAction.Delete(onClick = { onDeleteBranch(b.name) }))
+                }
+            }
+            RefRow(
+                name = item.segment,
+                subtitle = if (isRemote) null else branchSubtitle(b, stringResource(R.string.git_checked_out), stringResource(R.string.git_no_upstream)),
+                icon = if (isRemote) FeatherIcons.Cloud else FeatherIcons.GitBranch,
+                isCurrent = b.current,
+                isLoading = checkoutLoading == b.name,
+                indent = item.depth,
+                actions = actions
+            )
         }
     }
 }

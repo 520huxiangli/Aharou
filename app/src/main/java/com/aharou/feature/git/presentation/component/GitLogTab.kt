@@ -111,6 +111,12 @@ internal fun LogTab(
         EmptyState(stringResource(R.string.git_no_commits))
         return
     }
+    // 预建 hash -> 原始索引映射，避免渲染每行时 O(N) indexOfFirst。
+    val commitIndexByHash = remember(allCommits) {
+        HashMap<String, Int>(allCommits.size * 2).apply {
+            allCommits.forEachIndexed { idx, commit -> put(commit.hash, idx) }
+        }
+    }
 
     var searchQuery by remember { mutableStateOf("") }
     val filteredCommits = remember(allCommits, searchQuery) {
@@ -230,7 +236,7 @@ internal fun LogTab(
                     shape = shape,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    val origIndex = allCommits.indexOfFirst { it.hash == c.hash }
+                    val origIndex = commitIndexByHash[c.hash] ?: -1
                     GraphCommitRow(
                         commit = c,
                         lane = graph.lanes[c.hash] ?: 0,

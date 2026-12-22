@@ -18,12 +18,42 @@ internal object ContainerSourceFiles {
             ?.substringAfter('=')?.trim()?.trim('"')
             .orEmpty()
 
-    /** 从动态链接器判断 guest 架构：Ubuntu 的 arm64 包只发布在 ports 仓。 */
+    /** 从动态链接器判断 guest 架构（apt 口径）：Ubuntu 的 arm64 包只发布在 ports 仓。 */
     fun detectAptArch(rootfs: File): String = when {
-        File(rootfs, "lib/ld-linux-aarch64.so.1").exists() -> "arm64"
-        File(rootfs, "lib64/ld-linux-x86-64.so.2").exists() -> "amd64"
-        File(rootfs, "lib/ld-linux-armhf.so.3").exists() -> "armhf"
+        File(rootfs, "lib/ld-linux-aarch64.so.1").exists() ||
+            File(rootfs, "lib/ld-musl-aarch64.so.1").exists() -> "arm64"
+        File(rootfs, "lib64/ld-linux-x86-64.so.2").exists() ||
+            File(rootfs, "lib/ld-musl-x86_64.so.1").exists() -> "amd64"
+        File(rootfs, "lib/ld-linux-armhf.so.3").exists() ||
+            File(rootfs, "lib/ld-musl-armhf.so.1").exists() -> "armhf"
         else -> ""
+    }
+
+    /** 识别测速所用架构名：Alpine 仓目录为 aarch64/x86_64/armhf，apt 仓目录为 arm64/amd64/armhf。 */
+    fun detectProbeArch(rootfs: File, distro: String): String {
+        val base = detectAptArch(rootfs).ifBlank { "arm64" }
+        return if (distro == "alpine") {
+            when (base) {
+                "arm64" -> "aarch64"
+                "amd64" -> "x86_64"
+                else -> base
+            }
+        } else {
+            base
+        }
+    }
+
+    /** 提取 Alpine 仓库分支版本号（去掉 v 前缀，如 `3.24`）；找不到返回空串。 */
+    fun alpineBranchVersion(rootfs: File): String {
+        val repositories = File(rootfs, "etc/apk/repositories")
+        val branch = runCatching {
+            if (repositories.isFile) Regex("alpine/([^/]+)/").find(repositories.readText())?.groupValues?.get(1) else null
+        }.getOrNull()?.trim().orEmpty()
+        if (branch.isNotBlank()) return branch.removePrefix("v")
+        return osReleaseField(rootfs, "VERSION_ID")
+            .split(".")
+            .take(2)
+            .joinToString(".")
     }
 
     /** 生成国内 apt 源内容；不认识的发行版返回 null，保持镜像自带源。 */

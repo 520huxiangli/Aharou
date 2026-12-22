@@ -84,10 +84,8 @@ const val TOOL_TITLE_PARAM = "tool_title"
 /** 标题的字符上限：模型偶尔把整句解释塞进来，显示侧按此截断，避免撑爆标题行。 */
 private const val TOOL_TITLE_MAX_CHARS = 80
 
-/** [TOOL_TITLE_PARAM] 的 schema 描述（模型看的，与其它参数描述一样用中文）。 */
-private const val TOOL_TITLE_DESCRIPTION =
-    "一句话人话标题：用 5~10 个词、与用户同语言说明这一步在做什么，会直接显示在工具卡上" +
-        "（例：读取依赖配置、跑一次冒烟编译）。不要重复工具名，也不要粘参数原文。"
+/** [TOOL_TITLE_PARAM] 的 schema 描述（模型看的，简短省 token；完整规范在系统提示词里）。 */
+private const val TOOL_TITLE_DESCRIPTION = "一句话人话标题（5~10词，同用户语言，不重复工具名）。"
 
 /**
  * 从工具调用参数里取模型给的人话标题；缺失、非字符串或全是空白时返回 null。

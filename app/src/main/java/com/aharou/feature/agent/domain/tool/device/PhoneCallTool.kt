@@ -62,6 +62,8 @@ class PhoneCallTool @Inject constructor(
 
     override val name = "phone_call"
 
+    override val deferredLoading: Boolean = true
+
     override val description =
         "打电话：拨号、接听、挂断、查通话状态。action 取值：" +
             "dial=拨出号码（number 必填，只接受用户明确要求的号码；有 CALL_PHONE 权限时直接呼出，" +

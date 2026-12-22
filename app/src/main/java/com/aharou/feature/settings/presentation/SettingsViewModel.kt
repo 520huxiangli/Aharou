@@ -55,7 +55,6 @@ import com.aharou.feature.agent.domain.subagent.AgentSaveError
 import com.aharou.feature.agent.domain.subagent.InjectPart
 import com.aharou.feature.agent.domain.tool.ToolRegistry
 import com.aharou.feature.settings.data.remote.ModelApiService
-import com.aharou.feature.settings.data.remote.ModelMetadataService
 import com.aharou.feature.settings.data.remote.ModelTestResult
 import com.aharou.feature.settings.data.repository.UpdateCheckSettingsRepository
 import com.aharou.feature.settings.data.repository.UpdatePreferences
@@ -97,9 +96,6 @@ import com.aharou.feature.settings.data.repository.VisionModelSettingsRepository
 import com.aharou.feature.workspace.domain.model.RemoteConnection
 import com.aharou.feature.workspace.domain.repository.RemoteRepository
 import com.aharou.feature.settings.domain.model.AIProviderConfig
-import com.aharou.feature.settings.domain.model.DashboardContext
-import com.aharou.feature.settings.domain.model.ModelMetadata
-import com.aharou.feature.settings.domain.model.modelMetadataKey
 import com.aharou.feature.settings.domain.model.ProviderDashboardState
 import com.aharou.feature.settings.domain.service.ProviderDashboardRunner
 import com.aharou.feature.settings.domain.model.ProviderType
@@ -226,7 +222,7 @@ class SettingsViewModel @Inject constructor(
     private val shizukuManager: ShizukuManager,
     private val repository: AIProviderRepository,
     private val modelApiService: ModelApiService,
-    private val modelMetadataService: ModelMetadataService,
+    private val chatProviders: ChatProviderState,
     private val logSettingsRepository: LogSettingsRepository,
     private val themeSettingsRepository: ThemeSettingsRepository,
     private val backgroundSettingsRepository: BackgroundSettingsRepository,
@@ -391,14 +387,7 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    private val _providers = MutableStateFlow<List<AIProviderConfig>>(emptyList())
-    val providers: StateFlow<List<AIProviderConfig>> = _providers.asStateFlow()
-
-    /** 新会话默认模型（主页空会话中选择后记忆），供未绑定会话回退。 */
-    val defaultModelProviderId: StateFlow<String> = defaultModelSettingsRepository.providerIdFlow
-        .stateIn(viewModelScope, SharingStarted.Eagerly, "")
-    val defaultModel: StateFlow<String> = defaultModelSettingsRepository.modelFlow
-        .stateIn(viewModelScope, SharingStarted.Eagerly, "")
+    val providers = chatProviders.providers
 
     /** 识图模型选择：providerId 为空即「跟随当前聊天模型」。 */
     private val _visionProviderId = MutableStateFlow("")
@@ -595,8 +584,6 @@ class SettingsViewModel @Inject constructor(
     private val _logViewerState = MutableStateFlow(LogViewerUiState())
     val logViewerState: StateFlow<LogViewerUiState> = _logViewerState.asStateFlow()
 
-    val updateCheckState = updates.checkState
-    val updateDownloadState = updates.downloadState
     private fun <T> updatePreference(read: (UpdatePreferences) -> T) =
         updateCheckSettingsRepository.preferences.map { read(it) }.stateIn(
             viewModelScope, SharingStarted.Eagerly, read(updateCheckSettingsRepository.preferences.value)
@@ -635,8 +622,7 @@ class SettingsViewModel @Inject constructor(
     private val _maxNetworkRetries = MutableStateFlow(6)
     val maxNetworkRetries: StateFlow<Int> = _maxNetworkRetries.asStateFlow()
 
-    private val _enterToSend = MutableStateFlow(false)
-    val enterToSend: StateFlow<Boolean> = _enterToSend.asStateFlow()
+    val enterToSend = chatProviders.enterToSend
 
     private val _compactionThresholdPercent = MutableStateFlow(90)
     val compactionThresholdPercent: StateFlow<Int> = _compactionThresholdPercent.asStateFlow()
@@ -683,7 +669,10 @@ class SettingsViewModel @Inject constructor(
     val skillImportState: StateFlow<SkillImportState> get() = skillController.importState
     val skillDeleting: StateFlow<String?> get() = skillController.deleting
     val skillArchived: StateFlow<List<SkillRepository.ArchivedSkill>> get() = skillController.archived
-    fun restoreArchivedSkill(skill: SkillRepository.ArchivedSkill) = skillController.restoreArchived(skill)
+    fun restoreArchivedSkill(
+        skill: SkillRepository.ArchivedSkill,
+        onResult: (Boolean, Int?) -> Unit = { _, _ -> }
+    ) = skillController.restoreArchived(skill, onResult)
     val skillMoving: StateFlow<String?> get() = skillController.moving
     val skillMoveResult: StateFlow<SkillMoveResult?> get() = skillController.moveResult
     val skillExportState: StateFlow<SkillExportState> get() = skillController.exportState
@@ -692,6 +681,8 @@ class SettingsViewModel @Inject constructor(
     val marketSkills: StateFlow<List<MarketSkillUi>> get() = skillController.marketSkills
     val marketTranslations: StateFlow<Map<String, SkillTranslation>> get() = skillController.marketTranslations
     val marketCategories: StateFlow<Map<String, List<String>>> get() = skillController.marketCategories
+    val marketCategorizing: StateFlow<Boolean> get() = skillController.marketCategorizing
+    val installingSkillKey: StateFlow<String?> get() = skillController.installingSkillKey
     val marketLoading: StateFlow<Boolean> get() = skillController.marketLoading
     val marketAlert: StateFlow<MarketAlert?> get() = skillController.marketAlert
     val marketDetail: StateFlow<MarketDetailUi?> get() = skillController.marketDetail
@@ -715,9 +706,7 @@ class SettingsViewModel @Inject constructor(
     private val _testResults = MutableStateFlow<Map<String, ModelTestResult>>(emptyMap())
     val testResults: StateFlow<Map<String, ModelTestResult>> = _testResults.asStateFlow()
 
-    /** 模型元数据缓存，键为 [modelMetadataKey]（渠道 + 模型）——单价与能力都可能因渠道而异。 */
-    private val _modelMetadata = MutableStateFlow<Map<String, ModelMetadata>>(emptyMap())
-    val modelMetadata: StateFlow<Map<String, ModelMetadata>> = _modelMetadata.asStateFlow()
+    val modelMetadata = chatProviders.modelMetadata
 
     private val _testing = MutableStateFlow<Set<String>>(emptySet())
     val testing: StateFlow<Set<String>> = _testing.asStateFlow()
@@ -728,9 +717,6 @@ class SettingsViewModel @Inject constructor(
     private val _dashboardScripts = MutableStateFlow<List<String>>(emptyList())
     /** 可用面板脚本文件名（打开脚本选择器时经 [loadDashboardScripts] 异步加载）。 */
     val dashboardScripts: StateFlow<List<String>> = _dashboardScripts.asStateFlow()
-
-    private val _providerDashboards = MutableStateFlow<Map<String, ProviderDashboardState>>(emptyMap())
-    val providerDashboards: StateFlow<Map<String, ProviderDashboardState>> = _providerDashboards.asStateFlow()
 
     private val _globalRules = MutableStateFlow<List<PermissionRule>>(emptyList())
     val globalRules: StateFlow<List<PermissionRule>> = _globalRules.asStateFlow()
@@ -815,7 +801,6 @@ class SettingsViewModel @Inject constructor(
             }.collect {}
         }
         viewModelScope.launch {
-            launch { repository.getAllProviders().collectLatest { _providers.value = it } }
             launch { visionModelSettingsRepository.providerIdFlow.collectLatest { _visionProviderId.value = it } }
             launch { visionModelSettingsRepository.modelFlow.collectLatest { _visionModel.value = it } }
             launch { compactionModelSettingsRepository.providerIdFlow.collectLatest { _compactionProviderId.value = it } }
@@ -921,6 +906,9 @@ class SettingsViewModel @Inject constructor(
                 generalSettingsRepository.contextTrimRoundsFlow.collectLatest {
                     _contextTrimRounds.value = it
                 }
+            }
+
+            launch {
                 generalSettingsRepository.autoRemoveStaleModelsFlow.collectLatest {
                     _autoRemoveStaleModels.value = it
                 }
@@ -947,12 +935,6 @@ class SettingsViewModel @Inject constructor(
             launch {
                 generalSettingsRepository.maxNetworkRetriesFlow.collectLatest {
                     _maxNetworkRetries.value = it
-                }
-            }
-
-            launch {
-                generalSettingsRepository.enterToSendFlow.collectLatest {
-                    _enterToSend.value = it
                 }
             }
 
@@ -1236,6 +1218,7 @@ class SettingsViewModel @Inject constructor(
     fun closeMarketDetail() = skillController.closeMarketDetail()
     fun refreshMarket() = skillController.refreshMarket()
     fun searchMarket(query: String, address: String) = skillController.searchMarket(query, address)
+    fun searchMarketOnline(query: String) = skillController.searchMarketOnline(query)
     fun loadMarketFromRepo(input: String) = skillController.loadMarketFromRepo(input)
     fun loadMarketSkills(force: Boolean = false) = skillController.loadMarketSkills(force)
     fun setMarketScope(scope: SkillScope) = skillController.setMarketScope(scope)
@@ -1391,14 +1374,7 @@ class SettingsViewModel @Inject constructor(
 
     // ── 检查更新 ──
 
-    fun currentAppVersion() = updateCheckSettingsRepository.currentVersionName()
     fun checkUpdate(manual: Boolean) = updates.check(manual)
-    fun dismissUpdateCheck() = updates.dismiss()
-    fun downloadUpdate() = updates.download()
-    fun cancelDownload() = updates.cancelDownload()
-    fun claimUpdateSystemInstall(request: UpdateDownloadUiState.Ready) = updates.claim(request)
-    fun reportUpdateSystemInstallFailed(request: UpdateDownloadUiState.Ready) = updates.installer.failed(request)
-    fun onUpdateSystemInstallerReturned() = updates.installer.returned()
     fun setUpdateCheckEnabled(enabled: Boolean) { updateCheckSettingsRepository.autoCheckEnabled = enabled }
     fun setAutoDownloadEnabled(enabled: Boolean) { updateCheckSettingsRepository.autoDownloadEnabled = enabled }
     fun setAutoInstallEnabled(enabled: Boolean) { updateCheckSettingsRepository.autoInstallEnabled = enabled }
@@ -2016,7 +1992,7 @@ class SettingsViewModel @Inject constructor(
             repository.saveProvider(provider)
             if (removedModels.isNotEmpty()) cleanupRemovedModels(provider, removedModels)
             // 保存后重置该提供商在内存中的面板状态，以便主页即时以最新脚本与配置重新加载
-            _providerDashboards.update { it - provider.id }
+            chatProviders.invalidateDashboard(provider.id)
         }
     }
 
@@ -2090,8 +2066,8 @@ class SettingsViewModel @Inject constructor(
 
     /** 提供商列表长按拖拽排序：内存先重排（reorderable 库要求 onMove 返回前列表已更新，否则拖拽项闪烁），再异步持久化 sortOrder。 */
     fun reorderProviders(fromIndex: Int, toIndex: Int) {
-        val reordered = _providers.value.moved(fromIndex, toIndex) ?: return
-        _providers.value = reordered
+        val reordered = providers.value.moved(fromIndex, toIndex) ?: return
+        chatProviders.applyProviderOrder(reordered)
         viewModelScope.launch { repository.reorderProviders(reordered) }
     }
 
@@ -2110,44 +2086,10 @@ class SettingsViewModel @Inject constructor(
         )
     }
 
-    fun resolveModelMetadata(providerId: String, type: ProviderType, modelIds: List<String>) {
-        val normalizedIds = modelIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-        if (normalizedIds.isEmpty()) return
-        viewModelScope.launch {
-            val metadata = modelMetadataService.resolveAll(providerId, type, normalizedIds)
-            _modelMetadata.update { current ->
-                current + metadata.mapKeys { (model, _) -> modelMetadataKey(providerId, model) }
-            }
-        }
-    }
+    fun resolveModelMetadata(providerId: String, type: ProviderType, modelIds: List<String>) =
+        chatProviders.resolveModelMetadata(providerId, type, modelIds)
 
-    /**
-     * 加载所有已启用 provider 的全部模型元数据，合并进 [modelMetadata]。
-     * 供「识图模型」等需要展示跨 provider 模型能力标签的页面在进入时调用--
-     * 这些页面不像 ProviderEditor 那样会在编辑单个 provider 时顺带 resolve，
-     * 不主动加载则 map 为空、所有模型都被误判为不支持图片。
-     *
-     * 实现要点（避免设置页卡顿）：
-     * - 单协程顺序处理各 provider：首个 resolveAll 触发 catalog 加载（内存/磁盘 24h 缓存/内置 assets）并写入内存缓存，
-     *   后续 provider 命中缓存。resolve 链路不发网络请求，models.dev 刷新统一由 App 启动时异步触发。
-     * - 全部解析完一次性 update，避免多次 emit 导致设置页反复重组。
-     */
-    fun loadAllModelMetadata() {
-        val enabled = _providers.value.filter { it.isEnabled }
-        if (enabled.isEmpty()) return
-        viewModelScope.launch {
-            val resolved = mutableMapOf<String, ModelMetadata>()
-            for (provider in enabled) {
-                val ids = provider.models.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-                if (ids.isEmpty()) continue
-                modelMetadataService.resolveAll(provider.id, provider.type, ids)
-                    .forEach { (model, meta) -> resolved[modelMetadataKey(provider.id, model)] = meta }
-            }
-            if (resolved.isNotEmpty()) {
-                _modelMetadata.update { it + resolved }
-            }
-        }
-    }
+    fun loadAllModelMetadata() = chatProviders.loadAllModelMetadata()
 
     fun testModel(provider: AIProviderConfig, model: String) {
         viewModelScope.launch {
@@ -2201,37 +2143,6 @@ class SettingsViewModel @Inject constructor(
 
     fun clearDashboardTestState() {
         _dashboardTestState.value = ProviderDashboardState.Idle
-    }
-
-    fun refreshProviderDashboard(
-        provider: AIProviderConfig,
-        context: DashboardContext? = null,
-        force: Boolean = false
-    ) {
-        if (provider.dashboardScriptPath.isBlank()) {
-            _providerDashboards.update { it - provider.id }
-            return
-        }
-        val current = _providerDashboards.value[provider.id]
-        if (!force && current is ProviderDashboardState.Success) return
-        if (current is ProviderDashboardState.Loading) return
-
-        // 已有 Success 时不切 Loading，避免 UI 高度塌缩再恢复（收起→展开闪烁）
-        val showLoading = current !is ProviderDashboardState.Success
-        viewModelScope.launch {
-            if (showLoading) {
-                _providerDashboards.update { it + (provider.id to ProviderDashboardState.Loading) }
-            }
-            providerDashboardRunner.runScript(provider, context = context)
-                .onSuccess { result ->
-                    _providerDashboards.update { it + (provider.id to ProviderDashboardState.Success(result)) }
-                }
-                .onFailure { error ->
-                    // 函数参数 context: DashboardContext 遮蔽了类的 ApplicationContext；
-                    // 且此处位于 launch{} 内，this 已变为 CoroutineScope，必须用类标签限定
-                    _providerDashboards.update { it + (provider.id to ProviderDashboardState.Error(error.message ?: this@SettingsViewModel.context.getString(R.string.dashboard_query_failed))) }
-                }
-        }
     }
 
     fun deleteGlobalRule(rule: PermissionRule) {

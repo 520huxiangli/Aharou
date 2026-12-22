@@ -1,30 +1,33 @@
 package com.aharou.feature.workspace.domain
 
 import com.aharou.feature.agent.domain.container.ContainerInstaller
-import com.aharou.feature.settings.data.repository.ContainerSettingsRepository
+import com.aharou.feature.agent.domain.container.ContainerProfile
+import com.aharou.feature.agent.domain.container.ContainerProfileResolver
 import com.aharou.feature.workspace.data.repository.WorkspaceRepository
 import io.mockk.every
 import io.mockk.mockk
-import kotlinx.coroutines.flow.emptyFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.file.Files
 
 /**
  * WorkspacePathMapper：容器路径 ↔ 宿主真实路径互转。
  * 固定环境：宿主工作区=/data/ws、AI 配置目录=/data/aicode、rootfs=/data/rootfs、容器 home=/root。
- * activeProfileIdFlow 用 emptyFlow()，让 init 协程的 collect 永不触发，避免真实 DataStore 调用
- * 与异步 profile 切换（extraBindings 挂载分支依赖该异步更新，纯 JVM 下竞态不稳定，不在本类覆盖）。
  */
 class WorkspacePathMapperTest {
+
+    @get:Rule val tmp = TemporaryFolder()
 
     private val workspaceRepository: WorkspaceRepository = mockk()
     private val containerInstaller: ContainerInstaller = mockk()
 
-    // 放宽：WorkspacePathMapper 的 init 会起一个不取消的后台收集协程，用例结束后仍可能触发调用。
-    // 严格 mock 会在后台线程抛 MockKException，而它会被算到**下一条**用例（甚至另一个测试类）头上。
-    private val containerSettingsRepository: ContainerSettingsRepository = mockk(relaxed = true)
+    private val profileResolver: ContainerProfileResolver = mockk()
     private val pathHomeResolver: PathHomeResolver = mockk()
 
     private val wsRoot = "/data/ws"
@@ -40,7 +43,7 @@ class WorkspacePathMapperTest {
         every { containerInstaller.aharouDir } returns File(aicodeDir)
         every { containerInstaller.rootfsDirFor(any()) } returns File(rootfsDir)
         every { containerInstaller.sharedDir } returns File(sharedDir)
-        every { containerSettingsRepository.activeProfileIdFlow } returns emptyFlow()
+        every { profileResolver.forWorkspace(any()) } returns ContainerProfile.BUILTIN_ALPINE
         every { pathHomeResolver.home() } returns home
         // expandHome 保持真实展开语义，让 toHostFile 里的 ~ 前缀与生产行为一致
         every { pathHomeResolver.expandHome(any()) } answers {
@@ -51,7 +54,127 @@ class WorkspacePathMapperTest {
                 else -> p
             }
         }
-        return WorkspacePathMapper(workspaceRepository, containerInstaller, containerSettingsRepository, pathHomeResolver)
+        return WorkspacePathMapper(workspaceRepository, containerInstaller, profileResolver, pathHomeResolver)
+    }
+
+    @Test
+    fun mountedFilesUseTheWholeSuffixForReadWriteRenameAndDeletion() {
+        val mapper = newMapper()
+        val source = tmp.newFolder("source")
+        val album = source.resolve("album/旅行 01").apply { mkdirs() }
+        val sibling = source.resolve("keep.txt").apply { writeText("keep") }
+        album.resolve("item.txt").writeText("original")
+        album.resolve(".hidden").writeText("hidden")
+        every { profileResolver.forWorkspace(wsRoot) } returns ContainerProfile.BUILTIN_ALPINE.copy(
+            extraBindings = listOf("$source:/mnt/photos/")
+        )
+        val files = LocalFileAccess(mapper)
+        val dir = "/mnt/photos/album/旅行 01"
+        assertEquals(source, mapper.resolveFile("/mnt/photos"))
+        assertEquals(album, mapper.resolveFile(dir))
+        assertEquals(setOf("item.txt", ".hidden"), files.listFiles(dir).map { it.name }.toSet())
+        assertEquals("original", files.readFile("$dir/item.txt"))
+        files.writeFile("$dir/item.txt", "updated")
+        files.rename("$dir/item.txt", "$dir/new.txt")
+        assertEquals("updated", album.resolve("new.txt").readText())
+        files.delete("$dir/new.txt")
+        assertFalse(album.resolve("new.txt").exists())
+        assertTrue(album.resolve(".hidden").exists())
+        files.deleteRecursively(dir)
+        assertFalse(album.exists())
+        assertTrue(source.resolve("album").isDirectory)
+        assertEquals("keep", sibling.readText())
+    }
+
+    @Test
+    fun deletingOrReplacingMountEntryNeverRemovesSourceDirectory() {
+        val mapper = newMapper()
+        val source = tmp.newFolder("mounted")
+        val original = source.resolve("keep").apply { writeText("original") }
+        val other = tmp.newFolder("other")
+        other.resolve("input").writeText("new")
+        every { profileResolver.forWorkspace(wsRoot) } returns ContainerProfile.BUILTIN_ALPINE.copy(
+            extraBindings = listOf("$source:/mnt/photos", "$other:/mnt/other")
+        )
+        val files = LocalFileAccess(mapper)
+        assertThrows(java.nio.file.FileSystemException::class.java) { files.deleteRecursively("/mnt/photos/") }
+        assertThrows(java.nio.file.FileSystemException::class.java) { files.rename("/mnt/photos", "/mnt/other/new") }
+        assertThrows(java.nio.file.FileSystemException::class.java) {
+            files.copy("/mnt/other/input", "/mnt/photos", overwrite = true)
+        }
+        assertEquals("original", original.readText())
+    }
+
+    @Test
+    fun nestedMountsOverlayTheirParentAndExposeMissingAncestors() {
+        val mapper = newMapper()
+        val rootfs = tmp.newFolder("rootfs")
+        val source = tmp.newFolder("photos")
+        val overlay = tmp.newFolder("newAlbum")
+        source.resolve("album").writeText("shadowed")
+        source.resolve("album2").writeText("sibling")
+        overlay.resolve("item").writeText("mounted")
+        every { containerInstaller.rootfsDirFor(any()) } returns rootfs
+        every { profileResolver.forWorkspace(wsRoot) } returns ContainerProfile.BUILTIN_ALPINE.copy(
+            extraBindings = listOf("$source:/mnt/share", "$overlay:/mnt/share/album", "invalid")
+        )
+        val files = LocalFileAccess(mapper)
+        assertEquals(listOf("mnt"), files.listFiles("/").map { it.name })
+        assertTrue(files.exists("/mnt"))
+        assertTrue(files.isDirectory("/mnt"))
+        assertEquals("share", files.listFiles("/mnt").single().name)
+        assertTrue(files.listFiles("/mnt/share").single { it.name == "album" }.isDirectory)
+        assertEquals("mounted", files.readFile("/mnt/share/album/item"))
+        assertEquals("sibling", files.readFile("/mnt/share/album2"))
+        assertEquals("/mnt/share/album/item", mapper.toContainerPath(overlay.resolve("item").absolutePath))
+        assertEquals(setOf("share/album/item", "share/album2"), files.listFilesRecursive("/mnt", 3).toSet())
+        assertEquals(listOf("share/album2"), files.listFilesRecursive("/mnt", 2))
+        assertFalse(rootfs.resolve("mnt").exists())
+    }
+
+    @Test
+    fun boundWorkspacesAndSameIdRemountUseCurrentProfileInBothDirections() {
+        val mapper = newMapper()
+        val a = tmp.newFolder("a")
+        val b = tmp.newFolder("b")
+        val replacement = tmp.newFolder("replacement")
+        val profile = ContainerProfile.BUILTIN_ALPINE.copy(id = "selected", extraBindings = listOf("$a:/mnt/data"))
+        var selected = profile
+        every { profileResolver.forWorkspace(wsA) } answers { selected }
+        every { profileResolver.forWorkspace(wsB) } returns profile.copy(id = "second", extraBindings = listOf("$b:/mnt/data"))
+        every { containerInstaller.rootfsDirFor(any()) } answers { File(tmp.root, firstArg<ContainerProfile>().id) }
+        val base = LocalFileAccess(mapper)
+        val first = base.forWorkspace(wsA)
+        val second = base.forWorkspace(wsB)
+        val guest = "/mnt/data/sub/file"
+        assertEquals(a.resolve("sub/file"), first.copyToLocal(guest))
+        assertEquals(b.resolve("sub/file"), second.copyToLocal(guest))
+        selected = profile.copy(extraBindings = listOf("$replacement:/mnt/data"))
+        assertEquals(replacement.resolve("sub/file"), first.copyToLocal(guest))
+        assertEquals(guest, mapper.toContainerPath(replacement.resolve("sub/file").path, wsA))
+        assertEquals(b.resolve("sub/file"), second.copyToLocal(guest))
+        assertEquals(tmp.root.resolve("second/etc"), mapper.resolveFile("/etc", wsB))
+        assertEquals(tmp.root.resolve("selected/mnt/database"), mapper.resolveFile("/mnt/database", wsA))
+    }
+
+    @Test
+    fun localLinksKeepHostMeaningAndDeletingALinkLeavesTheTargetIntact() {
+        val mapper = newMapper()
+        val source = tmp.newFolder("files")
+        val sub = source.resolve("nested").apply { mkdirs() }
+        val target = sub.resolve("target").apply { writeText("keep") }
+        val link = source.resolve("link")
+        Files.createSymbolicLink(link.toPath(), target.toPath())
+        every { profileResolver.forWorkspace(wsRoot) } returns ContainerProfile.BUILTIN_ALPINE.copy(
+            extraBindings = listOf("$source:/root/workspace/share")
+        )
+        val files = LocalFileAccess(mapper)
+        assertEquals("keep", files.readFile("~/workspace/share/link"))
+        assertEquals("keep", files.readFile("share/nested/target"))
+        files.deleteRecursively("~/workspace/share/link")
+        assertFalse(Files.isSymbolicLink(link.toPath()))
+        assertEquals("keep", target.readText())
+        assertThrows(IllegalArgumentException::class.java) { mapper.resolveFile("~/workspace/share/../other") }
     }
 
     // ---------- toHostFile：容器路径 → 宿主文件 ----------

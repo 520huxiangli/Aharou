@@ -120,10 +120,11 @@ internal class SkillInstallLocation(
     val environment: String,
     val workspace: String,
     private val global: FileAccessProvider,
-    private val project: FileAccessProvider
+    private val project: FileAccessProvider?
 ) {
+    val hasProjectAccess: Boolean get() = workspace.isNotBlank() && project != null
     fun root(scope: SkillScope) = SkillInstallRoot(scope, environment, if (scope == SkillScope.PROJECT) workspace else "")
-    fun provider(scope: SkillScope) = if (scope == SkillScope.PROJECT) project else global
+    fun provider(scope: SkillScope): FileAccessProvider? = if (scope == SkillScope.PROJECT) project else global
 }
 
 @Singleton
@@ -142,8 +143,8 @@ class SkillInstallRepository @Inject constructor(
     internal fun location(): SkillInstallLocation? {
         val mode = executionMode.currentMode()
         val path = workspaceRepository.currentPath()
-        if (path.isBlank()) return null
         if (mode == ExecutionMode.REMOTE_SSH) {
+            if (path.isBlank()) return null
             val snapshot = remoteConnection.fileAccessSnapshot ?: return null
             val config = snapshot.config
             val files = remoteFiles.forWorkspace(path)
@@ -155,9 +156,13 @@ class SkillInstallRepository @Inject constructor(
             return SkillInstallLocation("ssh:$key", path, files, files)
         }
         val local = localFiles.forWorkspace(path)
-        val project = runCatching { workspaceRepository.treeAccess(path) ?: local }.getOrElse {
-            FileLogger.w(TAG, "工作区访问授权不可用", it)
-            return null
+        val project = if (path.isBlank()) {
+            null
+        } else {
+            runCatching { workspaceRepository.treeAccess(path) ?: local }.getOrElse {
+                FileLogger.w(TAG, "工作区访问授权不可用", it)
+                null
+            }
         }
         if (executionMode.currentMode() != mode || workspaceRepository.currentPath() != path) return null
         return SkillInstallLocation("local", path, local, project)
@@ -166,11 +171,21 @@ class SkillInstallRepository @Inject constructor(
     internal fun snapshot(location: SkillInstallLocation?): SkillInstallSnapshot {
         if (location == null) return SkillInstallSnapshot()
         val data = read() ?: return SkillInstallSnapshot()
-        val scopes = listOf(SkillScope.GLOBAL, SkillScope.PROJECT)
-        if (data.scoped.none { it.root == location.root(it.root.scope) }) return SkillInstallSnapshot()
+        val scopes = buildList {
+            add(SkillScope.GLOBAL)
+            if (location.hasProjectAccess) add(SkillScope.PROJECT)
+        }
+        if (data.scoped.none { it.root.scope in scopes && it.root == location.root(it.root.scope) }) {
+            return SkillInstallSnapshot()
+        }
         val present = scopes.associate { scope ->
-            val names = SkillDirectoryScanner.scan(location.provider(scope), skills.skillsRoot(scope), language.promptCode)
-                .mapTo(mutableSetOf()) { it.name.lowercase() }
+            val provider = location.provider(scope)
+            val names = if (provider == null) {
+                emptySet()
+            } else {
+                SkillDirectoryScanner.scan(provider, skills.skillsRoot(scope), language.promptCode)
+                    .mapTo(mutableSetOf()) { it.name.lowercase() }
+            }
             location.root(scope) to names
         }
         return data.snapshot(present)

@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -80,9 +81,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.aharou.core.theme.Radius
 import com.aharou.feature.browser.BrowserHistoryStore
 import com.aharou.feature.browser.BrowserTabPool
-import com.aharou.core.ui.ChatColors
 import com.aharou.feature.browser.BrowserUiSession
 import kotlinx.coroutines.launch
 
@@ -101,6 +102,7 @@ fun BrowserSheet(
      * 浮层又冒出来，用户看到的就是「点了没反应」。
      */
     onTakeoverAgent: () -> Unit = {},
+    embedded: Boolean = false,
 ) {
     val tabs by tabPool.tabs.collectAsState()
     val selectedTabId by tabPool.selectedTabId.collectAsState()
@@ -160,6 +162,7 @@ fun BrowserSheet(
     BrowserFullScreenHost(
         title = pageTitle.ifEmpty { stringResource(R.string.browser_title) },
         onDismiss = onDismiss,
+        embedded = embedded,
         leadingAction = {
             IconButton(onClick = { showSettings = true }) {
                 Icon(
@@ -561,15 +564,17 @@ private fun TabChip(
             overflow = TextOverflow.Ellipsis,
         )
         if (showClose) {
-            Spacer(Modifier.width(4.dp))
-            IconButton(
-                onClick = onClose,
-                modifier = Modifier.size(16.dp),
+            Spacer(Modifier.width(2.dp))
+            Box(
+                modifier = Modifier
+                    .size(32.dp)
+                    .clickable(onClick = onClose),
+                contentAlignment = Alignment.Center,
             ) {
                 Icon(
                     Icons.Default.Close,
                     contentDescription = stringResource(R.string.browser_close_tab),
-                    modifier = Modifier.size(10.dp),
+                    modifier = Modifier.size(12.dp),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
@@ -704,29 +709,30 @@ private fun normalizeURLInput(input: String): String {
 private fun BrowserFullScreenHost(
     title: String,
     onDismiss: () -> Unit,
+    embedded: Boolean = false,
     leadingAction: (@Composable () -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
-    // sheet 的返回键由 ModalBottomSheet 自己接管；换普通容器后得显式处理。
-    BackHandler(enabled = true) { onDismiss() }
+    // 嵌入宽屏工作台侧栏时，返回键交由外层路由或焦点控制，避免截断全局返回。
+    BackHandler(enabled = !embedded) { onDismiss() }
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(ChatColors.background),
+            .background(MaterialTheme.colorScheme.background),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                // 面板自绘顶栏与底栏：分别避开状态栏/挖孔与系统导航栏，否则两头的按钮都会被系统栏压住。
-                .statusBarsPadding()
-                .navigationBarsPadding(),
+                // 全屏自绘顶栏与底栏需避开状态栏/导航栏；嵌入侧栏时外层已留白，不重复加系统栏内边距。
+                .let { if (embedded) it else it.statusBarsPadding().navigationBarsPadding() }
+                .imePadding(),
         ) {
             StandardChatSheetHeader(
                 title = title,
                 onDismiss = onDismiss,
                 leadingAction = leadingAction,
             )
-            HorizontalDivider(thickness = 0.5.dp, color = ChatColors.separator)
+            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
             Box(modifier = Modifier.fillMaxSize()) {
                 content()
             }

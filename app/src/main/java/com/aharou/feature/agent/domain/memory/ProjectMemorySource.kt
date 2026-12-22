@@ -73,8 +73,13 @@ class ProjectMemorySource(
     override fun archiveContent(
         name: String, description: String, content: String, type: MemoryType?,
         keywords: List<String>, expiresAt: Long?, pending: Boolean
+    ): Boolean = archiveContent(name, description, content, type, keywords, expiresAt, pending, avoid = false)
+
+    override fun archiveContent(
+        name: String, description: String, content: String, type: MemoryType?,
+        keywords: List<String>, expiresAt: Long?, pending: Boolean, avoid: Boolean
     ): Boolean = root?.let {
-        MemorySource.writeArchiveFile(it, name, description, content, "ProjectMemorySource", type, keywords, expiresAt, pending)
+        MemorySource.writeArchiveFile(it, name, description, content, "ProjectMemorySource", type, keywords, expiresAt, pending, avoid)
     } != null
 
     override fun deleteMemory(name: String): Boolean = synchronized(MemoryFileStorage.lock) {

@@ -13,7 +13,6 @@ import com.aharou.feature.plugin.presentation.PluginScreenHost
 import androidx.core.content.FileProvider
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.ContentTransform
-import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -65,6 +64,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.aharou.core.theme.Radius
 import com.aharou.core.theme.Spacing
 import com.aharou.core.theme.semanticColors
 import com.aharou.core.ui.pageEnter
@@ -92,17 +92,12 @@ import com.aharou.feature.agent.domain.skill.SkillScope
 import com.aharou.feature.settings.presentation.SubAgentUiEntry
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.ArrowLeft
-import compose.icons.feathericons.Smile
-import compose.icons.feathericons.Box
-import compose.icons.feathericons.Cpu
 import compose.icons.feathericons.Download
 import compose.icons.feathericons.Globe
 import compose.icons.feathericons.Info
 import compose.icons.feathericons.Edit2
 import compose.icons.feathericons.Plus
 import compose.icons.feathericons.RefreshCw
-import compose.icons.feathericons.Shield
-import compose.icons.feathericons.Sliders
 import compose.icons.feathericons.Trash2
 import com.aharou.feature.onboarding.domain.OnboardingStep
 import com.aharou.feature.onboarding.presentation.onboardingTarget
@@ -1122,19 +1117,25 @@ fun SettingsScreen(
                     onExport = { viewModel.exportSkill(it) },
                     onOpenDetail = { selectedSkill = it; section = SettingsSection.SkillDetail },
                     archived = viewModel.skillArchived.collectAsStateWithLifecycle().value,
-                    onRestoreArchived = viewModel::restoreArchivedSkill
+                    onRestoreArchived = { skill, onResult -> viewModel.restoreArchivedSkill(skill, onResult) }
                 )
                 SettingsSection.SkillMarket -> {
                     val marketSources by viewModel.marketSources.collectAsStateWithLifecycle()
                     val marketTranslations by viewModel.marketTranslations.collectAsStateWithLifecycle()
                     val marketCategories by viewModel.marketCategories.collectAsStateWithLifecycle()
+                    val marketCategorizing by viewModel.marketCategorizing.collectAsStateWithLifecycle()
+                    val installingSkillKey by viewModel.installingSkillKey.collectAsStateWithLifecycle()
                     SkillMarketSection(
                         sources = marketSources,
                         selectedSourceId = viewModel.marketSourceId.collectAsStateWithLifecycle().value,
                         skills = viewModel.marketSkills.collectAsStateWithLifecycle().value,
                         translations = marketTranslations,
                         categories = marketCategories,
+                        categorizing = marketCategorizing,
                         updatedAt = emptyMap(),
+                        scope = skillImportScope,
+                        installingSkillKey = installingSkillKey,
+                        onScopeChange = { skillImportScope = it; viewModel.setMarketScope(it) },
                         onNeedCategories = { viewModel.ensureMarketCategories() },
                         loading = viewModel.marketLoading.collectAsStateWithLifecycle().value,
                         alert = viewModel.marketAlert.collectAsStateWithLifecycle().value,
@@ -1143,6 +1144,7 @@ fun SettingsScreen(
                         onInstall = { viewModel.installFromMarket(it, skillImportScope) },
                         onLoadRepo = { viewModel.loadMarketFromRepo(it) },
                         onSearch = { query, address -> viewModel.searchMarket(query, address) },
+                        onSearchOnline = { query -> viewModel.searchMarketOnline(query) },
                         onOpenDetail = { skill ->
                             viewModel.openMarketDetail(skill)
                             section = SettingsSection.SkillMarketDetail
@@ -1568,7 +1570,7 @@ fun SettingsScreen(
         }
         Dialog(onDismissRequest = dismiss) {
             Surface(
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(Radius.lg),
                 color = MaterialTheme.colorScheme.surface,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1616,7 +1618,7 @@ fun SettingsScreen(
                             .fillMaxWidth()
                             .height(44.dp)
                             .padding(top = 4.dp),
-                        shape = RoundedCornerShape(12.dp)
+                        shape = RoundedCornerShape(Radius.mdLarge)
                     ) {
                         Text(stringResource(R.string.container_announcement_got_it))
                     }
@@ -1638,60 +1640,6 @@ private fun SettingsDetailPlaceholder() {
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.semanticColors.subtleText
         )
-    }
-}
-
-/** 设置首页：每个分区一个可点击的二级菜单入口。 */
-@Composable
-internal fun SettingsMenu(
-    scrollState: ScrollState,
-    onOpen: (SettingsSection) -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(scrollState)
-            .padding(horizontal = Spacing.lg)
-            .padding(bottom = Spacing.xl),
-        verticalArrangement = Arrangement.spacedBy(Spacing.sm)
-    ) {
-        SettingsGroup {
-            SettingsRow(
-                icon = FeatherIcons.Cpu,
-                title = stringResource(SettingsSection.AiGroup.titleRes),
-                onClick = { onOpen(SettingsSection.AiGroup) }
-            )
-            SettingsDivider()
-            SettingsRow(
-                icon = FeatherIcons.Smile,
-                title = stringResource(SettingsSection.AharouGroup.titleRes),
-                onClick = { onOpen(SettingsSection.AharouGroup) }
-            )
-            SettingsDivider()
-            SettingsRow(
-                icon = FeatherIcons.Sliders,
-                title = stringResource(SettingsSection.GeneralGroup.titleRes),
-                onClick = { onOpen(SettingsSection.GeneralGroup) }
-            )
-            SettingsDivider()
-            SettingsRow(
-                icon = FeatherIcons.Shield,
-                title = stringResource(SettingsSection.PermissionsGroup.titleRes),
-                onClick = { onOpen(SettingsSection.PermissionsGroup) }
-            )
-            SettingsDivider()
-            SettingsRow(
-                icon = FeatherIcons.Box,
-                title = stringResource(SettingsSection.MoreGroup.titleRes),
-                onClick = { onOpen(SettingsSection.MoreGroup) }
-            )
-            SettingsDivider()
-            SettingsRow(
-                icon = FeatherIcons.Info,
-                title = stringResource(SettingsSection.HelpGroup.titleRes),
-                onClick = { onOpen(SettingsSection.HelpGroup) }
-            )
-        }
     }
 }
 

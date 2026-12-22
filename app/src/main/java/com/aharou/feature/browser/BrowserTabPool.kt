@@ -21,7 +21,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import com.aharou.R
-import org.json.JSONObject
 import java.io.File
 import java.util.Date
 import java.util.concurrent.ConcurrentHashMap
@@ -161,7 +160,14 @@ class BrowserTabPool(
 
     @Volatile private var sessionId: String? = null
     @Volatile private var activeWorkspaceRoot: String? = null
-    private val savedURLs = mutableMapOf<Int, String>()
+    private val savedURLs = ConcurrentHashMap<Int, String>()
+    private val sessionSwitch = Mutex()
+    private val snapshotLock = Any()
+    private val stateWriter = BrowserTabStateWriter(
+        CoroutineScope(SupervisorJob() + Dispatchers.IO),
+        directory = { File(context.filesDir, "browser_tabs") },
+        onFailure = { Log.w(TAG, "Browser tab state I/O failed: ${it.message}") },
+    )
     private val pendingDownloadReports = java.util.concurrent.ConcurrentLinkedQueue<String>()
 
     /**
@@ -253,19 +259,16 @@ class BrowserTabPool(
 
     // -- Session --
 
-    fun setSession(sessionId: String) {
-        if (this.sessionId == sessionId) return
-        this.sessionId = sessionId
-        this.activeWorkspaceRoot = BrowserWorkspaceFiles.workspaceForSession(sessionId)
-        loadSavedState()
+    suspend fun setSession(sessionId: String): Unit = sessionSwitch.withLock {
+        if (this.sessionId != sessionId) loadSavedState(sessionId)
     }
 
-    internal fun bindAgentContext(sessionId: String?, workspaceRoot: String?) {
+    internal suspend fun bindAgentContext(sessionId: String?, workspaceRoot: String?): Unit = sessionSwitch.withLock {
         BrowserWorkspaceFiles.bindSessionWorkspace(sessionId, workspaceRoot)
-        if (!workspaceRoot.isNullOrBlank()) this.activeWorkspaceRoot = workspaceRoot
         if (!sessionId.isNullOrBlank() && this.sessionId != sessionId) {
-            this.sessionId = sessionId
-            loadSavedState()
+            loadSavedState(sessionId)
+        } else if (!workspaceRoot.isNullOrBlank()) {
+            activeWorkspaceRoot = workspaceRoot
         }
     }
     fun setUiAttached(uiContext: Context?) = BrowserUiSession.setUiAttached(uiContext)
@@ -1204,71 +1207,44 @@ class BrowserTabPool(
 
     // -- Disk Persistence --
 
-    private fun saveState() {
-        val sid = sessionId ?: return
-        try {
-            val dir = File(context.filesDir, "browser_tabs")
-            dir.mkdirs()
-            val file = File(dir, "$sid.json")
-            val json = JSONObject()
-            val urlsJson = JSONObject()
+    private fun saveState(): Unit = synchronized(snapshotLock) {
+        val sid = sessionId ?: return@synchronized
+        val urls = buildMap {
             for (tab in _tabs.value) {
                 val url = tab.manager.currentURL.value
-                if (url.isNotEmpty()) urlsJson.put(tab.id.toString(), url)
+                if (url.isNotEmpty()) put(tab.id, url)
             }
-            for ((id, url) in savedURLs) {
-                urlsJson.put(id.toString(), url)
-            }
-            json.put("tabURLs", urlsJson)
-            json.put("selectedTabId", _selectedTabId.value)
-            // Persist session viewport override alongside tab URLs so reopening
-            // the session restores the override. Mirrors iOS `PersistedTabs`.
-            if (_sessionViewportWidth.value > 0 && _sessionViewportHeight.value > 0) {
-                json.put("sessionViewportWidth", _sessionViewportWidth.value)
-                json.put("sessionViewportHeight", _sessionViewportHeight.value)
-            }
-            file.writeText(json.toString())
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to save tab state: ${e.message}")
+            putAll(savedURLs)
         }
+        val w = _sessionViewportWidth.value
+        val h = _sessionViewportHeight.value
+        val snapshot = if (w > 0 && h > 0) BrowserTabSnapshot(urls, _selectedTabId.value, w, h)
+            else BrowserTabSnapshot(urls, _selectedTabId.value)
+        stateWriter.save(sid, snapshot)
     }
 
-    internal fun loadSavedState() {
-        val sid = sessionId ?: return
-        // 切换会话前先清空上一会话残留的 URL 与视口覆盖：目标会话无持久化文件或未设视口覆盖时不能继承旧值。
-        val hadSessionViewport = _sessionViewportWidth.value > 0 && _sessionViewportHeight.value > 0
-        savedURLs.clear()
-        _sessionViewportWidth.value = 0
-        _sessionViewportHeight.value = 0
-        try {
-            val file = File(context.filesDir, "browser_tabs/$sid.json")
-            if (!file.exists()) {
-                if (hadSessionViewport && _tabs.value.isNotEmpty()) {
-                    evictionScope.launch { applyViewportToAllTabs() }
+    private suspend fun loadSavedState(sid: String) {
+        // 读盘期间保留原会话，防止并发的保存把旧标签写到新会话。
+        val state = stateWriter.load(sid)
+        withContext(Dispatchers.Main.immediate) {
+            val hadViewport = _sessionViewportWidth.value > 0 && _sessionViewportHeight.value > 0
+            val w = state?.sessionViewportWidth ?: 0
+            val h = state?.sessionViewportHeight ?: 0
+            val hasViewport = w > 0 && h > 0
+            synchronized(snapshotLock) {
+                savedURLs.clear()
+                if (state != null) {
+                    savedURLs.putAll(state.tabURLs)
+                    _selectedTabId.value = state.selectedTabId
                 }
-                return
+                _sessionViewportWidth.value = if (hasViewport) w else 0
+                _sessionViewportHeight.value = if (hasViewport) h else 0
+                activeWorkspaceRoot = BrowserWorkspaceFiles.workspaceForSession(sid)
+                sessionId = sid
             }
-            val json = JSONObject(file.readText())
-            val urlsJson = json.optJSONObject("tabURLs")
-            if (urlsJson != null) {
-                val keys = urlsJson.keys()
-                while (keys.hasNext()) {
-                    val key = keys.next()
-                    savedURLs[key.toInt()] = urlsJson.getString(key)
-                }
-                _selectedTabId.value = json.optInt("selectedTabId", 0)
-            }
-            val w = json.optInt("sessionViewportWidth", 0)
-            val h = json.optInt("sessionViewportHeight", 0)
-            if (w > 0 && h > 0) {
-                _sessionViewportWidth.value = w
-                _sessionViewportHeight.value = h
-            }
-            if ((hadSessionViewport || (w > 0 && h > 0)) && _tabs.value.isNotEmpty()) {
+            if ((hadViewport || hasViewport) && _tabs.value.isNotEmpty()) {
                 evictionScope.launch { applyViewportToAllTabs() }
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to load tab state: ${e.message}")
         }
     }
 

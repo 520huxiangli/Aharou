@@ -426,10 +426,10 @@ class AharouMemoryStore @Inject constructor(
     }
 
     /**
-     * 组装注入系统提示词的记忆段：核心档案 + 全局记忆 + 今天日志的尾巴。
-     * 全部为空时返回 null（不注入任何东西）。
+     * 组装稳定核心档案段（CORE + GLOBAL），留在 system prompt 中以保持前缀缓存稳定。
+     * 今日日志尾巴由 [buildDailyLogTailSection] 单独提供，挂到当轮 user 消息前缀，避免每次写入日志打碎 system 缓存。
      */
-    fun buildPromptSection(): String? {
+    fun buildStablePromptSection(): String? {
         if (!isMemoryEnabled()) return null
         ensureExists()
         val sb = StringBuilder()
@@ -437,13 +437,33 @@ class AharouMemoryStore @Inject constructor(
         if (!core.isNullOrEmpty()) sb.append("### 核心档案\n").append(core).append("\n")
         val global = File(dir, "GLOBAL.md").takeIf { it.exists() }?.readText()?.trim()?.let(::sanitizeForPrompt)?.let(::capArchive)
         if (!global.isNullOrEmpty()) sb.append("\n### 全局记忆\n").append(global).append("\n")
-        val log = runCatching { dailyLog() }.getOrNull()?.trim()?.let(::sanitizeForPrompt)
-        if (!log.isNullOrEmpty()) {
-            val tail = if (log.length <= MAX_LOG_TAIL_CHARS) log else "…" + log.takeLast(MAX_LOG_TAIL_CHARS)
-            sb.append("\n### 今天日志\n").append(tail).append("\n")
-        }
         if (sb.isEmpty()) return null
         return "## 记忆（持久，跨会话；更新用 memory 工具或直接读写 ~/.aharou/memory/）\n" + sb
+    }
+
+    /** 今日日志尾巴（高频变化）：供当轮末尾 user 消息前缀注入，避免每记一条日志就失效整个 system 前缀缓存。 */
+    fun buildDailyLogTailSection(): String? {
+        if (!isMemoryEnabled()) return null
+        ensureExists()
+        val log = runCatching { dailyLog() }.getOrNull()?.trim()?.let(::sanitizeForPrompt) ?: return null
+        if (log.isEmpty()) return null
+        val tail = if (log.length <= MAX_LOG_TAIL_CHARS) log else "…" + log.takeLast(MAX_LOG_TAIL_CHARS)
+        return "### 今天日志\n$tail"
+    }
+
+    /**
+     * 组装注入系统提示词的记忆段：核心档案 + 全局记忆 + 今天日志的尾巴（兼容既有调用方）。
+     * 全部为空时返回 null（不注入任何东西）。
+     */
+    fun buildPromptSection(): String? {
+        val stable = buildStablePromptSection()
+        val today = buildDailyLogTailSection()
+        return when {
+            stable != null && today != null -> "$stable\n$today\n"
+            stable != null -> stable
+            today != null -> "## 记忆（持久，跨会话；更新用 memory 工具或直接读写 ~/.aharou/memory/）\n\n$today\n"
+            else -> null
+        }
     }
 
     /**

@@ -16,6 +16,7 @@ import com.aharou.feature.git.domain.model.GitBranch
 import com.aharou.feature.git.domain.model.GitCommit
 import com.aharou.feature.git.domain.model.GitFileChange
 import com.aharou.feature.git.domain.model.GitGraph
+import com.aharou.feature.git.domain.model.GitPendingOperation
 import com.aharou.feature.git.domain.model.GitStash
 import com.aharou.feature.git.domain.model.GitStatus
 import com.aharou.feature.git.domain.model.GitTag
@@ -69,6 +70,8 @@ class GitViewModel @Inject constructor(
     data class GitUiState(
         val loading: Boolean = true,
         val notARepo: Boolean = false,
+        /** 容器未就绪提示；非 null 时页面展示专用空态与重试按钮，避免落入空白或误判非仓库。 */
+        val notReadyHint: String? = null,
         val status: GitStatus? = null,
         val branches: List<GitBranch> = emptyList(),
         val commits: List<GitCommit> = emptyList(),
@@ -222,11 +225,16 @@ class GitViewModel @Inject constructor(
             try {
                 val allRefs = repository.loadAllRefs()
                 if (!active()) return@launchRepo
-                // 用全量 refs 更新 graph 标注（远程分支+标签补全）。
-                val graph = repository.graphAppend(_state.value.graph.commits, allRefs.refsByCommit)
-                val commits = graph.toGitCommits()
+                // 在最新 state.graph 上纯内存重贴全量 refs（不重跑 git log），消除与 loadMoreCommits 的覆盖竞态。
                 publish {
-                    it.copy(branches = allRefs.branches, tags = allRefs.tags, graph = graph, commits = commits, branchesLoading = false, branchesLoaded = true)
+                    val updatedGraph = repository.retagGraphRefs(it.graph, allRefs.refsByCommit)
+                    it.copy(
+                        branches = allRefs.branches,
+                        tags = allRefs.tags,
+                        graph = updatedGraph,
+                        branchesLoading = false,
+                        branchesLoaded = true
+                    )
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -260,12 +268,12 @@ class GitViewModel @Inject constructor(
         refreshJob?.cancel()
         pushCheck?.cancel()
         val root = repository.workspaceRoot()
-        // 容器未就绪时不执行 git 命令，直接提示用户去终端页完成初始化，避免误显示"非 Git 仓库"。
+        // 容器未就绪时不执行 git 命令，直接展示明确空态与重试入口，避免误显示"非 Git 仓库"。
         repository.notReadyHint()?.let { hint ->
-            _state.update { it.copy(loading = false, toast = hint) }
+            _state.update { it.copy(loading = false, notReadyHint = hint, toast = null) }
             return
         }
-        _state.update { it.copy(loading = true, toast = null, repoPickerVisible = false) }
+        _state.update { it.copy(loading = true, notReadyHint = null, toast = null, repoPickerVisible = false) }
         refreshJob = viewModelScope.launch {
             fun current() = isActive && root == repository.workspaceRoot()
             try {
@@ -880,11 +888,15 @@ class GitViewModel @Inject constructor(
         runAction(R.string.git_action_merge, { repository.mergeBranch(branch, noFf) })
     }
 
-    /**
-     * 中止当前进行中的合并。
-     */
+    /** 中止当前挂起的合并 / 变基 / 遴选操作。 */
     fun abortMerge() {
-        runAction(R.string.git_action_abort_merge, { repository.abortMerge() })
+        val op = _state.value.status?.pendingOperation ?: GitPendingOperation.NONE
+        val actionRes = when (op) {
+            GitPendingOperation.REBASE -> R.string.git_action_abort_rebase
+            GitPendingOperation.CHERRY_PICK -> R.string.git_action_abort_cherry_pick
+            GitPendingOperation.MERGE, GitPendingOperation.NONE -> R.string.git_action_abort_merge
+        }
+        runAction(actionRes, { repository.abortPendingOperation(op) })
     }
 
     /**

@@ -27,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,6 +54,8 @@ import compose.icons.feathericons.Check
 import compose.icons.feathericons.Edit3
 import compose.icons.feathericons.HardDrive
 import compose.icons.feathericons.Server
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
  * 容器镜像二级页：列表单选/编辑/重置/左滑删除；按 [ContainerProfile.mode] 切执行模式（本地 PRoot、远程 SSH）。
@@ -79,6 +82,7 @@ internal fun ContainerSection(
     onReorder: (fromIndex: Int, toIndex: Int) -> Unit = { _, _ -> }, onOpenSources: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var showAddSheetInternal by remember { mutableStateOf(false) }
     val showAddSheet = showAddSheetInternal || showAddSheetExternal
     var editingProfile by remember { mutableStateOf<ContainerProfile?>(null) }
@@ -199,9 +203,10 @@ internal fun ContainerSection(
             text = { Text(stringResource(R.string.container_delete_confirm, deleting.name, deleteHint(context, deleting))) },
             confirmButton = {
                 TextButton(onClick = {
-                    deleteImageCopy(deleting)
-                    onDeleteProfile(deleting)
+                    val target = deleting
                     deletingProfile = null
+                    scope.launch(Dispatchers.IO) { deleteImageCopy(target) }
+                    onDeleteProfile(target)
                 }) { Text(stringResource(R.string.common_delete)) }
             },
             dismissButton = { TextButton(onClick = { deletingProfile = null }) { Text(stringResource(R.string.common_cancel)) } }

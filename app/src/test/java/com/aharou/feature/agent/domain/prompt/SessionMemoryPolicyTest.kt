@@ -2,7 +2,10 @@ package com.aharou.feature.agent.domain.prompt
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.aharou.core.memory.AharouMemoryStore
 import com.aharou.feature.agent.data.local.dao.ChatSessionDao
+import com.aharou.feature.agent.domain.inbox.SharedInbox
+import com.aharou.feature.agent.domain.rule.RuleRepository
 import com.aharou.feature.agent.data.local.entity.ChatSessionEntity
 import com.aharou.feature.agent.domain.memory.Memory
 import com.aharou.feature.agent.domain.memory.MemoryRepository
@@ -73,6 +76,36 @@ class SessionMemoryPolicyTest {
                 assertFalse(SessionMemoryMode.GLOBAL_ONLY.permits(action, MemoryScope.PROJECT, false))
             }
         }
+    }
+
+    @Test fun switchingModesKeepsTheTurnInboxAndRulesButFiltersTheLog() {
+        val catalog = mockk<PromptFragmentCatalog>()
+        val archive = mockk<AharouMemoryStore>()
+        val inbox = mockk<SharedInbox>()
+        val rules = mockk<RuleRepository>()
+        every { catalog.disabledBlocks() } returns emptySet()
+        every { archive.buildDailyLogTailSection() } returns "log-marker"
+        every { inbox.peek("/test") } returns listOf("inbox-marker")
+        every { inbox.dropDelivered("/test", 1, "system_prompt", "root") } returns Unit
+        every { rules.listRules() } returns listOf(RuleRepository.RuleEntry("code-review", "review", "rule-marker"))
+        val provider = SystemPromptProvider(context, mockk(), mockk(), archive, mockk(), mockk(), mockk(), mockk(),
+            catalog, rules, dao, inbox, mockk(), mockk(), policy)
+        val ctx = AgentContext(null, null, "/test", null, currentUserText = "code review", sessionId = "root")
+        policy.setMode("root", SessionMemoryMode.INDEPENDENT)
+        val snapshot = requireNotNull(provider.turnDynamicPrefixBlock(ctx))
+        assertFalse("log-marker" in snapshot.render(policy.effectiveMode("root")).orEmpty())
+        verify(exactly = 0) { archive.buildDailyLogTailSection() }
+        for (mode in listOf(SessionMemoryMode.NORMAL, SessionMemoryMode.PROJECT_ONLY, SessionMemoryMode.INDEPENDENT,
+            SessionMemoryMode.READ_ONLY, SessionMemoryMode.GLOBAL_ONLY)) {
+            policy.setMode("root", mode)
+            val rendered = snapshot.render(policy.effectiveMode("root")).orEmpty()
+            assertEquals(mode.readsGlobal, "log-marker" in rendered)
+            assertTrue("rule-marker" in rendered)
+            assertEquals(1, Regex("inbox-marker").findAll(rendered).count())
+        }
+        verify(exactly = 1) { archive.buildDailyLogTailSection() }
+        verify(exactly = 1) { inbox.peek("/test") }
+        verify(exactly = 1) { inbox.dropDelivered("/test", 1, "system_prompt", "root") }
     }
 
     @Test fun prefixRecordsOnlyRenderedNamesAndNeverReusesAnotherScope() = runTest {

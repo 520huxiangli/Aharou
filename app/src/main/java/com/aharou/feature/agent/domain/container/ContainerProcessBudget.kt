@@ -1,9 +1,10 @@
 package com.aharou.feature.agent.domain.container
 
 import com.aharou.core.util.FileLogger
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -42,8 +43,8 @@ internal object ContainerProcessBudget {
     /** 名额按上值「预付」的时长：这段时间内 live 计数还没涨上来，别把同一条命令算两遍。 */
     private const val SPAWN_GRACE_MS = 2_000L
 
-    /** 轮询间隔。250ms 的排队延迟对命令本身可忽略，又不至于把 /proc 扫成热点。 */
-    private const val POLL_MS = 250L
+    /** 兜底轮询间隔：主要靠 [wakeSignal] 在进程释放时即时唤醒，仅在无事件期间按此周期复查 /proc。 */
+    private const val POLL_INTERVAL_MS = 250L
 
     /**
      * 排队短于这个时长就不往命令输出里拼说明。几百毫秒的排队是几条命令同时抢名额的常态，
@@ -53,6 +54,9 @@ internal object ContainerProcessBudget {
 
     /** FIFO：kotlinx 的 [Mutex] 按到达顺序把锁交给等待者，先来的先拿到名额判断权。 */
     private val gate = Mutex()
+
+    /** 名额释放时的即时唤醒信号：只用于缩短等待延迟，不改变「只排队、永不拒绝」的语义。 */
+    private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
 
     private val running = AtomicInteger(0)
     private val waiting = AtomicInteger(0)
@@ -79,6 +83,7 @@ internal object ContainerProcessBudget {
             if (released.compareAndSet(false, true)) {
                 admissions.remove(token)
                 running.decrementAndGet()
+                wakeSignal.trySend(Unit)
             }
         }
     }
@@ -136,7 +141,8 @@ internal object ContainerProcessBudget {
                     "[$tag] 并发进程已达预算（live=$live running=${running.get()} 预算=$PROCESS_BUDGET），开始排队；不会拒绝，只是等"
                 )
             }
-            delay(POLL_MS)
+            // 有受管进程释放时立刻唤醒复查，否则按 POLL_INTERVAL_MS 定时回退复查 /proc（保留只排队、永不拒绝语义）。
+            withTimeoutOrNull(POLL_INTERVAL_MS) { wakeSignal.receive() }
         }
     }
 

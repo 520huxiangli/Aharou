@@ -53,6 +53,8 @@ class PersonalContextTool @Inject constructor(
 
     override val name = "personal_context"
 
+    override val deferredLoading: Boolean = true
+
     override val description =
         "个人数据只读查询（短信 / 通话记录 / 应用使用统计），并给出各能力的权限状态。action 取值：" +
             "capabilities=列出所有个人数据能力的授权状态与 scope（只报权限态，不读任何数据；调用任何查询前先看它）；" +

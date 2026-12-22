@@ -6,6 +6,7 @@ import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.launch
 import java.io.File
 
 /**
@@ -25,13 +26,17 @@ object ContainerCliBootstrap {
     private const val ASSET_DIR = "container-cli"
 
     fun start(context: Context) {
-        runCatching { installScripts(context) }
-            .onFailure { FileLogger.w(TAG, "提取容器 CLI 脚本失败", it) }
-        runCatching {
-            EntryPointAccessors.fromApplication(context.applicationContext, ContainerCliEntryPoint::class.java)
-                .containerCliBridge()
-                .start()
-        }.onFailure { FileLogger.w(TAG, "容器 CLI 桥启动失败", it) }
+        val appContext = context.applicationContext
+        // CLI 脚本释放与宿主轮询放到后台 IO，避免冷启动首帧前在主线程同步覆盖写盘。
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO).launch {
+            runCatching { installScripts(appContext) }
+                .onFailure { FileLogger.w(TAG, "提取容器 CLI 脚本失败", it) }
+            runCatching {
+                EntryPointAccessors.fromApplication(appContext, ContainerCliEntryPoint::class.java)
+                    .containerCliBridge()
+                    .start()
+            }.onFailure { FileLogger.w(TAG, "容器 CLI 桥启动失败", it) }
+        }
     }
 
     /** 每次启动覆盖写，App 升级后脚本同步更新。提取失败只告警。 */

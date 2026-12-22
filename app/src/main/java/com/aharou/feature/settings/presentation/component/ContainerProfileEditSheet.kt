@@ -112,8 +112,8 @@ internal fun ProfileEditSheet(
     var name by remember { mutableStateOf(initial?.name ?: "") }
     // 是否设为默认容器（仅本地镜像生效；默认容器是远程模式下本地 MCP 等服务的运行容器）
     var setAsDefault by remember { mutableStateOf(initial?.id == defaultContainerId) }
-    // 本地镜像字段
-    var shellPath by remember { mutableStateOf(initial?.shellPath ?: "/bin/sh") }
+    // 本地镜像字段：留空表示不固定 shell（保存为 null，由容器按 provision 状态自动选择 bash/sh）
+    var shellPath by remember { mutableStateOf(initial?.shellPath.orEmpty()) }
     val bindingsList = remember {
         mutableStateListOf<Pair<String, String>>().apply {
             addAll(initial?.extraBindings?.map { b ->
@@ -234,7 +234,8 @@ internal fun ProfileEditSheet(
                         ContainerField(
                             value = shellPath,
                             onValueChange = { shellPath = it },
-                            label = stringResource(R.string.container_shell_path)
+                            label = stringResource(R.string.container_shell_path),
+                            placeholder = stringResource(R.string.container_shell_path_auto_hint)
                         )
 
                         MountListEditor(
@@ -763,7 +764,7 @@ private fun buildProfile(
                 id = "", // 由调用方覆写
                 name = name,
                 rootfsSource = rootfsSource,
-                shellPath = shellPath.ifBlank { null },
+                shellPath = shellPath.trim().ifBlank { null },
                 extraBindings = bindings,
                 // 本地导入镜像默认注入 proot 参数；与用户手动添加走同一路径（extraArgs），拼接位置一致。
                 extraArgs = if (args.isEmpty() && rootfsSource is RootfsSource.LocalFile)

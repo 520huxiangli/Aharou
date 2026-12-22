@@ -111,11 +111,13 @@ private fun mimeForImageFormat(format: String?): String = when (format?.lowercas
 
 internal fun parseResponsesUsage(usage: JsonObject?): ResponsesUsage {
     if (usage == null) return ResponsesUsage()
+    val cached = usage.obj("input_tokens_details")?.int("cached_tokens") ?: 0
+    val cacheWrite = usage.obj("input_tokens_details")?.int("cache_write_tokens") ?: 0
     return ResponsesUsage(
         inputTokens = usage.int("input_tokens"),
         outputTokens = usage.int("output_tokens"),
-        cachedInputTokens = usage.obj("input_tokens_details")?.int("cached_tokens") ?: 0,
-        cacheCreationTokens = usage.obj("input_tokens_details")?.int("cache_write_tokens") ?: 0
+        cachedInputTokens = cached,
+        cacheCreationTokens = cacheWrite
     )
 }
 

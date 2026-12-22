@@ -122,6 +122,38 @@ class OpenAIAdapterTest {
     }
 
     @Test
+    fun chatUsageKeepsReportedPromptTotalEvenWithCacheWrites() = runTest {
+        val api = api()
+        val usage = Usage(100, 5, 105, PromptTokensDetails(cached_tokens = 60, cache_write_tokens = 30))
+        coEvery { api.createChatCompletion(any(), any(), any(), any()) } returns response(usage = usage)
+        val result = adapter(api).complete("", emptyList())
+        assertEquals(100, result.inputTokens)
+        assertEquals(60, result.cachedInputTokens)
+        assertEquals(30, result.cacheCreationTokens)
+    }
+
+    @Test
+    fun deepSeekHitAliasIsNotAnExtraCacheReadOrWrite() = runTest {
+        val api = api()
+        val usage = Usage(100, 5, 105, prompt_cache_hit_tokens = 60)
+        coEvery { api.createChatCompletion(any(), any(), any(), any()) } returns response(usage = usage)
+        val ordinary = adapter(api).complete("", emptyList())
+        assertEquals(60, ordinary.cachedInputTokens)
+        assertEquals(100, ordinary.inputTokens)
+        for (details in listOf("null", """{"cached_tokens":60}""")) {
+            every { api.streamChatCompletion(any(), any(), any(), any()) } returns sseCall(
+                """data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}""",
+                """data: {"usage":{"prompt_tokens":100,"prompt_cache_hit_tokens":60,"prompt_cache_miss_tokens":40,"prompt_tokens_details":$details}}""",
+                "data: [DONE]"
+            )
+            val streamed = adapter(api).completeStream("", emptyList()).toList().filterIsInstance<AIStreamChunk.Final>().single().response
+            assertEquals(100, streamed.inputTokens)
+            assertEquals(60, streamed.cachedInputTokens)
+            assertEquals(0, streamed.cacheCreationTokens)
+        }
+    }
+
+    @Test
     fun complete_fastModeAddsServiceTier() = runTest {
         val api = api()
         val reqSlot = slot<ChatCompletionRequest>()
@@ -527,6 +559,19 @@ class OpenAIAdapterTest {
         assertEquals(12, final.response.inputTokens)
         assertEquals(6, final.response.outputTokens)
         assertEquals(4, final.response.cachedInputTokens)
+    }
+
+    @Test
+    fun streamChat_preservesInconsistentUsageWithoutInventingADenominator() = runTest {
+        val api = api()
+        every { api.streamChatCompletion(any(), any(), any(), any()) } returns sseCall(
+            """data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}""",
+            """data: {"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":80,"cache_write_tokens":40}}}""",
+            "data: [DONE]"
+        )
+        val result = adapter(api).completeStream("", emptyList()).toList().filterIsInstance<AIStreamChunk.Final>().single().response
+        assertEquals(100, result.inputTokens)
+        assertNull(cacheHitRatePercent(result.inputTokens.toLong(), result.cachedInputTokens.toLong(), result.cacheCreationTokens.toLong()))
     }
 
     @Test

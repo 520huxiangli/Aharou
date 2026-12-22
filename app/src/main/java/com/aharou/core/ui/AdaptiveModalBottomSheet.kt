@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.aharou.core.theme.Radius
 import com.aharou.core.theme.Spacing
 
 /**
@@ -84,7 +85,7 @@ fun AdaptiveModalBottomSheet(
     onDismissRequest: () -> Unit,
     modifier: Modifier = Modifier,
     sheetState: SheetState = rememberModalBottomSheetState(),
-    shape: Shape = BottomSheetDefaults.ExpandedShape,
+    shape: Shape = RoundedCornerShape(topStart = Radius.xl, topEnd = Radius.xl),
     containerColor: Color = MaterialTheme.colorScheme.surface,
     contentColor: Color = contentColorFor(containerColor),
     tonalElevation: Dp = BottomSheetDefaults.Elevation,
@@ -131,7 +132,7 @@ fun AdaptiveModalBottomSheet(
                     .fillMaxWidth()
                     .padding(horizontal = Spacing.lg, vertical = Spacing.xl)
                     .heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.85f).dp),
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(Radius.xl),
                 color = containerColor,
                 contentColor = contentColor,
                 tonalElevation = tonalElevation

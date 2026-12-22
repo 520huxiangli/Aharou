@@ -5,7 +5,7 @@ import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalContext
-import com.aharou.feature.settings.presentation.SettingsViewModel
+import com.aharou.feature.settings.presentation.ChatSettingsViewModel
 import android.net.Uri
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -236,7 +236,7 @@ fun openUrl(context: android.content.Context, url: String) {
  * 未开启「安装未知应用」时由系统安装器自行引导，这里不预判。
  */
 @Composable
-internal fun rememberUpdateInstaller(viewModel: SettingsViewModel): (UpdateDownloadUiState.Ready) -> Unit {
+internal fun rememberUpdateInstaller(viewModel: ChatSettingsViewModel): (UpdateDownloadUiState.Ready) -> Unit {
     val context = LocalContext.current
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         viewModel.onUpdateSystemInstallerReturned()

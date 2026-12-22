@@ -2,13 +2,15 @@ package com.aharou.feature.settings.presentation.component
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -18,6 +20,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,7 +45,9 @@ import compose.icons.FeatherIcons
 import compose.icons.feathericons.Edit2
 import compose.icons.feathericons.Plus
 import compose.icons.feathericons.Trash2
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** 每日日志最多展示几天、每份正文截断长度。 */
 private const val PROFILE_LOG_DAYS = 3
@@ -71,23 +76,26 @@ internal fun MemoryProfileSheet(
 ) {
     val context = LocalContext.current
     val store = remember { AharouMemoryStore(context.applicationContext) }
-    val recentLogs = remember {
-        runCatching {
-            store.listFiles()
-                .filter {
-                    it.name.startsWith("LOG-") &&
-                        !it.name.startsWith("LOG-ARCHIVE-") &&
-                        it.name.endsWith(".md")
-                }
-                .sortedByDescending { it.name }
-                .take(PROFILE_LOG_DAYS)
-                .mapNotNull { info -> store.readFile(info.name)?.let { info.name to it } }
-        }.getOrDefault(emptyList())
+    var recentLogs by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    LaunchedEffect(store) {
+        recentLogs = withContext(Dispatchers.IO) {
+            runCatching {
+                store.listFiles()
+                    .filter {
+                        it.name.startsWith("LOG-") &&
+                            !it.name.startsWith("LOG-ARCHIVE-") &&
+                            it.name.endsWith(".md")
+                    }
+                    .sortedByDescending { it.name }
+                    .take(PROFILE_LOG_DAYS)
+                    .mapNotNull { info -> store.readFile(info.name)?.let { info.name to it } }
+            }.getOrDefault(emptyList())
+        }
     }
 
     // 只有 IDENTITY 类常驻提示词；其余类型（偏好 / 做事习惯 / 事实 / 事件）都要靠检索取回。
-    val pinned = memories.filter { it.type == MemoryType.IDENTITY }
-    val recall = memories.filter { it.type != MemoryType.IDENTITY }
+    val pinned = remember(memories) { memories.filter { it.type == MemoryType.IDENTITY } }
+    val recall = remember(memories) { memories.filter { it.type != MemoryType.IDENTITY } }
 
     val coroutineScope = rememberCoroutineScope()
     var adding by rememberSaveable { mutableStateOf(false) }
@@ -99,77 +107,79 @@ internal fun MemoryProfileSheet(
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = MaterialTheme.colorScheme.surface
     ) {
-        Column(
+        LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .imePadding()
-                .padding(horizontal = Spacing.lg)
-                .padding(bottom = Spacing.xl),
+                .imePadding(),
+            contentPadding = PaddingValues(start = Spacing.lg, end = Spacing.lg, bottom = Spacing.xl),
             verticalArrangement = Arrangement.spacedBy(Spacing.sm)
         ) {
-            Text(
-                text = stringResource(R.string.memory_profile_title),
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-
-            SettingsGroup {
-                SettingsRow(
-                    icon = FeatherIcons.Plus,
-                    title = stringResource(R.string.memory_profile_add),
-                    onClick = { adding = !adding }
+            item(key = "title") {
+                Text(
+                    text = stringResource(R.string.memory_profile_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
                 )
-                if (adding) {
-                    SettingsDivider()
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = Spacing.lg, vertical = Spacing.md),
-                        verticalArrangement = Arrangement.spacedBy(Spacing.md)
-                    ) {
-                        AppTextField(
-                            value = factText,
-                            onValueChange = { if (!savingFact) factText = it },
-                            label = stringResource(R.string.memory_edit_content),
-                            singleLine = false,
-                            minLines = 3,
-                            maxLines = 6,
-                            enabled = !savingFact && !writing
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End,
-                            verticalAlignment = Alignment.CenterVertically
+            }
+
+            item(key = "add_fact") {
+                SettingsGroup {
+                    SettingsRow(
+                        icon = FeatherIcons.Plus,
+                        title = stringResource(R.string.memory_profile_add),
+                        onClick = { adding = !adding }
+                    )
+                    if (adding) {
+                        SettingsDivider()
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = Spacing.lg, vertical = Spacing.md),
+                            verticalArrangement = Arrangement.spacedBy(Spacing.md)
                         ) {
-                            TextButton(
-                                enabled = !savingFact,
-                                onClick = {
-                                    adding = false
-                                    factText = ""
-                                }
+                            AppTextField(
+                                value = factText,
+                                onValueChange = { if (!savingFact) factText = it },
+                                label = stringResource(R.string.memory_edit_content),
+                                singleLine = false,
+                                minLines = 3,
+                                maxLines = 6,
+                                enabled = !savingFact && !writing
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(stringResource(R.string.common_cancel))
-                            }
-                            Button(
-                                enabled = !savingFact && !writing && factText.isNotBlank(),
-                                onClick = {
-                                    val text = factText.trim()
-                                    savingFact = true
-                                    coroutineScope.launch {
-                                        try {
-                                            if (onAddFact(text)) {
-                                                factText = ""
-                                                adding = false
+                                TextButton(
+                                    enabled = !savingFact,
+                                    onClick = {
+                                        adding = false
+                                        factText = ""
+                                    }
+                                ) {
+                                    Text(stringResource(R.string.common_cancel))
+                                }
+                                Button(
+                                    enabled = !savingFact && !writing && factText.isNotBlank(),
+                                    onClick = {
+                                        val text = factText.trim()
+                                        savingFact = true
+                                        coroutineScope.launch {
+                                            try {
+                                                if (onAddFact(text)) {
+                                                    factText = ""
+                                                    adding = false
+                                                }
+                                            } finally {
+                                                savingFact = false
                                             }
-                                        } finally {
-                                            savingFact = false
                                         }
                                     }
+                                ) {
+                                    Text(stringResource(R.string.memory_edit_save))
                                 }
-                            ) {
-                                Text(stringResource(R.string.memory_edit_save))
                             }
                         }
                     }
@@ -177,21 +187,24 @@ internal fun MemoryProfileSheet(
             }
 
             if (pinned.isEmpty() && recall.isEmpty() && recentLogs.isEmpty()) {
-                Text(
-                    text = stringResource(R.string.memory_profile_empty),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                item(key = "empty") {
+                    Text(
+                        text = stringResource(R.string.memory_profile_empty),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
 
-            profileGroup(R.string.memory_profile_pinned, pinned, writing, onEdit, onDelete)
-            profileGroup(R.string.memory_profile_recall, recall, writing, onEdit, onDelete)
+            profileGroupItems("pinned", R.string.memory_profile_pinned, pinned, writing, onEdit, onDelete)
+            profileGroupItems("recall", R.string.memory_profile_recall, recall, writing, onEdit, onDelete)
 
             if (recentLogs.isNotEmpty()) {
-                SettingsGroupHeader(text = stringResource(R.string.memory_profile_recent))
-                SettingsGroup {
-                    recentLogs.forEachIndexed { index, (name, body) ->
-                        if (index > 0) SettingsDivider()
+                item(key = "recent_header") {
+                    SettingsGroupHeader(text = stringResource(R.string.memory_profile_recent))
+                }
+                itemsIndexed(recentLogs, key = { index, (name, _) -> "log:$index:$name" }) { _, (name, body) ->
+                    SettingsGroup {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -216,9 +229,9 @@ internal fun MemoryProfileSheet(
     }
 }
 
-/** 一组记忆条目：标题 + 每条的摘要与编辑/删除按钮（没有条目就整组不出现）。 */
-@Composable
-private fun profileGroup(
+/** 一组记忆条目：使用 LazyColumn 按需渲染，避免全库上百条记忆在弹层打开时一次性组合卡顿。 */
+private fun LazyListScope.profileGroupItems(
+    keyPrefix: String,
     titleRes: Int,
     items: List<Memory>,
     writing: Boolean,
@@ -226,10 +239,11 @@ private fun profileGroup(
     onDelete: (Memory) -> Unit
 ) {
     if (items.isEmpty()) return
-    SettingsGroupHeader(text = stringResource(titleRes))
-    SettingsGroup {
-        items.forEachIndexed { index, memory ->
-            if (index > 0) SettingsDivider()
+    item(key = "${keyPrefix}_header") {
+        SettingsGroupHeader(text = stringResource(titleRes))
+    }
+    itemsIndexed(items, key = { index, memory -> "$keyPrefix:$index:${memory.scope.name}:${memory.name}" }) { _, memory ->
+        SettingsGroup {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()

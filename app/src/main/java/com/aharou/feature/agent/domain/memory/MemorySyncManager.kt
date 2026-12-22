@@ -67,7 +67,7 @@ private val PENDING_LINE = Regex("(?im)^pending:\\s*true\\s*\$")
  * @param message 给用户看的一句话（成功时含收集数、补回数、冲突数、疑似删除数）。
  * @param collected 本轮收进仓库的本地文件数（**新增与更新合并计数**）。
  * @param conflicts 本轮两侧都改过、已按「保留本机 + 归档远端 + 新条目标待确认」处理的条目数。
- * @param pendingDeletions 上次提交里存在、本次远端与本机都不存在的条目（仓库相对路径），
+ * @param pendingDeletions 上次提交里存在、本机仍在且未改动、但远端已不存在的条目（仓库相对路径），
  *   疑似在其他设备被删除；**仅报告，不执行任何删除**，删不删由用户决定。
  * @param collectedFiles 本轮实际写盘的文件（仓库相对路径，新增与更新合并），供 `memory sync` 列出明细。
  * @param unchangedSkipped 收集时内容与本机相同、因此未写盘的条目数。
@@ -269,11 +269,25 @@ class MemorySyncManager private constructor(
             val push = run("git push -u origin ${quote(branch)}")
             if (push.exitCode != 0) {
                 val reason = push.output.trim().takeLast(400).ifBlank { "git 退出码 ${push.exitCode}" }
-                return@withContext finish(outcomeOf(false, "推送失败：$reason", collectDetail, distributeDetail, conflicts))
+                val restoredHint = if (restored > 0) "（已先从远端补回本机 $restored 个文件）" else ""
+                return@withContext finish(outcomeOf(false, "推送失败$restoredHint：$reason", collectDetail, distributeDetail, conflicts))
             }
-            // 删除同步：本机真实删除的条目已在 collect 之后从仓库移除（见 deletedLocally）；
-            // 这里只报告「base 有、本机与远端都没了」的条目，那是别的设备的删除，本机不跟随。
-            val pending = if (remoteRef != null) (deletedLocally - remotePaths).sorted() else emptyList()
+            // 删除判定：本机主动删掉的条目已在 collect 之后从仓库移除（见 deletedLocally），不应报疑似他端删除；
+            // 真正疑似在别的设备被删掉的是「base 有、所属 root 已完成扫描、本机仍在且未改动，但远端已不存在」的条目。
+            val pending = if (remoteRef != null) {
+                basePaths.asSequence()
+                    .filter { rel ->
+                        rel in localPaths &&
+                            rel !in locallyModified &&
+                            rel !in remotePaths &&
+                            !isSoulFile(rel) &&
+                            roots.any { it in collectDetail.scannedRoots && rel.startsWith("${it.repoPrefix}/") }
+                    }
+                    .sorted()
+                    .toList()
+            } else {
+                emptyList()
+            }
             val message = successMessage(collectedCount, restored, conflicts, pending.size)
             finish(outcomeOf(true, message, collectDetail, distributeDetail, conflicts, pending))
         } catch (e: Exception) {

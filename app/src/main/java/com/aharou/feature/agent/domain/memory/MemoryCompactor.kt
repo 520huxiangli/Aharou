@@ -109,14 +109,16 @@ class MemoryCompactor @Inject constructor(
         forgetIfDue(projectRoot, scope)
         if (compactionCandidates(projectRoot, scope).size < AUTO_COMPACT_THRESHOLD) return@runCatching null
 
-        val last = autoCompactSettings.lastAutoCompactAt
+        val scopeKey = compactScopeKey(projectRoot, scope)
+        val last = autoCompactSettings.lastAutoCompactAt(scopeKey)
         if (last > 0L && System.currentTimeMillis() - last < AUTO_COMPACT_COOLDOWN_MILLIS) {
             return@runCatching null
         }
 
         val report = compact(projectRoot, scope)
-        // 跑完才落时间戳：中途抛错不留时间戳，下次会话收尾还能立刻重试。
-        autoCompactSettings.lastAutoCompactAt = System.currentTimeMillis()
+        // 跑完才落时间戳：中途抛错不留时间戳，下次会话收尾还能立刻重试；按作用域独立记冷却，
+        // 避免先跑 GLOBAL 把后续所有 PROJECT 整理挡在 24h 冷却之外。
+        autoCompactSettings.setLastAutoCompactAt(scopeKey, System.currentTimeMillis())
         report
     }.onFailure { e ->
         FileLogger.w(TAG, "按需自动整理失败（静默忽略）: ${e.message}", e)
@@ -155,6 +157,7 @@ class MemoryCompactor @Inject constructor(
                     keywords = memory.keywords,
                     expiresAt = memory.expiresAt,
                     pending = memory.pending,
+                    avoid = memory.avoid,
                 )
             }.getOrDefault(false)
             if (saved && runCatching { memoryRepository.deleteMemory(memory.name, scope, projectRoot) }.getOrDefault(false)) {
@@ -218,6 +221,7 @@ class MemoryCompactor @Inject constructor(
                     keywords = memory.keywords,
                     expiresAt = memory.expiresAt,
                     pending = memory.pending,
+                    avoid = memory.avoid,
                 )
             }.getOrDefault(false)
             if (!archived) return@forEach
@@ -306,6 +310,16 @@ class MemoryCompactor @Inject constructor(
     }.onFailure { FileLogger.w(TAG, "自动降级失败（静默忽略）：${it.message}", it) }
         .getOrDefault(0)
 
+    /** 按作用域与工作区路径生成独立冷却键，防止 GLOBAL 与不同 PROJECT 互相触发 24h 冷却。 */
+    private fun compactScopeKey(projectRoot: String?, scope: MemoryScope): String {
+        if (scope == MemoryScope.GLOBAL || projectRoot.isNullOrBlank()) return scope.name.lowercase()
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(projectRoot.trim().toByteArray(Charsets.UTF_8))
+            .take(8)
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        return "${scope.name.lowercase()}_$digest"
+    }
+
     /** 降级后的摘要：带上可见标记，让模型在清单里就能看出这是被系统降下来的。 */
     private fun describeAsDemoted(description: String): String =
         if (description.contains(DEMOTED_DESCRIPTION_LABEL)) description else description + DEMOTED_DESCRIPTION_LABEL
@@ -380,7 +394,8 @@ class MemoryCompactor @Inject constructor(
         val target = MemorySource.resolveMemoryFile(root, name)
         val parsed = MemoryParser.parse(target, group.first().scope) ?: return false
         val payload = MemoryParser.format(
-            parsed.name, parsed.description, parsed.content, effective, parsed.keywords, parsed.expiresAt, parsed.pending
+            parsed.name, parsed.description, parsed.content, effective, parsed.keywords,
+            parsed.expiresAt, parsed.pending, parsed.avoid
         )
         // 刚合并完又改分类：中间若是被人插了一笔（主对话刚好在写这条），
         // 就用版本号拦下，不去把他刚写的内容盖回合并稿。

@@ -11,18 +11,37 @@ import com.aharou.feature.git.domain.model.GraphEdge
  */
 internal object GitGraphBuilder {
 
-    /** 解析 `git log --pretty=format:%H%x1f%h%x1f%an%x1f%ar%x1f%s%x1f%P%x1f%b` 输出为 [GraphCommit] 列表。 */
-    fun parseGraphCommits(raw: String): List<GraphCommit> =
-        raw.split('\n').mapNotNull { line ->
+    /**
+     * 解析 `git log --pretty=format:%H%x1f%h%x1f%an%x1f%ar%x1f%s%x1f%P%x1f%b%x1e` 输出为 [GraphCommit] 列表。
+     * 以 0x1e 拆记录以完整保留多行 `%b` 正文与 trailer；若输入不含 0x1e（历史调用/单行测试），兼容退回按换行拆分。
+     */
+    fun parseGraphCommits(raw: String): List<GraphCommit> {
+        if (raw.isEmpty()) return emptyList()
+        val records = if ('\u001e' in raw) raw.split('\u001e') else raw.split('\n')
+        return records.mapNotNull { record ->
+            val cleaned = record.trimStart('\r', '\n').removeSuffix("\r")
+            if (cleaned.isEmpty()) return@mapNotNull null
             // 字段用 0x1f 分隔：提交信息/作者名可能含 '|'（实测 7aba60f 提交信息含 '|' 曾导致
             // split('|') 把 parents 解析成假父，提交被误判为 merge 并产生幽灵泳道）。
-            val parts = line.removeSuffix("\r").split('\u001f')
+            val parts = cleaned.split('\u001f')
             if (parts.size < 6) null
             else {
                 val parents = parts[5].split(' ').filter { it.isNotBlank() }
-                GraphCommit(parts[0], parts[1], parts[2], parts[3], parts[4], parents = parents, body = parts.getOrNull(6) ?: "")
+                val body = parts.getOrNull(6)?.replace("\r\n", "\n")?.trimEnd('\r', '\n').orEmpty()
+                GraphCommit(parts[0], parts[1], parts[2], parts[3], parts[4], parents = parents, body = body)
             }
         }
+    }
+
+    /**
+     * 纯内存重贴 [graph] 的分支/标签引用标注：仅按已加载提交 hash 过滤 [refs]，
+     * 复用既有泳道与边布局，不重跑 git log 也不重算泳道。
+     */
+    fun withRefs(graph: GitGraph, refs: Map<String, List<GitGraphRef>>): GitGraph {
+        if (graph.commits.isEmpty()) return graph
+        val commitHashes = graph.commits.mapTo(HashSet()) { it.hash }
+        return graph.copy(refs = refs.filterKeys { it in commitHashes })
+    }
 
     /**
      * 对完整提交列表重算泳道布局并组装 [GitGraph]。[refs] 为外部传入的全量 refs-by-commit 映射，

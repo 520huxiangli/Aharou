@@ -188,13 +188,18 @@ data class ContainerImageCatalogData(
 class ContainerImageCatalog @Inject constructor(
     @param:ApplicationContext private val context: Context
 ) {
-    private var data = ContainerImageCatalogData()
+    @Volatile
+    private var snapshot = ContainerImageCatalogData()
 
     @Volatile
     private var cached: ContainerImageCatalogData? = null
 
     @Volatile
     private var refreshAttemptedThisProcess = false
+
+    /** 目录整体（sources + images）的可观察副本：刷新后源与镜像原子更新，UI 同步感知新源。 */
+    private val _catalogData = MutableStateFlow(ContainerImageCatalogData())
+    val catalogData: StateFlow<ContainerImageCatalogData> = _catalogData.asStateFlow()
 
     /** 镜像列表的可观察副本：启动时的刷新是异步的，设置页若先读一次会定格在旧缓存上，
      *  刷新成功后需要有人推它一把才会重绘。 */
@@ -225,8 +230,7 @@ class ContainerImageCatalog @Inject constructor(
         val parsed = parseContainerImageCatalog(remote) ?: return@withContext
         if (parsed.images.isEmpty()) return@withContext
 
-        cached = parsed
-        _images.value = parsed.images
+        publishCatalog(parsed, markCached = true)
         FileLogger.d(TAG, "远端镜像目录已更新：${parsed.images.size} 条、${parsed.sources.size} 个源")
     }
 
@@ -236,8 +240,7 @@ class ContainerImageCatalog @Inject constructor(
      */
     fun load(): List<ContainerImageEntry> {
         cached?.let {
-            data = it
-            _images.value = it.images
+            publishCatalog(it, markCached = false)
             return it.images
         }
 
@@ -254,36 +257,40 @@ class ContainerImageCatalog @Inject constructor(
         return adoptAssetFallback(parseContainerImageCatalog(raw))
     }
 
+    private fun publishCatalog(next: ContainerImageCatalogData, markCached: Boolean) {
+        if (markCached) cached = next
+        snapshot = next
+        _catalogData.value = next
+        _images.value = next.images
+    }
+
     /** 网络/磁盘路径的采纳口径：解析成功且清单非空才采纳并置为当前目录，否则返回 null 交给下一级回退。 */
     private fun adoptUsable(parsed: ContainerImageCatalogData?): List<ContainerImageEntry>? {
         if (parsed == null || parsed.images.isEmpty()) return null
-        cached = parsed
-        data = parsed
-        _images.value = parsed.images
+        publishCatalog(parsed, markCached = true)
         return parsed.images
     }
 
     /** 内置 assets 兜底：解析失败退回空目录（assets 是最后一档，不再往下让）。 */
     private fun adoptAssetFallback(parsed: ContainerImageCatalogData?): List<ContainerImageEntry> {
         val adopted = parsed ?: ContainerImageCatalogData()
-        data = adopted
-        _images.value = adopted.images
+        publishCatalog(adopted, markCached = false)
         return adopted.images
     }
 
     /** 全局源 id 列表（保持 JSON 顺序），供右上角源切换展示。 */
     val sourceIds: List<String>
-        get() = data.sources.keys.toList()
+        get() = snapshot.sources.keys.toList()
 
     /** 源显示名（按语言键 zh/en 取，缺省回退任意可用名）；源不存在返回 null。 */
     fun sourceName(sourceId: String, lang: String): String? {
-        val names = data.sources[sourceId]?.name ?: return null
+        val names = snapshot.sources[sourceId]?.name ?: return null
         return names[lang] ?: names.values.firstOrNull()
     }
 
     /** 当前设备架构下，[entry] 指定源的完整下载 URL；源/发行版/架构缺失返回 null。 */
     fun urlFor(entry: ContainerImageEntry, sourceId: String, abi: String): String? {
-        val prefix = data.sources[sourceId]?.distros?.get(entry.distro)
+        val prefix = snapshot.sources[sourceId]?.distros?.get(entry.distro)
             ?.trimEnd('/')?.takeIf { it.isNotEmpty() } ?: return null
         val abiName = entry.abiNames[abi] ?: return null
         val path = entry.pathFor(abi, sourceId)

@@ -178,41 +178,41 @@ class AIEditorApp : Application(), Configuration.Provider {
 
     /** 编辑器语言服务器管理器：冷启动时按进程账本清扫上次进程被杀后遗留的语言服务器。 */
     @Inject
-    lateinit var editorLspManager: EditorLspManager
+    lateinit var editorLspManager: dagger.Lazy<EditorLspManager>
 
     /** 容器进程账本：冷启动最早期统一核验并回收上次应用进程遗留的孤儿容器进程（含 NapCat/MaiBot/LSP/插件）。 */
     @Inject
     lateinit var runtimeProcessStore: com.aharou.feature.agent.domain.container.RuntimeProcessStore
 
-    @Inject lateinit var configAppFields: com.aharou.feature.settings.data.ConfigAppFields
-    @Inject lateinit var configAppearanceFields: com.aharou.feature.settings.data.ConfigAppearanceFields
-    @Inject lateinit var configNetworkFields: com.aharou.feature.settings.data.ConfigNetworkFields
-    @Inject lateinit var configContainerFields: com.aharou.feature.settings.data.ConfigContainerFields
-    @Inject lateinit var configProviderFields: com.aharou.feature.settings.data.ConfigProviderFields
-    @Inject lateinit var configRemoteFields: com.aharou.feature.workspace.data.ConfigRemoteFields
-    @Inject lateinit var configModelRoleFields: com.aharou.feature.settings.data.ConfigModelRoleFields
-    @Inject lateinit var configEnvFields: com.aharou.feature.settings.data.ConfigEnvFields
-    @Inject lateinit var configScheduledTaskFields: com.aharou.feature.agent.data.ConfigScheduledTaskFields
-    @Inject lateinit var configDeviceReadQuotaFields: com.aharou.feature.agent.data.ConfigDeviceReadQuotaFields
-    @Inject lateinit var configRuleFields: com.aharou.feature.agent.data.ConfigRuleFields; @Inject lateinit var configReminderFields: com.aharou.feature.agent.data.ConfigReminderFields
-    @Inject lateinit var configVoiceFields: com.aharou.feature.settings.data.ConfigVoiceFields
-    @Inject lateinit var configChatFields: com.aharou.feature.agent.data.ConfigChatFields
-    @Inject lateinit var configBrowserFields: com.aharou.feature.browser.data.ConfigBrowserFields
-    @Inject lateinit var configImFields: com.aharou.feature.im.data.ConfigImFields
-    @Inject lateinit var configStewardFields: com.aharou.feature.agent.data.ConfigStewardFields
-    @Inject lateinit var configSubAgentFields: com.aharou.feature.agent.data.ConfigSubAgentFields
-    @Inject lateinit var imServiceRestore: com.aharou.feature.im.ImServiceRestore
-    @Inject lateinit var configRemoteDeviceFields: com.aharou.feature.remotedevice.data.ConfigRemoteDeviceFields
-    @Inject lateinit var configMemorySyncFields: com.aharou.feature.agent.data.ConfigMemorySyncFields
-    @Inject lateinit var configCredentialFields: com.aharou.feature.settings.data.ConfigCredentialFields
-    @Inject lateinit var configBackupFields: com.aharou.feature.settings.data.ConfigBackupFields
-    @Inject lateinit var configFtpFields: com.aharou.feature.settings.data.ConfigFtpFields
-    @Inject lateinit var memoryDistiller: com.aharou.feature.agent.domain.memory.MemoryDistiller
-    @Inject lateinit var backupManager: com.aharou.feature.backup.domain.BackupManager
-    @Inject lateinit var configMcpFields: com.aharou.feature.agent.data.ConfigMcpFields
-    @Inject lateinit var configSkillFields: com.aharou.feature.agent.data.ConfigSkillFields
-    @Inject lateinit var configSkillMarketFields: com.aharou.feature.agent.data.ConfigSkillMarketFields
-    @Inject lateinit var configPluginFields: com.aharou.feature.plugin.data.ConfigPluginFields
+    @Inject lateinit var configAppFields: dagger.Lazy<com.aharou.feature.settings.data.ConfigAppFields>
+    @Inject lateinit var configAppearanceFields: dagger.Lazy<com.aharou.feature.settings.data.ConfigAppearanceFields>
+    @Inject lateinit var configNetworkFields: dagger.Lazy<com.aharou.feature.settings.data.ConfigNetworkFields>
+    @Inject lateinit var configContainerFields: dagger.Lazy<com.aharou.feature.settings.data.ConfigContainerFields>
+    @Inject lateinit var configProviderFields: dagger.Lazy<com.aharou.feature.settings.data.ConfigProviderFields>
+    @Inject lateinit var configRemoteFields: dagger.Lazy<com.aharou.feature.workspace.data.ConfigRemoteFields>
+    @Inject lateinit var configModelRoleFields: dagger.Lazy<com.aharou.feature.settings.data.ConfigModelRoleFields>
+    @Inject lateinit var configEnvFields: dagger.Lazy<com.aharou.feature.settings.data.ConfigEnvFields>
+    @Inject lateinit var configScheduledTaskFields: dagger.Lazy<com.aharou.feature.agent.data.ConfigScheduledTaskFields>
+    @Inject lateinit var configDeviceReadQuotaFields: dagger.Lazy<com.aharou.feature.agent.data.ConfigDeviceReadQuotaFields>
+    @Inject lateinit var configRuleFields: dagger.Lazy<com.aharou.feature.agent.data.ConfigRuleFields>; @Inject lateinit var configReminderFields: dagger.Lazy<com.aharou.feature.agent.data.ConfigReminderFields>
+    @Inject lateinit var configVoiceFields: dagger.Lazy<com.aharou.feature.settings.data.ConfigVoiceFields>
+    @Inject lateinit var configChatFields: dagger.Lazy<com.aharou.feature.agent.data.ConfigChatFields>
+    @Inject lateinit var configBrowserFields: dagger.Lazy<com.aharou.feature.browser.data.ConfigBrowserFields>
+    @Inject lateinit var configImFields: dagger.Lazy<com.aharou.feature.im.data.ConfigImFields>
+    @Inject lateinit var configStewardFields: dagger.Lazy<com.aharou.feature.agent.data.ConfigStewardFields>
+    @Inject lateinit var configSubAgentFields: dagger.Lazy<com.aharou.feature.agent.data.ConfigSubAgentFields>
+    @Inject lateinit var imServiceRestore: dagger.Lazy<com.aharou.feature.im.ImServiceRestore>
+    @Inject lateinit var configRemoteDeviceFields: dagger.Lazy<com.aharou.feature.remotedevice.data.ConfigRemoteDeviceFields>
+    @Inject lateinit var configMemorySyncFields: dagger.Lazy<com.aharou.feature.agent.data.ConfigMemorySyncFields>
+    @Inject lateinit var configCredentialFields: dagger.Lazy<com.aharou.feature.settings.data.ConfigCredentialFields>
+    @Inject lateinit var configBackupFields: dagger.Lazy<com.aharou.feature.settings.data.ConfigBackupFields>
+    @Inject lateinit var configFtpFields: dagger.Lazy<com.aharou.feature.settings.data.ConfigFtpFields>
+    @Inject lateinit var memoryDistiller: dagger.Lazy<com.aharou.feature.agent.domain.memory.MemoryDistiller>
+    @Inject lateinit var backupManager: dagger.Lazy<com.aharou.feature.backup.domain.BackupManager>
+    @Inject lateinit var configMcpFields: dagger.Lazy<com.aharou.feature.agent.data.ConfigMcpFields>
+    @Inject lateinit var configSkillFields: dagger.Lazy<com.aharou.feature.agent.data.ConfigSkillFields>
+    @Inject lateinit var configSkillMarketFields: dagger.Lazy<com.aharou.feature.agent.data.ConfigSkillMarketFields>
+    @Inject lateinit var configPluginFields: dagger.Lazy<com.aharou.feature.plugin.data.ConfigPluginFields>
 
     /** MCP 配置仓库：启动即监听 mcp.json 外部直接编辑，改动数秒内刷新列表并触发重连。 */
     @Inject
@@ -232,7 +232,7 @@ class AIEditorApp : Application(), Configuration.Provider {
 
     /** 共享知识库源清单：启动即后台对账最新清单（失败静默，兜底磁盘缓存与内置 assets）。 */
     @Inject
-    lateinit var knowledgeCatalog: com.aharou.feature.agent.domain.knowledge.KnowledgeCatalog
+    lateinit var knowledgeCatalog: dagger.Lazy<com.aharou.feature.agent.domain.knowledge.KnowledgeCatalog>
 
     /** 定时任务调度：启动时按「有无启用任务」决定排周期检查还是取消，避免空转唤醒进程。 */
     @Inject
@@ -253,15 +253,15 @@ class AIEditorApp : Application(), Configuration.Provider {
 
     /** 旧 Room git 凭据一次性迁移器：启动即把旧表数据写入 git-credentials 文件后删表（真源已迁到文件）。 */
     @Inject
-    lateinit var legacyCredentialMigrator: com.aharou.feature.credentials.data.LegacyCredentialMigrator
+    lateinit var legacyCredentialMigrator: dagger.Lazy<com.aharou.feature.credentials.data.LegacyCredentialMigrator>
 
     /** 敏感字段加密迁移器：启动即把历史明文的 API Key/密码/私钥文件加密回写（幂等）。 */
     @Inject
-    lateinit var secretEncryptionMigrator: com.aharou.feature.settings.data.SecretEncryptionMigrator
+    lateinit var secretEncryptionMigrator: dagger.Lazy<com.aharou.feature.settings.data.SecretEncryptionMigrator>
 
     /** git 凭据仓库：启动即把旧版明文凭据文件迁移为编码格式。 */
     @Inject
-    lateinit var fileCredentialRepository: com.aharou.feature.credentials.data.repository.FileCredentialRepository
+    lateinit var fileCredentialRepository: dagger.Lazy<com.aharou.feature.credentials.data.repository.FileCredentialRepository>
 
     /** 三端 git 缺凭据的统一弹窗桥：监听容器内 credential helper 经文件 IPC 发来的未登录请求，
      *  暴露 StateFlow 供全局弹窗回填后回喂 git。必须在主线程启动（FileObserver 绑定主 Looper）。 */
@@ -313,11 +313,11 @@ class AIEditorApp : Application(), Configuration.Provider {
 
     /** 可下载镜像目录：启动即异步刷新本仓库清单（12h 缓存，失败静默，兜底磁盘缓存与内置 assets）。 */
     @Inject
-    lateinit var containerImageCatalog: com.aharou.feature.agent.domain.container.ContainerImageCatalog
+    lateinit var containerImageCatalog: dagger.Lazy<com.aharou.feature.agent.domain.container.ContainerImageCatalog>
 
     /** 技能市场源清单：启动后台刷新，加源/换源不必发版。 */
     @Inject
-    lateinit var skillMarketCatalog: com.aharou.feature.agent.domain.skill.market.SkillMarketCatalog
+    lateinit var skillMarketCatalog: dagger.Lazy<com.aharou.feature.agent.domain.skill.market.SkillMarketCatalog>
 
     /** 灵动岛 / 流体云：把通话、Agent、后台终端三路运行态汇成一条 promoted ongoing 通知。
       * internal：它依赖同为 internal 的 VoiceCallSession，公开属性无法暴露该类型。 */
@@ -357,39 +357,39 @@ class AIEditorApp : Application(), Configuration.Provider {
                     FileLogger.i(TAG, "冷启动清扫遗留容器孤儿进程：$reaped/${orphans.size}")
                 }
             }.onFailure { FileLogger.w(TAG, "冷启动清扫遗留容器孤儿进程失败", it) }
-            runCatching { imServiceRestore.restore(this@AIEditorApp, appScope) }
+            runCatching { imServiceRestore.get().restore(this@AIEditorApp, appScope) }
                 .onFailure { FileLogger.w(TAG, "恢复 IM 机器人服务失败", it) }
         }
-        // Aharou 配置通道 + 人格（SOUL.md）：初始化注册表/审计；首次运行释放默认模板文件（外置可改）
+        // 配置通道字段改为首次访问 ConfigRegistry.get() 时惰性注册，避免冷启动主线程实例化 28 组依赖。
         com.aharou.core.config.ConfigRegistry.init(this)
-        // 应用设置字段（app.* / appearance.* / editor.* / terminal.* / sound.* / network.*）注册：Agent 经配置通道改自身设置（无系统权限依赖）
-        val configRegistry = com.aharou.core.config.ConfigRegistry.get()
-        configAppFields.registerInto(configRegistry)
-        configAppearanceFields.registerInto(configRegistry)
-        configNetworkFields.registerInto(configRegistry)
-        configContainerFields.registerInto(configRegistry)
-        configProviderFields.registerInto(configRegistry)
-        configRemoteFields.registerInto(configRegistry)
-        configMemorySyncFields.registerInto(configRegistry)
-        configModelRoleFields.registerInto(configRegistry)
-        configEnvFields.registerInto(configRegistry)
-        configScheduledTaskFields.registerInto(configRegistry)
-        configDeviceReadQuotaFields.registerInto(configRegistry)
-        configRuleFields.registerInto(configRegistry); configReminderFields.registerInto(configRegistry)
-        configMcpFields.registerInto(configRegistry)
-        configSkillFields.registerInto(configRegistry)
-        configSkillMarketFields.registerInto(configRegistry)
-        configPluginFields.registerInto(configRegistry)
-        configVoiceFields.registerInto(configRegistry)
-        configChatFields.registerInto(configRegistry)
-        configBrowserFields.registerInto(configRegistry)
-        configImFields.registerInto(configRegistry)
-        configStewardFields.registerInto(configRegistry)
-        configSubAgentFields.registerInto(configRegistry)
-        configRemoteDeviceFields.registerInto(configRegistry)
-        configCredentialFields.registerInto(configRegistry)
-        configBackupFields.registerInto(configRegistry)
-        configFtpFields.registerInto(configRegistry)
+        com.aharou.core.config.ConfigRegistry.registerExtra { configRegistry ->
+            configAppFields.get().registerInto(configRegistry)
+            configAppearanceFields.get().registerInto(configRegistry)
+            configNetworkFields.get().registerInto(configRegistry)
+            configContainerFields.get().registerInto(configRegistry)
+            configProviderFields.get().registerInto(configRegistry)
+            configRemoteFields.get().registerInto(configRegistry)
+            configMemorySyncFields.get().registerInto(configRegistry)
+            configModelRoleFields.get().registerInto(configRegistry)
+            configEnvFields.get().registerInto(configRegistry)
+            configScheduledTaskFields.get().registerInto(configRegistry)
+            configDeviceReadQuotaFields.get().registerInto(configRegistry)
+            configRuleFields.get().registerInto(configRegistry); configReminderFields.get().registerInto(configRegistry)
+            configMcpFields.get().registerInto(configRegistry)
+            configSkillFields.get().registerInto(configRegistry)
+            configSkillMarketFields.get().registerInto(configRegistry)
+            configPluginFields.get().registerInto(configRegistry)
+            configVoiceFields.get().registerInto(configRegistry)
+            configChatFields.get().registerInto(configRegistry)
+            configBrowserFields.get().registerInto(configRegistry)
+            configImFields.get().registerInto(configRegistry)
+            configStewardFields.get().registerInto(configRegistry)
+            configSubAgentFields.get().registerInto(configRegistry)
+            configRemoteDeviceFields.get().registerInto(configRegistry)
+            configCredentialFields.get().registerInto(configRegistry)
+            configBackupFields.get().registerInto(configRegistry)
+            configFtpFields.get().registerInto(configRegistry)
+        }
         // 目录迁移递归扫工作区、审计初始化建目录、SOUL.md 先释放再读回缓存：都是同步磁盘活，放主线程会
         // 顶在首帧前面。三者都不影响首帧（cachedMetadata 是 StateFlow，晚到不影响 UI），一起挑到后台。
         appScope.launch(Dispatchers.IO) {
@@ -402,9 +402,10 @@ class AIEditorApp : Application(), Configuration.Provider {
             // 数据库版本守卫：只读看 user_version，比本版新就记标记 + WARN，不碰库文件、不拦启动（接线点见类注释）。
             runCatching { DatabaseVersionGuard.notifyIfNewer(this@AIEditorApp) }
         }
-        // 记忆的 AI 蒸馏：后台跑，失败静默。默认 7 天才跑一次，所以这里只是一次轻量判活。
+        // 记忆的 AI 蒸馏：后台延迟跑，错开冷启动首帧。
         appScope.launch {
-            runCatching { memoryDistiller.distillIfDue() }
+            kotlinx.coroutines.delay(2_000)
+            runCatching { memoryDistiller.get().distillIfDue() }
         }
         // 把提供商级代理注册表挂到 AppProxy（applyGlobal 已在 attachBaseContext 完成），
         // 此后按目标 host 分派 provider 专属代理；无 provider 配置时回退全局代理。
@@ -433,39 +434,21 @@ class AIEditorApp : Application(), Configuration.Provider {
             ContainerInstaller.extractAgents(this@AIEditorApp)
             ContainerInstaller.extractTeams(this@AIEditorApp)
         }
-        // 备份导入的解密暂存落在 cacheDir，进程在勾选弹窗期间被杀会留下明文（含凭据与聊天全文），启动即清。
+        // 非首帧必需的迁移、暂存清理与远端目录刷新合并顺序延后执行，避免冷启动首帧并发 IO/网络风暴。
         appScope.launch {
-            runCatching { backupManager.cleanupStaleStagingFiles() }
-        }
-        // 启动即把旧 Room git 凭据一次性迁移到 git-credentials 文件（真源已迁到文件，删表由迁移器完成）。
-        appScope.launch {
-            legacyCredentialMigrator.migrateIfNeeded()
-        }
-        // 启动即把历史明文的敏感字段（API Key、密码、私钥文件）加密回写。
-        appScope.launch {
-            secretEncryptionMigrator.migrateIfNeeded()
-        }
-        // 启动即处理 git 凭据的改名遗留与格式迁移：先并入旧目录 aicode 下的文件，再统一编码，顺序不能反。
-        appScope.launch {
-            fileCredentialRepository.migrateFromLegacyDir()
-            fileCredentialRepository.migrateToEncoded()
-        }
-        // 启动即异步刷新本仓库模型元数据（12h 缓存；失败静默，resolve 兜底内置 assets 数据）。
-        appScope.launch {
-            modelMetadataService.refreshFromNetworkIfStale()
-        }
-        // 启动即异步刷新仓库 providers.json 预设（12h 缓存；失败静默，兜底本地磁盘与内置 assets）。
-        appScope.launch {
-            com.aharou.feature.settings.data.local.ProviderPresetLibrary.refreshFromNetworkIfStale(this@AIEditorApp)
-        }
-        // 启动即异步刷新可下载镜像目录（12h 缓存；失败静默，兜底磁盘缓存与内置 assets；加版本无需发版）。
-        appScope.launch {
-            containerImageCatalog.refreshFromNetworkIfStale()
-            skillMarketCatalog.refreshFromNetworkIfStale()
-        }
-        // 启动即刷新知识库源清单并同步本地副本（失败静默，沿用上次同步到的内容）。
-        appScope.launch {
-            knowledgeCatalog.refreshFromNetworkIfStale()
+            runCatching { backupManager.get().cleanupStaleStagingFiles() }
+            runCatching { legacyCredentialMigrator.get().migrateIfNeeded() }
+            runCatching { secretEncryptionMigrator.get().migrateIfNeeded() }
+            runCatching {
+                fileCredentialRepository.get().migrateFromLegacyDir()
+                fileCredentialRepository.get().migrateToEncoded()
+            }
+            kotlinx.coroutines.delay(2_500)
+            runCatching { modelMetadataService.refreshFromNetworkIfStale() }
+            runCatching { com.aharou.feature.settings.data.local.ProviderPresetLibrary.refreshFromNetworkIfStale(this@AIEditorApp) }
+            runCatching { containerImageCatalog.get().refreshFromNetworkIfStale() }
+            runCatching { skillMarketCatalog.get().refreshFromNetworkIfStale() }
+            runCatching { knowledgeCatalog.get().refreshFromNetworkIfStale() }
         }
         // 启动即加载持久化等级，并随设置页改动实时生效（唯一同步点）。
         appScope.launch {
@@ -559,7 +542,7 @@ class AIEditorApp : Application(), Configuration.Provider {
         // 语言服务器：App 被系统杀死时 stdio 进程拿不到旧句柄，会在容器里留成孤儿；
         // 这里按进程账本清一次（账本只认自家遗留进程，不会误伤 MCP/终端）。失败只记日志。
         appScope.launch {
-            runCatching { editorLspManager.reapOrphanServers() }
+            runCatching { editorLspManager.get().reapOrphanServers() }
                 .onFailure { FileLogger.w("AIEditorApp", "清扫孤立语言服务器失败", it) }
         }
         // 子代理任务状态机：启动即收尾上次进程遗留的「运行中」任务（标为中断并通知父会话），

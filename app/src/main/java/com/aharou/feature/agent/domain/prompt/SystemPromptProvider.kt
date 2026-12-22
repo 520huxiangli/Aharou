@@ -183,7 +183,8 @@ class SystemPromptProvider @Inject constructor(
         }
     }
 
-    // 同一会话的任务、规则开关和覆盖内容都可能变化，不能按会话缓存渲染后的正文。
+    // 系统提示词只放静态规则清单，当轮动态命中的规则正文由 turnDynamicPrefixBlock 挂入末尾 user 消息，
+    // 避免用户每换一句提问就改写 system prompt 击穿前缀缓存。
     private inner class AvailableRulesSource : PromptSource {
         override fun build(ctx: AgentContext): String? {
             val rules = try {
@@ -192,7 +193,17 @@ class SystemPromptProvider @Inject constructor(
                 FileLogger.w(TAG, "扫描按需规则失败: ${e.message}", e)
                 return null
             }
-            return TaskRuleMatcher.render(rules, ctx.currentUserText)
+            return TaskRuleMatcher.renderIndexOnly(rules)
+        }
+
+        fun matchedBodies(ctx: AgentContext): String? {
+            val rules = try {
+                ruleRepository.listRules()
+            } catch (e: Exception) {
+                FileLogger.w(TAG, "匹配当轮按需规则失败: ${e.message}", e)
+                return null
+            }
+            return TaskRuleMatcher.renderMatchedBodies(rules, ctx.currentUserText)
         }
     }
 
@@ -310,12 +321,20 @@ class SystemPromptProvider @Inject constructor(
         private fun detectType(projectRoot: String): String? {
             val dir = File(projectRoot)
             return when {
-                File(dir, "settings.gradle.kts").isFile || File(dir, "settings.gradle").isFile -> "android"
                 File(dir, "pubspec.yaml").isFile -> "flutter"
+                (File(dir, "settings.gradle.kts").isFile || File(dir, "settings.gradle").isFile) &&
+                    hasAndroidManifest(dir) -> "android"
                 File(dir, "package.json").isFile -> "node"
                 else -> null
             }
         }
+
+        private fun hasAndroidManifest(dir: File): Boolean =
+            File(dir, "src/main/AndroidManifest.xml").isFile ||
+                File(dir, "app/src/main/AndroidManifest.xml").isFile ||
+                dir.listFiles()?.any { module ->
+                    module.isDirectory && File(module, "src/main/AndroidManifest.xml").isFile
+                } == true
     }
 
     /**
@@ -579,11 +598,17 @@ class SystemPromptProvider @Inject constructor(
 
     private val aharouMemorySource = AharouMemorySource()
 
-    /** 记忆（核心档案 + 今日日志尾巴）：外置文件在 filesDir/aharou-global/memory（容器内可读写）。 */
+    /** 记忆（稳定核心档案 CORE + GLOBAL）：今日日志尾巴改由 turnDynamicPrefixBlock 挂入当轮 user 前缀。 */
     private inner class AharouMemorySource : PromptSource {
         override fun build(ctx: AgentContext): String? =
-            if (!memoryMode(ctx.sessionId).readsGlobal) null else runCatching { aharouMemoryStore.buildPromptSection() }
+            if (!memoryMode(ctx.sessionId).readsGlobal) null else runCatching { aharouMemoryStore.buildStablePromptSection() }
                 .onFailure { FileLogger.w(TAG, "读取核心档案失败，本轮不注入 CORE/GLOBAL: ${it.message}", it) }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+
+        fun dailyLogTail(ctx: AgentContext): String? =
+            if (!memoryMode(ctx.sessionId).readsGlobal) null else runCatching { aharouMemoryStore.buildDailyLogTailSection() }
+                .onFailure { FileLogger.w(TAG, "读取今日日志尾巴失败: ${it.message}", it) }
                 .getOrNull()
                 ?.takeIf { it.isNotBlank() }
     }
@@ -635,7 +660,6 @@ class SystemPromptProvider @Inject constructor(
         val rulesContent = gate(InjectionBlock.RULES, offBlocks) { availableRulesSource.build(agentContext) }
         val workspaceTypeContent = gate(InjectionBlock.WORKSPACE_TYPE, offBlocks) { workspaceTypeSource.build(agentContext) }
         val modelIdentityContent = gate(InjectionBlock.MODEL_IDENTITY, offBlocks) { modelIdentitySource.build(agentContext) }
-        val inboxContent = gate(InjectionBlock.INBOX, offBlocks) { sharedInboxSource.build(agentContext, consumeInbox) }
 
         // 2. Workspace 上下文固定输出（内容已精简，无需快照占位）
         val effectiveWorkspaceContent = if (InjectionBlock.WORKSPACE.key in offBlocks) "" else workspaceSource.build(agentContext)
@@ -671,7 +695,6 @@ class SystemPromptProvider @Inject constructor(
                 projectIndex = projectIndex.build(agentContext.projectRoot),
                 modelIdentity = modelIdentityContent,
                 remoteMode = remoteModeSource.build(agentContext),
-                inbox = inboxContent,
                 time = timeContent,
                 workspaceChange = gate(InjectionBlock.WORKSPACE_CHANGE, offBlocks) { workspaceChangeSource.build(agentContext) }
             )
@@ -713,7 +736,6 @@ class SystemPromptProvider @Inject constructor(
         val workspaceContent = if (InjectionBlock.WORKSPACE.key in offBlocks) "" else workspaceSource.build(ctx)
         val workspaceTypeContent = gate(InjectionBlock.WORKSPACE_TYPE, offBlocks) { workspaceTypeSource.build(ctx) }
         val modelIdentityContent = gate(InjectionBlock.MODEL_IDENTITY, offBlocks) { modelIdentitySource.build(ctx) }
-        val inboxContent = gate(InjectionBlock.INBOX, offBlocks) { sharedInboxSource.build(ctx, consumeInbox) }
         val timeContent = if (InjectionBlock.TIME.key in offBlocks) null else currentTimeSource.build(ctx)
 
         val rendered = renderVariables(
@@ -742,7 +764,6 @@ class SystemPromptProvider @Inject constructor(
                 projectIndex = projectIndex.build(ctx.projectRoot),
                 modelIdentity = modelIdentityContent,
                 remoteMode = remoteModeSource.build(ctx),
-                inbox = inboxContent,
                 time = timeContent,
                 workspaceChange = gate(InjectionBlock.WORKSPACE_CHANGE, offBlocks) { workspaceChangeSource.build(ctx) }
             )
@@ -894,6 +915,21 @@ class SystemPromptProvider @Inject constructor(
 
     internal fun requestMemory(ctx: AgentContext): RequestMemory? =
         memorySnapshot(ctx)?.let { RequestMemory(it.content, it.names) }
+
+    /**
+     * 当轮易变附加上下文（今日日志尾巴 + 当轮匹配规则正文 + 共享区信箱未读消息）。
+     * 与 system prompt 解耦，由 [TurnDynamicPrefixInjector] 挂到当轮最后一条 user 消息前，
+     * 保证多轮间 system 前缀逐字不变以提升 KV Cache 命中率。
+     */
+    internal fun turnDynamicPrefixBlock(ctx: AgentContext, consumeInbox: Boolean = true): TurnDynamicPrefix? {
+        if (ctx.agentDefinition != null) return null
+        val offBlocks = promptFragmentCatalog.disabledBlocks()
+        val matchedRules = gate(InjectionBlock.RULES, offBlocks) { availableRulesSource.matchedBodies(ctx) }
+        val inbox = gate(InjectionBlock.INBOX, offBlocks) { sharedInboxSource.build(ctx, consumeInbox) }
+        return TurnDynamicPrefix(matchedRules, inbox) {
+            gate(InjectionBlock.ARCHIVE, offBlocks) { aharouMemorySource.dailyLogTail(ctx) }
+        }
+    }
 
     internal fun recordMemoryInjection(ctx: AgentContext, names: List<String>) {
         memoryPolicy.recordInjection(ctx.sessionId, names)

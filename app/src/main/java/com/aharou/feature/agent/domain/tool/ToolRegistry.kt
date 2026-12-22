@@ -1,6 +1,7 @@
 package com.aharou.feature.agent.domain.tool
 
 import com.aharou.core.util.FileLogger
+import com.aharou.feature.agent.domain.model.AgentContext
 import java.util.Collections
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -16,8 +17,20 @@ class ToolRegistry @Inject constructor(
     // 前缀顺序漂移打断隐式前缀缓存；synchronizedMap 保证并发注册/读取安全。
     private val tools = Collections.synchronizedMap(LinkedHashMap<String, AgentTool>())
 
-    /** 已展开的延迟加载工具名。只在 [activate] 里增长，[unregister] 时随之清理。 */
-    private val activated = mutableSetOf<String>()
+    private data class Scope(val workspace: String, val session: String?, val anonymousTurn: String? = null)
+
+    private fun AgentContext.scope(): Scope {
+        val session = sessionId?.takeIf { it.isNotBlank() }
+        return Scope(projectRoot.trim(), session, inputMessageId.takeIf { session == null })
+    }
+
+    private class Activation {
+        val order = linkedMapOf<String, Long>()
+        var sequence = 0L
+        var running = 0
+        var deleted = false
+    }
+    private val activations = mutableMapOf<Scope, Activation>()
 
     fun register(name: String, tool: AgentTool) {
         // 只诊断不阻断：注册失败会让工具凭空消失，比一条告警严重得多。
@@ -46,7 +59,14 @@ class ToolRegistry @Inject constructor(
 
     fun unregister(name: String) {
         tools.remove(name)
-        synchronized(activated) { activated.remove(name) }
+        synchronized(activations) {
+            val entries = activations.values.iterator()
+            while (entries.hasNext()) {
+                val active = entries.next()
+                active.order.remove(name)
+                if (active.running == 0 && active.order.isEmpty()) entries.remove()
+            }
+        }
     }
 
     fun getToolNames(): Set<String> {
@@ -75,27 +95,63 @@ class ToolRegistry @Inject constructor(
         }
     }
 
-    /** 展开一批延迟加载工具，使其进入后续每轮的 tools 数组。 */
-    fun activate(names: Collection<String>) {
-        synchronized(activated) { activated.addAll(names) }
-    }
-
-    /** 按会话工作区展开延迟加载工具，防止跨工作区同名 MCP 工具展开态互相污染。 */
-    fun activate(names: Collection<String>, workspacePath: String?) {
-        val ws = workspacePath?.trim().orEmpty()
-        synchronized(activated) {
-            activated.addAll(names)
-            if (ws.isNotEmpty()) {
-                names.forEach { activated.add("$ws|$it") }
+    internal suspend fun <T> withTurn(context: AgentContext, block: suspend () -> T): T {
+        val scope = context.scope()
+        val active = synchronized(activations) {
+            activations.getOrPut(scope, ::Activation).also { it.running++ }
+        }
+        try {
+            return block()
+        } finally {
+            synchronized(activations) {
+                active.running--
+                if (active.running == 0 && (scope.session == null || active.deleted || active.order.isEmpty())) {
+                    activations.remove(scope)
+                }
             }
         }
     }
 
-    fun isActivated(name: String): Boolean = synchronized(activated) { name in activated }
+    // 删除记录不会取消在途轮次，等最后一个使用者退出，避免迟到的工具搜索重新留下记录。
+    internal fun releaseSessions(ids: Set<String>) {
+        synchronized(activations) {
+            val entries = activations.entries.iterator()
+            while (entries.hasNext()) {
+                val (scope, active) = entries.next()
+                if (scope.session == null || scope.session !in ids) continue
+                if (active.running == 0) entries.remove() else active.deleted = true
+            }
+        }
+    }
 
-    fun isActivated(name: String, workspacePath: String?): Boolean = synchronized(activated) {
-        val ws = workspacePath?.trim().orEmpty()
-        if (ws.isNotEmpty() && "$ws|$name" in activated) true else name in activated
+    fun activate(names: Collection<String>, workspacePath: String? = null, sessionId: String? = null) =
+        activate(names, Scope(workspacePath?.trim().orEmpty(), sessionId))
+
+    internal fun activateForContext(names: Collection<String>, context: AgentContext) = activate(names, context.scope())
+
+    private fun activate(names: Collection<String>, scope: Scope) {
+        if (names.isEmpty()) return
+        synchronized(activations) {
+            val active = activations.getOrPut(scope, ::Activation)
+            names.forEach { name -> active.order.getOrPut(name) { ++active.sequence } }
+        }
+    }
+
+    fun activationOrder(name: String, workspacePath: String? = null, sessionId: String? = null): Long =
+        synchronized(activations) { activations[Scope(workspacePath?.trim().orEmpty(), sessionId)]?.order?.get(name) ?: Long.MAX_VALUE }
+
+    fun isActivated(name: String, workspacePath: String? = null, sessionId: String? = null): Boolean =
+        activationOrder(name, workspacePath, sessionId) != Long.MAX_VALUE
+
+    // 从本次允许的工具中取快照，不能在排序期间反复读会被并发修改的展开序号。
+    internal suspend fun requestTools(tools: List<AgentTool>, context: AgentContext): List<AgentTool> {
+        val names = synchronized(activations) {
+            activations[context.scope()]?.order?.keys?.toList().orEmpty()
+        }
+        val (deferred, eager) = tools.partition { it.deferredLoading }
+        val byName = deferred.associateBy { it.name }
+        return (eager.sortedBy { it.name } + names.mapNotNull(byName::get))
+            .filter { runCatching { it.isAvailable() }.getOrDefault(true) }
     }
 
     fun hasTool(name: String): Boolean {

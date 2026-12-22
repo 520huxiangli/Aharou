@@ -14,37 +14,67 @@ object LineDiff {
 
     data class DiffLine(val type: LineType, val text: String)
 
-    /** 计算 [oldText] → [newText] 的行级差异。 */
+    /** 计算 [oldText] → [newText] 的行级差异。先剥离公共前后缀再对中间差异区间跑 LCS DP。 */
     fun diff(oldText: String, newText: String): List<DiffLine> {
         val a = oldText.split("\n")
         val b = newText.split("\n")
         val n = a.size
         val m = b.size
 
-        // LCS 长度表：dp[i][j] = a[i..] 与 b[j..] 的最长公共子序列长度。
-        val dp = Array(n + 1) { IntArray(m + 1) }
-        for (i in n - 1 downTo 0) {
-            for (j in m - 1 downTo 0) {
-                dp[i][j] = if (a[i] == b[j]) {
-                    dp[i + 1][j + 1] + 1
-                } else {
-                    maxOf(dp[i + 1][j], dp[i][j + 1])
-                }
-            }
-        }
+        var prefix = 0
+        val minLen = minOf(n, m)
+        while (prefix < minLen && a[prefix] == b[prefix]) prefix++
+
+        var suffix = 0
+        while (suffix < minLen - prefix && a[n - 1 - suffix] == b[m - 1 - suffix]) suffix++
 
         val out = ArrayList<DiffLine>(n + m)
-        var i = 0
-        var j = 0
-        while (i < n && j < m) {
-            when {
-                a[i] == b[j] -> { out.add(DiffLine(LineType.CONTEXT, a[i])); i++; j++ }
-                dp[i + 1][j] >= dp[i][j + 1] -> { out.add(DiffLine(LineType.REMOVE, a[i])); i++ }
-                else -> { out.add(DiffLine(LineType.ADD, b[j])); j++ }
-            }
+        for (k in 0 until prefix) {
+            out.add(DiffLine(LineType.CONTEXT, a[k]))
         }
-        while (i < n) { out.add(DiffLine(LineType.REMOVE, a[i])); i++ }
-        while (j < m) { out.add(DiffLine(LineType.ADD, b[j])); j++ }
+
+        val midN = n - prefix - suffix
+        val midM = m - prefix - suffix
+        if (midN == 0) {
+            for (k in 0 until midM) {
+                out.add(DiffLine(LineType.ADD, b[prefix + k]))
+            }
+        } else if (midM == 0) {
+            for (k in 0 until midN) {
+                out.add(DiffLine(LineType.REMOVE, a[prefix + k]))
+            }
+        } else {
+            // LCS 长度表：dp[i][j] = a[prefix+i..n-suffix) 与 b[prefix+j..m-suffix) 的最长公共子序列长度。
+            val dp = Array(midN + 1) { IntArray(midM + 1) }
+            for (i in midN - 1 downTo 0) {
+                val ai = a[prefix + i]
+                val row = dp[i]
+                val nextRow = dp[i + 1]
+                for (j in midM - 1 downTo 0) {
+                    row[j] = if (ai == b[prefix + j]) {
+                        nextRow[j + 1] + 1
+                    } else {
+                        maxOf(nextRow[j], row[j + 1])
+                    }
+                }
+            }
+
+            var i = 0
+            var j = 0
+            while (i < midN && j < midM) {
+                when {
+                    a[prefix + i] == b[prefix + j] -> { out.add(DiffLine(LineType.CONTEXT, a[prefix + i])); i++; j++ }
+                    dp[i + 1][j] >= dp[i][j + 1] -> { out.add(DiffLine(LineType.REMOVE, a[prefix + i])); i++ }
+                    else -> { out.add(DiffLine(LineType.ADD, b[prefix + j])); j++ }
+                }
+            }
+            while (i < midN) { out.add(DiffLine(LineType.REMOVE, a[prefix + i])); i++ }
+            while (j < midM) { out.add(DiffLine(LineType.ADD, b[prefix + j])); j++ }
+        }
+
+        for (k in 0 until suffix) {
+            out.add(DiffLine(LineType.CONTEXT, a[n - suffix + k]))
+        }
         return out
     }
 

@@ -6,6 +6,7 @@ import com.aharou.feature.agent.domain.ocr.TesseractOcrEngine
 import com.aharou.feature.agent.domain.prompt.MemoryPrefixInjector
 import com.aharou.feature.agent.domain.prompt.SystemPromptProvider.RequestMemory
 import com.aharou.feature.agent.domain.prompt.TaskRuleMatcher
+import com.aharou.feature.agent.domain.prompt.TurnDynamicPrefixInjector
 import com.aharou.feature.agent.domain.tool.AgentTool
 import com.aharou.feature.agent.domain.tool.MAX_PARSED_JSON_CHARS
 import com.aharou.feature.agent.domain.tool.ToolResult
@@ -31,17 +32,20 @@ internal class RequestProjector(
     private val ocrEnabled: Boolean,
     private val ocrEngine: TesseractOcrEngine,
     private val trimRounds: Int,
+    private val turnDynamicPrefix: String? = null,
 ) {
     suspend fun project(history: List<AgentMessage>, memory: RequestMemory?): RequestProjection =
         withContext(Dispatchers.Default) {
             val images = prepareImages(history)
             val recent = keepNewestImages(images).trimToRecentRounds(trimRounds)
-            val folded = compactLoadedRules(compactRepeatedReads(foldStoredToolResults(recent)), systemPrompt)
-            val messages = MemoryPrefixInjector.inject(folded, memory?.content)
+            val loadedRuleSource = if (turnDynamicPrefix.isNullOrBlank()) systemPrompt else "$systemPrompt\n\n$turnDynamicPrefix"
+            val folded = compactLoadedRules(compactRepeatedReads(foldStoredToolResults(recent)), loadedRuleSource)
+            val withMemory = MemoryPrefixInjector.inject(folded, memory?.content)
+            val messages = TurnDynamicPrefixInjector.inject(withMemory, turnDynamicPrefix)
             RequestProjection(
                 messages,
                 ContextTokenEstimator.breakdown(systemPrompt, messages, tools),
-                if (messages === folded) emptyList() else memory?.names.orEmpty(),
+                if (withMemory === folded) emptyList() else memory?.names.orEmpty(),
             )
         }
 

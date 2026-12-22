@@ -92,9 +92,12 @@ class LocalFileAccess @Inject constructor(
         writeAtomically(file, content.toByteArray(encoding), path)
     }
 
-    override fun exists(path: String): Boolean = resolve(path).exists()
+    override fun exists(path: String): Boolean = resolve(path).exists() || pathMapper.mountChildren(path, boundWorkspace).isNotEmpty()
 
-    override fun isDirectory(path: String): Boolean = resolve(path).isDirectory
+    override fun isDirectory(path: String): Boolean {
+        val file = resolve(path)
+        return file.isDirectory || (!file.exists() && pathMapper.mountChildren(path, boundWorkspace).isNotEmpty())
+    }
 
     override fun isFile(path: String): Boolean = resolve(path).isFile
 
@@ -119,21 +122,26 @@ class LocalFileAccess @Inject constructor(
 
     override fun listFiles(path: String): List<FileEntry> {
         val dir = resolve(path)
-        return dir.listFiles().orEmpty().map { child ->
-            FileEntry(
-                name = child.name,
-                isDirectory = child.isDirectory,
-                size = child.length(),
-                lastModified = child.lastModified(),
-                localFile = child,
-                permissions = run {
-                    val r = if (child.canRead()) "r" else "-"
-                    val w = if (child.canWrite()) "w" else "-"
-                    val x = if (child.canExecute() || child.isDirectory) "x" else "-"
-                    r + w + x
-                }
-            )
+        val mounts = pathMapper.mountChildren(path, boundWorkspace)
+        val children = dir.listFiles()
+        if (children == null && dir.isDirectory) throw IOException("Cannot list directory: $path")
+        return buildList {
+            for (child in children.orEmpty()) {
+                if (mounts[child.name] == null) add(child.entry(child.name))
+            }
+            for ((name, source) in mounts) {
+                if (source != null) add(source.entry(name))
+                else if (!File(dir, name).exists()) add(FileEntry(name, true, 0L, 0L, permissions = "r-x"))
+            }
         }
+    }
+
+    private fun File.entry(displayName: String): FileEntry {
+        val directory = isDirectory
+        val r = if (canRead()) "r" else "-"
+        val w = if (canWrite()) "w" else "-"
+        val x = if (directory || canExecute()) "x" else "-"
+        return FileEntry(displayName, directory, length(), lastModified(), localFile = this, permissions = r + w + x)
     }
 
     override fun readBytes(path: String): ByteArray {
@@ -153,6 +161,19 @@ class LocalFileAccess @Inject constructor(
         resolve(path, followFinalLink).absolutePath
 
     override fun listFilesRecursive(path: String, maxDepth: Int): List<String> {
+        if (maxDepth <= 0) return emptyList()
+        if (pathMapper.mountChildren(path, boundWorkspace).isNotEmpty()) {
+            // walkFileTree 看不到虚拟挂载；只在有下级挂载的路径上合并条目。
+            return listFiles(path).flatMap { entry ->
+                val local = entry.localFile
+                when {
+                    !entry.isDirectory -> if (local?.isFile == true) listOf(entry.name) else emptyList()
+                    maxDepth == 1 || (local != null && Files.isSymbolicLink(local.toPath())) -> emptyList()
+                    else -> listFilesRecursive("${path.trimEnd('/')}/${entry.name}", maxDepth - 1)
+                        .map { "${entry.name}/$it" }
+                }
+            }
+        }
         val dir = resolve(path)
         if (!dir.isDirectory) return emptyList()
         val root = dir.toPath()
@@ -271,16 +292,16 @@ class LocalFileAccess @Inject constructor(
     override fun copyToLocal(path: String): File = resolve(path)
 
     override fun delete(path: String) {
-        resolve(path, followFinalLink = false).delete()
+        pathMapper.resolveMutationTarget(path, boundWorkspace).delete()
     }
 
     override fun deleteRecursively(path: String) {
-        deleteTree(resolve(path, followFinalLink = false))
+        deleteTree(pathMapper.resolveMutationTarget(path, boundWorkspace))
     }
 
     override fun rename(path: String, newPath: String) {
-        val source = resolve(path, followFinalLink = false)
-        val target = resolve(newPath, followFinalLink = false)
+        val source = pathMapper.resolveMutationTarget(path, boundWorkspace)
+        val target = pathMapper.resolveMutationTarget(newPath, boundWorkspace)
         if (!source.exists()) throw NoSuchFileException(source)
         if (target.exists()) throw FileAlreadyExistsException(target)
         target.parentFile?.mkdirs()
@@ -291,7 +312,7 @@ class LocalFileAccess @Inject constructor(
 
     override fun copy(path: String, newPath: String, overwrite: Boolean) {
         val source = resolve(path)
-        val target = resolve(newPath, followFinalLink = false)
+        val target = pathMapper.resolveMutationTarget(newPath, boundWorkspace)
         if (!source.exists()) throw NoSuchFileException(source)
         val sourcePath = source.canonicalFile.toPath()
         val targetPath = target.canonicalFile.toPath()
@@ -311,8 +332,8 @@ class LocalFileAccess @Inject constructor(
     }
 
     override fun move(path: String, newPath: String, overwrite: Boolean) {
-        val source = resolve(path, followFinalLink = false)
-        val target = resolve(newPath, followFinalLink = false)
+        val source = pathMapper.resolveMutationTarget(path, boundWorkspace)
+        val target = pathMapper.resolveMutationTarget(newPath, boundWorkspace)
         if (!entryExists(source)) throw NoSuchFileException(source)
         val sourcePath = source.canonicalFile.toPath()
         val targetPath = target.canonicalFile.toPath()

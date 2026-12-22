@@ -6,6 +6,9 @@ import java.net.URL
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 
 /**
@@ -20,9 +23,13 @@ class MirrorSpeedProbe @Inject constructor() {
 
     suspend fun fastest(candidates: List<String>, distro: String, arch: String, codename: String): String? =
         withContext(Dispatchers.IO) {
-            val measured = candidates.mapNotNull { host ->
-                val url = probeUrl(host, distro, arch, codename) ?: return@mapNotNull null
-                runCatching { measure(url) }.getOrNull()?.let { host to it }
+            val measured = coroutineScope {
+                candidates.map { host ->
+                    async {
+                        val url = probeUrl(host, distro, arch, codename) ?: return@async null
+                        runCatching { measure(url) }.getOrNull()?.let { host to it }
+                    }
+                }.awaitAll().filterNotNull()
             }
             measured.forEach { (host, ms) -> FileLogger.i(TAG, "镜像测速 $host ${ms}ms") }
             fastestOf(measured).also {
@@ -36,7 +43,15 @@ class MirrorSpeedProbe @Inject constructor() {
     }
 
     internal fun probeUrl(host: String, distro: String, arch: String, codename: String): String? = when (distro) {
-        "alpine" -> "http://$host/alpine/v${if (codename.isBlank()) "3.24" else codename}/main/$arch/APKINDEX.tar.gz"
+        "alpine" -> {
+            val alpineArch = when (arch) {
+                "arm64" -> "aarch64"
+                "amd64" -> "x86_64"
+                else -> arch.ifBlank { "aarch64" }
+            }
+            val ver = codename.trim().removePrefix("v").ifBlank { "3.24" }
+            "http://$host/alpine/v$ver/main/$alpineArch/APKINDEX.tar.gz"
+        }
         "debian" -> "http://$host/debian/dists/${codename.ifBlank { "stable" }}/Release"
         "ubuntu" -> "http://$host/${if (arch == "amd64") "ubuntu" else "ubuntu-ports"}/dists/${codename.ifBlank { "noble" }}/Release"
         else -> null

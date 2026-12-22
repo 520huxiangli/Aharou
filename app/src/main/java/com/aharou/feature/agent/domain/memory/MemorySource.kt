@@ -168,7 +168,7 @@ interface MemorySource {
             }
             val payload = MemoryParser.format(
                 memory.name, memory.description, content, memory.type, memory.keywords,
-                memory.expiresAt, memory.pending
+                memory.expiresAt, memory.pending, memory.avoid
             )
             if (MemoryFileStorage.write(file, payload)) MemoryEditResult.Success
             else MemoryEditResult.Error("EDIT_WRITE_FAILED", "写入记忆文件失败，原文未修改")
@@ -239,6 +239,13 @@ interface MemorySource {
         name: String, description: String, content: String, type: MemoryType? = null,
         keywords: List<String> = emptyList(), expiresAt: Long? = null, pending: Boolean = false
     ): Boolean
+
+    /** 保留 `avoid`（禁谈）标记的归档重载；默认委托旧 7 参版本以兼容测试替身，具体数据源覆写透传。 */
+    fun archiveContent(
+        name: String, description: String, content: String, type: MemoryType? = null,
+        keywords: List<String> = emptyList(), expiresAt: Long? = null, pending: Boolean = false,
+        avoid: Boolean
+    ): Boolean = archiveContent(name, description, content, type, keywords, expiresAt, pending)
 
     companion object {
         /** 版本校验的「要求文件不存在」语义：新建一条记忆。 */
@@ -339,11 +346,14 @@ interface MemorySource {
             type: MemoryType? = null,
             keywords: List<String> = emptyList(),
             expiresAt: Long? = null,
-            pending: Boolean = false
+            pending: Boolean = false,
+            avoid: Boolean = false
         ): File? = synchronized(MemoryFileStorage.lock) {
             val target = uniqueArchiveFile(root, name) ?: return null
             return try {
-                val payload = MemoryParser.format(sanitizeName(name), description, content, type, keywords, expiresAt, pending)
+                val payload = MemoryParser.format(
+                    sanitizeName(name), description, content, type, keywords, expiresAt, pending, avoid
+                )
                 if (MemoryFileStorage.write(target, payload)) target else null
             } catch (e: Exception) {
                 FileLogger.w(tag, "写入归档记忆失败: $name", e)

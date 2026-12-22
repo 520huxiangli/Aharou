@@ -6,10 +6,13 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
 /**
- * 同一批工具调用里的「读等写」依赖计划。
+ * 同一批工具调用里的「读/命令等写」依赖计划。
  *
- * 模型常在同一个响应里先 writeFile/editFile 再 readFile 验证，并行的读会拿到旧内容。规则只覆盖这一种：
- * 同路径的读等它前面同路径的写完成；不同路径、写之间、以及其它工具照常并行，不做全局串行。
+ * 模型常在同一个响应里先 writeFile/editFile 再 readFile 验证或 Bash 跑测试，
+ * 并行执行会读到旧盘内容。规则：
+ * 1) 同路径的读等它前面同路径的写完成；
+ * 2) Bash 命令等它前面所有写文件完成（命令读写的文件集合无法静态枚举，等前序写完最稳妥）；
+ * 不同路径的读写、不同文件写之间、以及其它工具照常并行，不做全局串行。
  */
 internal class BatchToolOrdering(
     /** 每个写类调用一个信号，执行结束（含失败与重复跳过）即 complete；非写为 null。 */
@@ -35,6 +38,7 @@ internal class BatchToolOrdering(
 internal object BatchToolOrder {
     private val WRITER_TOOLS = setOf("writeFile", "editFile", "deleteFile", "delete")
     private val READER_TOOLS = setOf("readFile", "list", "search", "git_blame", "diagnostics")
+    private val BARRIER_AFTER_WRITES_TOOLS = setOf("Bash")
 
     /**
      * @param normalizePath 把调用里的 raw path 归一成可比较的键（调用方用 FileAccessProvider.toDisplayPath，
@@ -50,6 +54,16 @@ internal object BatchToolOrder {
             if (call.name in WRITER_TOOLS) writeSignals[index] = CompletableDeferred()
         }
         toolCalls.forEachIndexed { index, call ->
+            if (call.name in BARRIER_AFTER_WRITES_TOOLS) {
+                val deps = ArrayList<CompletableDeferred<Unit>>()
+                for (before in 0 until index) {
+                    if (toolCalls[before].name in WRITER_TOOLS) {
+                        writeSignals[before]?.let { deps.add(it) }
+                    }
+                }
+                waitsForWrites[index] = deps
+                return@forEachIndexed
+            }
             if (call.name !in READER_TOOLS) return@forEachIndexed
             val path = pathKeys[index] ?: return@forEachIndexed
             val deps = ArrayList<CompletableDeferred<Unit>>()

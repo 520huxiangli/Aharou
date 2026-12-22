@@ -269,6 +269,80 @@ class MemoryStorageReliabilityTest {
         assertTrue(memory.pending)
     }
 
+    private fun conflict(dir: File, avoid: Boolean): Memory {
+        val file = File(dir, "note.md")
+        file.writeText(MemoryParser.format(
+            "note", "本机 ${MemoryConflictSide.LOCAL.marker("2026-12-22")}", "本机正文",
+            MemoryType.IDENTITY, listOf("local"), 100L, pending = true, avoid = !avoid
+        ))
+        val archive = File(dir, MemorySource.ARCHIVE_DIR).also { assertTrue(it.mkdir()) }
+        File(archive, "remote-note.md").writeText(MemoryParser.format(
+            "other", "远端 ${MemoryConflictSide.REMOTE.marker("2026-12-22")}", "远端正文",
+            MemoryType.WORKFLOW, if (avoid) listOf("remote") else emptyList(),
+            if (avoid) 200L else null, pending = true, avoid = avoid
+        ))
+        return requireNotNull(MemoryParser.parse(file, MemoryScope.PROJECT))
+    }
+
+    @Test
+    fun `采用远端保留整条元数据包括空值及本机名称并备份旧版`() {
+        for (avoid in listOf(true, false)) {
+            val dir = tempFolder.newFolder()
+            val local = conflict(dir, avoid)
+            val file = requireNotNull(local.file)
+            val original = file.readText()
+            val preview = requireNotNull(MemoryFileStorage.readRemoteConflict(local))
+            val archived = requireNotNull(preview.file)
+            val raw = archived.readText()
+            assertEquals(MemoryWriteResult.Success, MemoryFileStorage.resolveRemoteConflict(local, preview, true))
+            val saved = requireNotNull(MemoryParser.parse(file, local.scope))
+            assertEquals("note", saved.name)
+            assertEquals("远端", saved.description)
+            assertEquals("远端正文", saved.content)
+            assertEquals(MemoryType.WORKFLOW, saved.type)
+            assertEquals(if (avoid) listOf("remote") else emptyList<String>(), saved.keywords)
+            assertEquals(if (avoid) 200L else null, saved.expiresAt)
+            assertEquals(avoid, saved.avoid)
+            assertFalse(saved.pending)
+            assertFalse(File(dir, "other.md").exists())
+            assertEquals(raw, archived.readText())
+            assertEquals(original, archived.parentFile!!.listFiles()!!.single { it != archived }.readText())
+        }
+    }
+
+    @Test
+    fun `任一侧版本变化时两种选边都拒绝且不归档`() {
+        for (changeLocal in listOf(true, false)) {
+            val local = conflict(tempFolder.newFolder(), avoid = false)
+            val file = requireNotNull(local.file)
+            val preview = requireNotNull(MemoryFileStorage.readRemoteConflict(local))
+            val archive = requireNotNull(preview.file)
+            val changed = if (changeLocal) file else archive
+            changed.writeText(changed.readText().replace(Regex("type: [a-z]+"), "type: fact"))
+            val expected = file.readText()
+            for (useRemote in listOf(false, true)) {
+                val result = MemoryFileStorage.resolveRemoteConflict(local, preview, useRemote)
+                assertTrue(result is MemoryWriteResult.VersionConflict)
+                assertEquals(expected, file.readText())
+                assertEquals(1, archive.parentFile!!.listFiles()!!.size)
+            }
+        }
+    }
+
+    @Test
+    fun `归档出现或消失时拒绝旧预览且无归档仍可确认本机`() {
+        val local = conflict(tempFolder.newFolder(), avoid = false)
+        val preview = requireNotNull(MemoryFileStorage.readRemoteConflict(local))
+        assertTrue(MemoryFileStorage.resolveRemoteConflict(local, null, false) is MemoryWriteResult.VersionConflict)
+        assertTrue(requireNotNull(preview.file).delete())
+        for (useRemote in listOf(false, true)) {
+            assertTrue(MemoryFileStorage.resolveRemoteConflict(local, preview, useRemote) is MemoryWriteResult.VersionConflict)
+        }
+        assertEquals(MemoryWriteResult.Success, MemoryFileStorage.resolveRemoteConflict(local, null, false))
+        val saved = requireNotNull(MemoryParser.parse(requireNotNull(local.file), local.scope))
+        assertEquals(local.copy(description = "本机", pending = false, version = saved.version), saved)
+    }
+
     @Test
     fun saveMemory_reportsFalse_whenDiskWriteFails() {
         val blocker = tempFolder.newFile("blocker")

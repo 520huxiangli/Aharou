@@ -39,14 +39,17 @@ class ModelProjectionTest {
         assertSame(messages, foldStoredToolResults(messages))
     }
 
-    /** 第 9 条起开始折叠，且只折带 output_path 的那种。 */
+    /** 批次水位未满前（9..15 条工具结果）暂不折叠，避免每步改写历史前缀打碎 KV Cache；满 16 条一次折叠前 8 条。 */
     @Test
     fun fold_replacesOnlyOldStoredResults() {
+        val belowBatch = listOf(storedResult(1)) + (2..9).map { plainResult(it) }
+        assertSame("未满一个批次水位时不改写前缀", belowBatch, foldStoredToolResults(belowBatch))
+
         val messages = listOf(
             storedResult(1),
             plainResult(2),
             userMessage(3)
-        ) + (4..10).map { plainResult(it) }
+        ) + (4..17).map { plainResult(it) }
 
         val folded = foldStoredToolResults(messages)
 
@@ -63,7 +66,7 @@ class ModelProjectionTest {
     /** 折叠后不再含 output_path，重复调用是幂等的（每轮发送前都会调一次）。 */
     @Test
     fun fold_isIdempotent() {
-        val messages = listOf(storedResult(1)) + (2..10).map { plainResult(it) }
+        val messages = listOf(storedResult(1)) + (2..16).map { plainResult(it) }
         val once = foldStoredToolResults(messages)
         val twice = foldStoredToolResults(once)
         assertSame("第二次应直接返回同一份列表", once, twice)
@@ -74,7 +77,7 @@ class ModelProjectionTest {
     /** output_path 落在顶层也要认（落盘标记的位置随工具结果结构变）。 */
     @Test
     fun fold_findsOutputPathAtTopLevel() {
-        val messages = listOf(storedResult(1, pathAtTopLevel = true)) + (2..10).map { plainResult(it) }
+        val messages = listOf(storedResult(1, pathAtTopLevel = true)) + (2..16).map { plainResult(it) }
         val folded = foldStoredToolResults(messages)
         assertTrue((folded[0] as AgentMessage.ToolResultMessage).result.contains("已折叠"))
     }

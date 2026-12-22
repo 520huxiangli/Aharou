@@ -44,9 +44,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.aharou.R
+import com.aharou.core.theme.Radius
 import com.aharou.feature.agent.presentation.AgentUIMessage
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.Check
+import compose.icons.feathericons.ChevronDown
+import compose.icons.feathericons.ChevronUp
 import compose.icons.feathericons.X
 import kotlinx.coroutines.delay
 
@@ -69,29 +72,70 @@ private val MiniMono = FontFamily(Font(R.font.jetbrains_mono_nl))
  */
 @Composable
 internal fun FloatingToolStatusBar(
-    toolMessages: List<AgentUIMessage>,
+    selection: FloatingToolSelection,
+    onPin: (AgentUIMessage?) -> Unit,
     liveOutputFor: (String) -> String?,
     onOpenDetail: (String) -> Unit,
     onStop: () -> Unit,
+    minimized: Boolean = false,
+    onMinimizedChange: ((Boolean) -> Unit)? = null,
     browserPool: com.aharou.feature.browser.BrowserTabPool? = null,
     vdCapture: (suspend (Int) -> android.graphics.Bitmap?)? = null,
     modifier: Modifier = Modifier,
 ) {
-    if (toolMessages.isEmpty()) return
+    val toolMessages = selection.pages
     val lastIndex = toolMessages.lastIndex
-    var currentIndex by remember(toolMessages.size) { mutableStateOf(lastIndex.coerceAtLeast(0)) }
-
-    // 自动跟随最新工具：当前显示的不是"活跃"工具时，跳回最新。
-    LaunchedEffect(lastIndex) {
-        val block = toolMessages.getOrNull(currentIndex) ?: return@LaunchedEffect
-        val isCurrentActive = liveOutputFor(block.id) != null
-        if (!isCurrentActive) currentIndex = lastIndex.coerceAtLeast(0)
-    }
-    val block = toolMessages.getOrNull(currentIndex.coerceAtLeast(0)) ?: return
+    val safeIndex = selection.selectedIndex
+    val block = toolMessages.getOrNull(safeIndex) ?: return
 
     val live = liveOutputFor(block.id)
     val isRunning = live != null
     val isError = block.isError
+
+    if (minimized) {
+        // 收起态：保留极简胶囊条，一键可重新展开查看实时缩略图与历史翻页。
+        Row(
+            modifier = modifier
+                .shadow(4.dp, RoundedCornerShape(Radius.pill))
+                .clip(RoundedCornerShape(Radius.pill))
+                .background(MaterialTheme.colorScheme.surface)
+                .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(Radius.pill))
+                .clickable { onMinimizedChange?.invoke(false) }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (isRunning) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(12.dp),
+                    color = MiniScreenGreen,
+                    strokeWidth = 1.5.dp,
+                )
+            } else {
+                Icon(
+                    if (isError) FeatherIcons.X else FeatherIcons.Check,
+                    contentDescription = null,
+                    tint = if (isError) MiniScreenRed else MiniScreenGreen,
+                    modifier = Modifier.size(12.dp),
+                )
+            }
+            Text(
+                text = block.toolName ?: "tool",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Icon(
+                FeatherIcons.ChevronUp,
+                contentDescription = stringResource(R.string.common_expand),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(14.dp),
+            )
+        }
+        return
+    }
 
     val thumbnailWidth = 100.dp
     val thumbnailHeight = 65.dp
@@ -112,10 +156,10 @@ internal fun FloatingToolStatusBar(
                 // 写死 38dp 会把「工具名 + 状态」两行的下半截切掉（系统大字体下必现），只设下限让它随内容长。
                 .heightIn(min = barHeight)
                 .align(Alignment.BottomCenter)
-                .shadow(8.dp, RoundedCornerShape(10.dp))
-                .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(10.dp))
-                .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(10.dp))
-                .padding(start = barStartPadding, end = 8.dp),
+                .shadow(8.dp, RoundedCornerShape(Radius.md))
+                .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(Radius.md))
+                .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(Radius.md))
+                .padding(start = barStartPadding, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (isRunning) {
@@ -153,35 +197,70 @@ internal fun FloatingToolStatusBar(
                 )
             }
 
-            // ── 翻页浏览这一串工具调用 ──
+            // ── 翻页浏览这一串工具调用（热区放大到 36dp 避免误触）──
             if (toolMessages.size > 1) {
                 IconButton(
-                    onClick = { currentIndex = (currentIndex - 1).coerceAtLeast(0) },
-                    modifier = Modifier.size(28.dp),
+                    onClick = {
+                        val next = (safeIndex - 1).coerceAtLeast(0)
+                        onPin(selection.pinForPage(next))
+                    },
+                    enabled = safeIndex > 0,
+                    modifier = Modifier.size(36.dp),
                 ) {
-                    Text("‹", fontSize = 16.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        "‹",
+                        fontSize = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                            alpha = if (safeIndex > 0) 1f else 0.35f
+                        )
+                    )
                 }
                 Text(
-                    text = "${currentIndex.coerceIn(0, lastIndex) + 1}/${toolMessages.size}",
+                    text = "${safeIndex + 1}/${toolMessages.size}",
                     fontSize = 10.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 IconButton(
-                    onClick = { currentIndex = (currentIndex + 1).coerceAtMost(lastIndex) },
-                    modifier = Modifier.size(28.dp),
+                    onClick = {
+                        val next = (safeIndex + 1).coerceAtMost(lastIndex)
+                        onPin(selection.pinForPage(next))
+                    },
+                    enabled = safeIndex < lastIndex,
+                    modifier = Modifier.size(36.dp),
                 ) {
-                    Text("›", fontSize = 16.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        "›",
+                        fontSize = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                            alpha = if (safeIndex < lastIndex) 1f else 0.35f
+                        )
+                    )
                 }
             }
 
             // ── 运行中：停止键 ──
             if (isRunning) {
-                IconButton(onClick = onStop, modifier = Modifier.size(28.dp)) {
+                IconButton(onClick = onStop, modifier = Modifier.size(36.dp)) {
                     Box(
                         modifier = Modifier
                             .size(12.dp)
                             .clip(RoundedCornerShape(3.dp))
                             .background(MiniStopRed),
+                    )
+                }
+            }
+
+            // ── 最小化 / 收起键 ──
+            if (onMinimizedChange != null) {
+                IconButton(
+                    onClick = { onMinimizedChange(true) },
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        FeatherIcons.ChevronDown,
+                        contentDescription = stringResource(R.string.common_collapse_action),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp),
                     )
                 }
             }
@@ -284,9 +363,9 @@ private fun ToolMiniScreenThumbnail(
     }
 }
 
-/** 缩略图抓取上限（物理像素）：小屏幕只有 100×65dp，全尺寸帧纯属浪费。 */
-private const val MINI_FRAME_MAX_W = 480
-private const val MINI_FRAME_MAX_H = 480
+/** 缩略图抓取上限（物理像素）：小屏幕只有 100×65dp，按 300×300 抓帧已覆盖 3x 屏密度。 */
+private const val MINI_FRAME_MAX_W = 300
+private const val MINI_FRAME_MAX_H = 300
 
 /**
  * 浏览器小屏幕：实时抓浏览器池活动标签的页面画面（每 2s 一帧，

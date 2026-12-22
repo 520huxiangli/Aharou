@@ -2,7 +2,9 @@ package com.aharou.feature.git.presentation.component
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -17,11 +19,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -31,7 +35,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -46,9 +55,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.aharou.core.theme.Spacing
 import com.aharou.core.theme.semanticColors
+import com.aharou.core.ui.AppSwitch
 import com.aharou.core.util.LineDiff
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.ArrowLeft
+import compose.icons.feathericons.ChevronDown
+import compose.icons.feathericons.ChevronUp
 import compose.icons.feathericons.Edit3
 import compose.icons.feathericons.File
 import dev.snipme.highlights.Highlights
@@ -58,6 +70,7 @@ import dev.snipme.highlights.model.SyntaxLanguage
 import dev.snipme.highlights.model.SyntaxThemes
 import androidx.compose.ui.res.stringResource
 import com.aharou.R
+import kotlinx.coroutines.launch
 
 /**
  * diff 视图所需的数据。由 [com.aharou.feature.git.presentation.GitViewModel] 在后台线程
@@ -174,6 +187,82 @@ private fun DiffLoading(padding: androidx.compose.foundation.layout.PaddingValue
     }
 }
 
+/** 变更块周围保留的未改动上下文行数。 */
+private const val DIFF_CONTEXT_LINES = 3
+
+/** Diff 展示列表项：实际代码行或折叠的未改动上下文占位行。 */
+private sealed interface DiffDisplayItem {
+    val key: String
+
+    data class Line(val rawIndex: Int, val row: DiffRow) : DiffDisplayItem {
+        override val key: String = "row-$rawIndex"
+    }
+
+    data class Collapsed(val startRawIndex: Int, val count: Int) : DiffDisplayItem {
+        override val key: String = "fold-$startRawIndex"
+    }
+}
+
+/**
+ * 构建 Diff 展示列表和变更 hunk 起点索引列表：
+ * - [foldContext] 为 true 时，将距任意变更行超过 [contextLines] 行的连续上下文折叠为占位行；
+ *   若整文件无变更则保持原样不折叠。
+ * - 返回 `(displayItems, hunkItemIndices)`，其中 `hunkItemIndices` 为每个连续变更块首行在 `displayItems` 中的索引。
+ */
+private fun buildDiffDisplay(
+    lines: List<DiffRow>,
+    foldContext: Boolean,
+    expandedFolds: Set<Int>,
+    contextLines: Int = DIFF_CONTEXT_LINES
+): Pair<List<DiffDisplayItem>, List<Int>> {
+    if (lines.isEmpty()) return emptyList<DiffDisplayItem>() to emptyList()
+    val hasChanges = lines.any { it.type != LineDiff.LineType.CONTEXT }
+    val items = ArrayList<DiffDisplayItem>(lines.size)
+
+    if (!foldContext || !hasChanges) {
+        lines.forEachIndexed { idx, row -> items.add(DiffDisplayItem.Line(idx, row)) }
+    } else {
+        val visible = BooleanArray(lines.size)
+        for (i in lines.indices) {
+            if (lines[i].type != LineDiff.LineType.CONTEXT) {
+                val from = (i - contextLines).coerceAtLeast(0)
+                val to = (i + contextLines).coerceAtMost(lines.lastIndex)
+                for (k in from..to) visible[k] = true
+            }
+        }
+        var i = 0
+        while (i < lines.size) {
+            if (visible[i]) {
+                items.add(DiffDisplayItem.Line(i, lines[i]))
+                i++
+            } else {
+                val start = i
+                while (i < lines.size && !visible[i]) i++
+                val count = i - start
+                // 仅折叠 2 行及以上，避免「折叠 1 行」占一行反而浪费空间。
+                if (count < 2 || start in expandedFolds) {
+                    for (k in start until i) items.add(DiffDisplayItem.Line(k, lines[k]))
+                } else {
+                    items.add(DiffDisplayItem.Collapsed(start, count))
+                }
+            }
+        }
+    }
+
+    val hunks = mutableListOf<Int>()
+    var inChange = false
+    items.forEachIndexed { idx, item ->
+        val isChange = item is DiffDisplayItem.Line && item.row.type != LineDiff.LineType.CONTEXT
+        if (isChange && !inChange) {
+            hunks.add(idx)
+            inChange = true
+        } else if (!isChange) {
+            inChange = false
+        }
+    }
+    return items to hunks
+}
+
 @Composable
 private fun DiffContent(diffData: DiffData, padding: androidx.compose.foundation.layout.PaddingValues) {
     val maxLineNum = diffData.lines.maxOfOrNull {
@@ -183,6 +272,15 @@ private fun DiffContent(diffData: DiffData, padding: androidx.compose.foundation
         val chars = maxOf(3, maxLineNum.toString().length)
         (chars * 8 + 8).dp
     }
+    var foldContext by remember(diffData) { mutableStateOf(true) }
+    var expandedFolds by remember(diffData) { mutableStateOf(emptySet<Int>()) }
+    val (displayItems, hunkIndices) = remember(diffData, foldContext, expandedFolds) {
+        buildDiffDisplay(diffData.lines, foldContext, expandedFolds)
+    }
+    var currentHunk by remember(diffData, foldContext) { mutableIntStateOf(-1) }
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+
     // 横向滚动只有一个实例（外层 Box），LazyColumn 宽度取最宽行的实测宽度，整列同步滚动。
     val hScroll = rememberScrollState()
     val textMeasurer = rememberTextMeasurer()
@@ -194,13 +292,38 @@ private fun DiffContent(diffData: DiffData, padding: androidx.compose.foundation
         with(density) { (maxTextPx + 24).toDp() } + gutterWidth * 2 + 1.dp + 14.dp + Spacing.lg
     }
 
+    fun jumpToHunk(delta: Int) {
+        if (hunkIndices.isEmpty()) return
+        val next = when {
+            currentHunk < 0 && delta > 0 -> 0
+            currentHunk < 0 && delta < 0 -> hunkIndices.lastIndex
+            else -> (currentHunk + delta + hunkIndices.size) % hunkIndices.size
+        }
+        currentHunk = next
+        val targetIndex = (hunkIndices[next] - 1).coerceAtLeast(0)
+        scope.launch { listState.animateScrollToItem(targetIndex) }
+    }
+
     SelectionContainer {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            DiffStatsBar(diffData.addedCount, diffData.removedCount)
+            DiffStatsBar(
+                added = diffData.addedCount,
+                removed = diffData.removedCount,
+                foldContext = foldContext,
+                onToggleFold = {
+                    foldContext = it
+                    if (it) expandedFolds = emptySet()
+                },
+                hunkCount = hunkIndices.size,
+                currentHunk = currentHunk,
+                onPrevHunk = { jumpToHunk(-1) },
+                onNextHunk = { jumpToHunk(1) }
+            )
+            HorizontalDivider(color = MaterialTheme.semanticColors.subtleBorder, thickness = 0.5.dp)
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -211,10 +334,16 @@ private fun DiffContent(diffData: DiffData, padding: androidx.compose.foundation
                     modifier = Modifier
                         .width(maxOf(contentWidth, maxWidth))
                         .fillMaxHeight(),
-                    state = rememberLazyListState()
+                    state = listState
                 ) {
-                    items(count = diffData.lines.size, key = { "row-$it" }) { index ->
-                        DiffLineRow(diffData.lines[index], gutterWidth)
+                    itemsIndexed(displayItems, key = { _, item -> item.key }) { _, item ->
+                        when (item) {
+                            is DiffDisplayItem.Line -> DiffLineRow(item.row, gutterWidth)
+                            is DiffDisplayItem.Collapsed -> CollapsedContextRow(
+                                count = item.count,
+                                onExpand = { expandedFolds = expandedFolds + item.startRawIndex }
+                            )
+                        }
                     }
                 }
             }
@@ -223,13 +352,24 @@ private fun DiffContent(diffData: DiffData, padding: androidx.compose.foundation
 }
 
 @Composable
-private fun DiffStatsBar(added: Int, removed: Int) {
+private fun DiffStatsBar(
+    added: Int,
+    removed: Int,
+    foldContext: Boolean,
+    onToggleFold: (Boolean) -> Unit,
+    hunkCount: Int,
+    currentHunk: Int,
+    onPrevHunk: () -> Unit,
+    onNextHunk: () -> Unit
+) {
     Surface(
         color = MaterialTheme.colorScheme.surface,
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.lg, vertical = Spacing.sm),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = Spacing.lg, vertical = Spacing.xs),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
@@ -246,6 +386,81 @@ private fun DiffStatsBar(added: Int, removed: Int) {
                 fontFamily = FontFamily.Monospace,
                 color = MaterialTheme.semanticColors.diffRemove,
                 fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.weight(1f))
+            if (hunkCount > 0) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    if (currentHunk >= 0) {
+                        Text(
+                            text = "${currentHunk + 1}/$hunkCount",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    IconButton(onClick = onPrevHunk, modifier = Modifier.size(28.dp)) {
+                        Icon(
+                            FeatherIcons.ChevronUp,
+                            contentDescription = stringResource(R.string.diff_prev_hunk),
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    IconButton(onClick = onNextHunk, modifier = Modifier.size(28.dp)) {
+                        Icon(
+                            FeatherIcons.ChevronDown,
+                            contentDescription = stringResource(R.string.diff_next_hunk),
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Spacer(Modifier.width(Spacing.sm))
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.clickable { onToggleFold(!foldContext) }
+            ) {
+                Text(
+                    text = stringResource(R.string.diff_fold_context),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.width(Spacing.xs))
+                AppSwitch(
+                    checked = foldContext,
+                    onCheckedChange = onToggleFold
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CollapsedContextRow(
+    count: Int,
+    onExpand: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onExpand)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = Spacing.lg, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = stringResource(R.string.diff_expand_hidden_lines, count),
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.primary
             )
         }
     }

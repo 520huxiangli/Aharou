@@ -12,7 +12,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
 /**
- * 按需加载工具的发现入口：在延迟加载的工具目录（当前是 MCP 工具）里按关键词搜索，
+ * 按需加载工具的发现入口：在按需内置工具与 MCP 工具目录里按关键词搜索，
  * 命中后把这些工具的完整定义放进后续每轮的 tools 数组。
  *
  * 为什么需要它：MCP 的工具定义每轮都完整注入时，几个 server 就能吃掉几十万 token，
@@ -49,8 +49,8 @@ class ToolSearchTool private constructor(
     override val name = "tool_search"
 
     override val description =
-        "搜索按需加载的工具目录（MCP 工具默认不可直接调用，要靠它展开）。" +
-            "query 传关键词，多个词用空格分隔且需全部命中；留空则列出目录里的全部工具。" +
+        "在当前会话中搜索并展开按需内置工具和 MCP 工具。" +
+            "query 传关键词，多个词用空格分隔且需全部命中；留空则匹配全部，返回的工具也会展开。" +
             "命中的工具会立即展开，从下一轮起可直接调用。"
 
     // 纯目录查询，不改动任何外部状态，无需逐次过用户审核。
@@ -88,13 +88,13 @@ class ToolSearchTool private constructor(
             (nonMcpDeferred + manager.getToolsForWorkspace(ws)).sortedBy { it.name }
         } else {
             registry.getDeferredTools()
-        }
+        }.filter { runCatching { it.isAvailable() }.getOrDefault(true) }
         val catalog = context?.agentDefinition?.let { def ->
             val allowed = def.filterToolNames(rawCatalog.map { it.name }).toSet()
             rawCatalog.filter { it.name in allowed }
         } ?: rawCatalog
         if (catalog.isEmpty()) {
-            return ToolResult.Success(JsonPrimitive("按需加载的工具目录是空的（当前没有已连接的 MCP server）。"))
+            return ToolResult.Success(JsonPrimitive("当前会话没有可用的按需工具。"))
         }
 
         val terms = query.lowercase().split(Regex("\\s+")).filter { it.isNotBlank() }
@@ -116,7 +116,8 @@ class ToolSearchTool private constructor(
         }
 
         val picked = matched.take(MAX_RESULTS)
-        registry.activate(picked.map { it.name }, ws)
+        val names = picked.map { it.name }
+        if (context == null) registry.activate(names) else registry.activateForContext(names, context)
         FileLogger.i(TAG, "tool_search「$query」匹配 ${matched.size} 个，展开 ${picked.size} 个")
 
         val text = buildString {

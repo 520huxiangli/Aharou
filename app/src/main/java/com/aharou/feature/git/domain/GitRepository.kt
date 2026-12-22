@@ -9,6 +9,7 @@ import com.aharou.feature.git.domain.model.GitCommit
 import com.aharou.feature.git.domain.model.GitFileChange
 import com.aharou.feature.git.domain.model.GitGraph
 import com.aharou.feature.git.domain.model.GitGraphRef
+import com.aharou.feature.git.domain.model.GitPendingOperation
 import com.aharou.feature.git.domain.model.GraphCommit
 import com.aharou.feature.git.domain.model.GitStash
 import com.aharou.feature.git.domain.model.GitStatus
@@ -150,6 +151,10 @@ class GitRepository @Inject constructor(
         if (result.outputTruncated) throw GitOutputTooLargeException()
         return result.output
     }
+
+    /** 纯内存重贴 [graph] 的分支/标签标注，避免重跑 `git log` 与分页竞态。 */
+    fun retagGraphRefs(graph: GitGraph, refs: Map<String, List<GitGraphRef>>): GitGraph =
+        GitGraphBuilder.withRefs(graph, refs)
 
     /** 拼成交给 `/bin/sh -c` 的单条命令字符串，逐参数 [shellQuote] 转义。 */
     private fun buildGitCommand(args: Array<out String>): String = buildString {
@@ -312,8 +317,22 @@ class GitRepository @Inject constructor(
                 unstaged.add(GitFileChange(path, y.toString(), staged = false))
             }
         }
-        val isMerging = hasMergeHead() || conflicted.isNotEmpty()
-        return GitStatus(branch, ahead, behind, staged, unstaged, untracked, conflicted, isMerging, upstream, isDetached)
+        val pendingOp = detectPendingOperation()
+        val isMerging = pendingOp == GitPendingOperation.MERGE ||
+            (pendingOp == GitPendingOperation.NONE && conflicted.isNotEmpty())
+        return GitStatus(
+            branch = branch,
+            ahead = ahead,
+            behind = behind,
+            staged = staged,
+            unstaged = unstaged,
+            untracked = untracked,
+            conflicted = conflicted,
+            isMerging = isMerging,
+            upstream = upstream,
+            isDetached = isDetached,
+            pendingOperation = pendingOp
+        )
     }
 
     /** 本地 + 远程分支列表，当前分支高亮。 */
@@ -391,7 +410,7 @@ class GitRepository @Inject constructor(
         val skip = existingCommits.size
         // --topo-order：父提交排在子提交之后。默认的提交时间序在跨分支合并后会出现
         // 「子先父后」的倒序，泳道连线会穿过本不该连的行；拓扑序让分页边界也稳定。
-        val logRaw = runCatching { git("log", "--topo-order", "--pretty=format:%H%x1f%h%x1f%an%x1f%ar%x1f%s%x1f%P%x1f%b", "--skip", skip.toString(), "-n", limit.toString()) }
+        val logRaw = runCatching { git("log", "--topo-order", "--pretty=format:%H%x1f%h%x1f%an%x1f%ar%x1f%s%x1f%P%x1f%b%x1e", "--skip", skip.toString(), "-n", limit.toString()) }
             .getOrDefault("")
         if (logRaw.startsWith("fatal:") && !isEmptyRepoFatal(logRaw)) {
             // 空仓库是正常的「没有提交」；其余 fatal（不是仓库、SSH 断开）必须抛出来——
@@ -699,11 +718,51 @@ class GitRepository @Inject constructor(
         return gitChecked("push", remote, "--delete", branch)
     }
 
-    /** 是否正在处于未完成的合并状态（MERGE_HEAD 存在）。 */
-    private suspend fun hasMergeHead(): Boolean =
-        runCatching { git("rev-parse", "-q", "--verify", "MERGE_HEAD").trim() }
-            .getOrDefault("")
-            .let { it.isNotBlank() && !it.startsWith("fatal") }
+    /**
+     * 探测当前挂起的冲突/中断操作类型：合并 / 变基 / 遴选。
+     * 通过 `git rev-parse --git-path` 一次查出 MERGE_HEAD / REBASE_HEAD / CHERRY_PICK_HEAD / rebase-merge / rebase-apply
+     * 在当前仓库（含 worktree 与 submodule）中的真实路径，再在 shell 中判断存在性。
+     */
+    private suspend fun detectPendingOperation(): GitPendingOperation {
+        val rawPaths = runCatching {
+            git(
+                "rev-parse",
+                "--git-path", "MERGE_HEAD",
+                "--git-path", "REBASE_HEAD",
+                "--git-path", "CHERRY_PICK_HEAD",
+                "--git-path", "rebase-merge",
+                "--git-path", "rebase-apply"
+            )
+        }.getOrDefault("")
+        val paths = rawPaths.lineSequence()
+            .map { it.removeSuffix("\r").trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("fatal:") }
+            .toList()
+        if (paths.size < 3) return GitPendingOperation.NONE
+        val mergePath = paths[0]
+        val rebaseHeadPath = paths[1]
+        val cherryPickPath = paths[2]
+        val rebaseMergeDir = paths.getOrNull(3)
+        val rebaseApplyDir = paths.getOrNull(4)
+
+        val probeCmd = buildString {
+            append("[ -f ").append(shellQuote(mergePath)).append(" ] && echo MERGE")
+            append("; [ -f ").append(shellQuote(rebaseHeadPath)).append(" ]")
+            if (!rebaseMergeDir.isNullOrBlank()) append(" || [ -d ").append(shellQuote(rebaseMergeDir)).append(" ]")
+            if (!rebaseApplyDir.isNullOrBlank()) append(" || [ -d ").append(shellQuote(rebaseApplyDir)).append(" ]")
+            append(" && echo REBASE")
+            append("; [ -f ").append(shellQuote(cherryPickPath)).append(" ] && echo CHERRY_PICK")
+            append("; true")
+        }
+        val probeOut = runCatching { engine.runCommandSyncUnbounded(probeCmd, repoCwd()).output }.getOrDefault("")
+        val tags = probeOut.lineSequence().map { it.trim() }.toSet()
+        return when {
+            "REBASE" in tags -> GitPendingOperation.REBASE
+            "CHERRY_PICK" in tags -> GitPendingOperation.CHERRY_PICK
+            "MERGE" in tags -> GitPendingOperation.MERGE
+            else -> GitPendingOperation.NONE
+        }
+    }
 
     /**
      * 切换到指定分支或标签。branch 可以是本地分支名、远程分支名或 tag 名。
@@ -733,6 +792,22 @@ class GitRepository @Inject constructor(
      * 中止当前进行中的合并（`git merge --abort`）。
      */
     suspend fun abortMerge(): String = gitChecked("merge", "--abort")
+
+    /** 中止当前进行中的变基（`git rebase --abort`）。 */
+    suspend fun abortRebase(): String = gitChecked("rebase", "--abort")
+
+    /** 中止当前进行中的遴选（`git cherry-pick --abort`）。 */
+    suspend fun abortCherryPick(): String = gitChecked("cherry-pick", "--abort")
+
+    /** 根据当前挂起操作类型中止对应操作，避免 rebase/cherry-pick 冲突误跑 `git merge --abort`。 */
+    suspend fun abortPendingOperation(operation: GitPendingOperation? = null): String {
+        val op = operation?.takeIf { it != GitPendingOperation.NONE } ?: detectPendingOperation()
+        return when (op) {
+            GitPendingOperation.REBASE -> abortRebase()
+            GitPendingOperation.CHERRY_PICK -> abortCherryPick()
+            GitPendingOperation.MERGE, GitPendingOperation.NONE -> abortMerge()
+        }
+    }
 
     /**
      * 冲突文件采用我方版本（当前分支）：`git checkout --ours` 用索引第 2 阶段的内容覆盖工作区，
@@ -868,12 +943,12 @@ class GitRepository @Inject constructor(
         runCatching { git("cat-file", "-s", spec).trim().toLong() }.getOrDefault(0L)
 
     /**
-     * 读取工作区当前文件内容。用于工作区改动 diff：与 `HEAD:<path>` 对比看出未暂存的改动。
+     * 读取工作区当前文件内容。用于工作区改动 diff：优先与暂存区（index）对比看出未暂存改动。
      * 文件不存在或读取失败返回空串。
      *
      * 本地模式工作区就在 app 私有目录，直接用 [java.io.File] 读最快；远程 SSH 模式下
      * [WorkspaceRepository.currentPath] 是远端绝对路径，本地 File 读不到（会静默变空串，
-     * diff 显示成整文件删除），故退回在执行后端里 `cat` 取内容。
+     * diff 显示成整文件删除），故退回在执行后端里先用 `wc -c` 做 2 MB 预检再 `cat` 取内容。
      */
     suspend fun worktreeFileContent(path: String): String {
         val local = withContext(Dispatchers.IO) {
@@ -888,13 +963,26 @@ class GitRepository @Inject constructor(
             }
         }
         if (local != null) return local
+        val quoted = shellQuote(path)
+        val sizeResult = engine.runCommandSyncUnbounded(
+            "if [ -f $quoted ]; then wc -c < $quoted; fi",
+            repoCwd()
+        )
+        val remoteBytes = sizeResult.output.trim().toLongOrNull() ?: 0L
+        if (remoteBytes > MAX_DIFF_FILE_BYTES) throw GitOutputTooLargeException()
         val result = engine.runCommandSyncUnbounded(
-            "cat -- ${shellQuote(path)}",
+            "cat -- $quoted",
             repoCwd()
         )
         if (result.outputTruncated) throw GitOutputTooLargeException()
         return if (result.exitCode == 0) result.output else ""
     }
+
+    /** 指定路径在暂存区（index）是否存在记录（含空文件）；用于区分工作区 diff 基线应取 index 还是回退 HEAD。 */
+    suspend fun hasIndexEntry(path: String): Boolean =
+        runCatching { git("ls-files", "--error-unmatch", "--", path) }
+            .getOrDefault("")
+            .let { it.isNotBlank() && !it.startsWith("error:") && !it.startsWith("fatal:") }
 
     /** 读取暂存区当前文件内容（index）。文件尚未暂存时返回空串。 */
     suspend fun indexFileContent(path: String): String {
@@ -903,73 +991,5 @@ class GitRepository @Inject constructor(
         return if (out.startsWith("fatal:") || out.startsWith("error:")) "" else out
     }
 
-    /**
-     * 对单个 shell 参数做单引号转义。含「安全字符」之外的字符（空格、`|`、`$`、反引号、`*` 等）时
-     * 整体包单引号，内嵌单引号用 `'\''` 关闭-转义-重开。格式串（带 `|`、`%(...)`）、含空格路径、
-     * 提交消息均由此安全传递。注意 `|` 是 shell 管道符，**不可**列入安全集。
-     */
-    private fun shellQuote(arg: String): String {
-        if (arg.isEmpty()) return "''"
-        if (arg.all { it.isLetterOrDigit() || it in "_.@/:=+,%-" }) return arg
-        return "'" + arg.replace("'", "'\\''") + "'"
-    }
-}
-
-/**
- * porcelain v1 / ls-files / diff-tree 对含引号、反斜杠、空格或控制字符的路径会整体加引号并做
- * C 风格转义（如 `"a\"b.txt"`、`"a\tb.txt"`、八进制 `\NNN`），这里做反向解析还原真实路径。
- * 未加引号的普通路径原样返回。
- *
- * 八进制转义是**逐字节**的：一个汉字三个字节会转成三段 `\NNN`，逐段 `toChar()` 只能得到
- * 三个 Latin-1 字符（即乱码），故连续的 `\NNN` 先攒成字节序列再整体按 UTF-8 解码。
- */
-internal fun unquoteGitPath(raw: String): String {
-    if (!raw.startsWith("\"")) return raw
-    val inner = raw.removeSurrounding("\"")
-    val sb = StringBuilder(inner.length)
-    var i = 0
-    while (i < inner.length) {
-        val c = inner[i]
-        if (c != '\\' || i + 1 >= inner.length) {
-            sb.append(c)
-            i += 1
-            continue
-        }
-        if (inner[i + 1] in '0'..'7') {
-            val bytes = mutableListOf<Byte>()
-            while (i + 1 < inner.length && inner[i] == '\\' && inner[i + 1] in '0'..'7') {
-                val octal = inner.substring(i + 1, minOf(i + 4, inner.length)).takeWhile { it in '0'..'7' }
-                if (octal.length != 3) break
-                bytes.add(octal.toInt(8).toByte())
-                i += 4
-            }
-            if (bytes.isEmpty()) {
-                sb.append(c)
-                i += 1
-            } else {
-                sb.append(String(bytes.toByteArray(), Charsets.UTF_8))
-            }
-            continue
-        }
-        val decoded = when (inner[i + 1]) {
-            'a' -> '\u0007'
-            'b' -> '\b'
-            'f' -> '\u000C'
-            'n' -> '\n'
-            'r' -> '\r'
-            't' -> '\t'
-            'v' -> '\u000B'
-            '"' -> '"'
-            '\\' -> '\\'
-            else -> null
-        }
-        if (decoded == null) {
-            sb.append(c)
-            i += 1
-        } else {
-            sb.append(decoded)
-            i += 2
-        }
-    }
-    return sb.toString()
+    private fun shellQuote(arg: String): String = shellQuoteGitArg(arg)
 }

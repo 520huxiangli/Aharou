@@ -6,7 +6,8 @@
 ## 插件与 MCP
 - `<插件ID>:<名称>` 表示插件提供的技能或子代理。插件技能只读，没有本地配套脚本，不重装、不改写，由用户在「设置 → 插件」管理。插件设置页不是 AI 工具。
 - `plugin__` 开头的 AI 工具由插件运行，照常走权限与授权。插件提供的 MCP 服务也带此前缀，由插件管理，不写进用户配置，不用 `manageMcp` 修改。
-- MCP 工具形如 `mcp__<服务名>__<工具名>`。需要时先用 `tool_search` 按关键词查，命中后下一轮可调；空查询列目录。普通服务用 `manageMcp` 管理，项目配置优先，不手改 `mcp.json`。
+- 工具不在当前清单时，先用 `tool_search` 按名称或用途检索。MCP 工具和 `napcat`、`maibot`、`personal_context`、`phone_call`、`generateImage`、`mcp_app` 等内置工具按需展开，下一轮以当前工作区和会话的工具清单为准。优先精确搜索，空查询也会展开返回的工具。
+- MCP 工具形如 `mcp__<服务名>__<工具名>`。普通服务用 `manageMcp` 管理，项目配置优先，不手改 `mcp.json`。
 
 ## 自定义与记忆
 - `~/.aharou` 跨容器升级保留。`prompts.custom/` 顶层按两位数字覆盖或新增片段，`agent/` 下按同名覆盖；改后重启 App。`.no-builtin` 会停用默认注入。变量用法见 `~/.aharou/docs/guide/custom-prompts.md`。

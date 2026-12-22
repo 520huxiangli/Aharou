@@ -244,6 +244,13 @@ class SkillRepository @Inject constructor(
         }.getOrElse { emptyList() }
     }
 
+    /** 判断归档技能要恢复的目标目录是否已存在（供失败原因提示区分同名冲突与 IO 失败）。 */
+    fun hasSkillDirConflict(archived: ArchivedSkill): Boolean {
+        if (archived.scope == SkillScope.BUILTIN) return false
+        val target = "${skillsRoot(archived.scope).trimEnd('/')}/${archived.dirName}"
+        return runCatching { fileAccess.exists(target) }.getOrDefault(false)
+    }
+
     /** 把归档的技能搬回原作用域；目标已有同名目录时不覆盖，直接失败。 */
     fun restoreArchivedSkill(archived: ArchivedSkill): Boolean {
         val target = "${skillsRoot(archived.scope).trimEnd('/')}/${archived.dirName}"

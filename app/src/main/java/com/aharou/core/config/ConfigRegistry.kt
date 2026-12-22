@@ -124,8 +124,36 @@ class ConfigRegistry private constructor() {
          */
         @Volatile private var INSTANCE: ConfigRegistry? = null
 
-        fun get(): ConfigRegistry =
-            INSTANCE ?: error("ConfigRegistry not initialized; call init() from Application.onCreate")
+        fun registerExtra(registrar: (ConfigRegistry) -> Unit) {
+            synchronized(this) {
+                extraRegistrars.add(registrar)
+                if (extraRegistered) {
+                    INSTANCE?.let { registrar(it) }
+                }
+            }
+        }
+
+        private val extraRegistrars = mutableListOf<(ConfigRegistry) -> Unit>()
+        @Volatile private var extraRegistered = false
+
+        private fun ensureExtrasRegistered(registry: ConfigRegistry) {
+            if (extraRegistered) return
+            synchronized(this) {
+                if (extraRegistered) return
+                val snapshot = extraRegistrars.toList()
+                for (registrar in snapshot) {
+                    registrar(registry)
+                }
+                extraRegistered = true
+            }
+        }
+
+        fun get(): ConfigRegistry {
+            val registry = INSTANCE
+                ?: error("ConfigRegistry not initialized; call init() from Application.onCreate")
+            ensureExtrasRegistered(registry)
+            return registry
+        }
 
         fun init(context: Context): ConfigRegistry {
             INSTANCE?.let { return it }

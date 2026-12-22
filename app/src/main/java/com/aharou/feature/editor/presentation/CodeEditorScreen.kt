@@ -160,8 +160,9 @@ fun CodeEditorScreen(
     // 跳定义拿到的目标（路径到行号，行号 1 基，供 [EditorSurface] 定位）；跨文件时先等目标文件加载完。
     var jumpTarget by remember { mutableStateOf<Pair<String, Int>?>(null) }
     var previewMode by remember { mutableStateOf(false) }
-    var cursorLine by remember { mutableStateOf(1) }
-    var cursorColumn by remember { mutableStateOf(1) }
+    // 光标行列状态只传给 EditorFileTitleBar 的局部读取点，不在 CodeEditorScreen 函数体内解包读取，
+    // 避免每次敲键或移动光标都触发整页 CodeEditorScreen 重组。
+    val cursorPosition = remember { mutableStateOf(1 to 1) }
     val isMarkdown = remember(activePath) {
         activePath.substringAfterLast('.', "").lowercase() in setOf("md", "markdown")
     }
@@ -176,8 +177,8 @@ fun CodeEditorScreen(
         dirty = restored?.dirty ?: (session.snapshot(activePath)?.dirty == true)
         pendingLeave = null
         saveState.clearLeave()
-        cursorLine = snapshots[activePath]?.cursorLine ?: 1
-        cursorColumn = snapshots[activePath]?.cursorColumn ?: 1
+        val snap = snapshots[activePath]
+        cursorPosition.value = (snap?.cursorLine ?: 1) to (snap?.cursorColumn ?: 1)
         editorFind.close()
         previewMode = false
     }
@@ -270,10 +271,12 @@ fun CodeEditorScreen(
             viewModel.savedBaseline(workspaceIdentity, activePath)
         } else null
         val baseline = saved?.content ?: baselineText.value
-        val content = editor.text.toString()
+        // 先走 dirtyTracker O(1) 判干净态：未修改的大文件直接复用 baseline，免去整份 Content.toString() 分配。
+        val isDirtyNow = dirtyTracker.isDirty(editor, baseline)
+        val content = if (!isDirtyNow) baseline else editor.text.toString()
         return EditorSessionManager.Snapshot(
             content = content,
-            dirty = content != baseline,
+            dirty = isDirtyNow && content != baseline,
             cursorLine = editor.cursor.leftLine + 1,
             cursorColumn = editor.cursor.leftColumn + 1,
             scrollY = editor.offsetY,
@@ -438,8 +441,7 @@ fun CodeEditorScreen(
                 EditorFileTitleBar(
                     fileName = activePath.substringAfterLast('/'),
                     dirty = dirty,
-                    line = cursorLine,
-                    column = cursorColumn
+                    cursorPosition = cursorPosition
                 )
                 if (tabs.size > 1) {
                     HorizontalDivider(thickness = 0.5.dp)
@@ -499,8 +501,8 @@ fun CodeEditorScreen(
                         }
                     },
                     onCursorChanged = { l, c ->
-                        cursorLine = l
-                        cursorColumn = c
+                        val next = l to c
+                        if (cursorPosition.value != next) cursorPosition.value = next
                     },
                     onContentChanged = { undo, redo, changed ->
                         if (latestActivePath == activePath && latestDocumentVersion == documentVersion) {
@@ -684,9 +686,11 @@ private fun EditorTabBar(
                     color = if (selected) MaterialTheme.colorScheme.onSurface
                     else MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                IconButton(
-                    onClick = { onClose(tab) },
-                    modifier = Modifier.size(20.dp)
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clickable { onClose(tab) },
+                    contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         FeatherIcons.X,
@@ -734,6 +738,10 @@ private fun EditorSurface(
     // 承载（factory 闭包捕获的是首次那个实例），换文件时由下面的 effect 显式复位。
     val scrolledByUser = remember { mutableStateOf(false) }
 
+    // 记录当前已应用到编辑器的 (dark, themeSurface)：factory 创建首帧已经应用过一次主题配色，
+    // 跳过首帧同值 LaunchedEffect，避免刚打开文件又立即全量重设 colorScheme 并重绘一次。
+    val appliedThemeState = remember { mutableStateOf<Pair<Boolean, Color>?>(null) }
+
     AndroidView(
         modifier = modifier.graphicsLayer { alpha = contentAlpha },
         factory = { ctx ->
@@ -764,6 +772,8 @@ private fun EditorSurface(
                 colorScheme = TextMateColorScheme.create(ThemeRegistry.getInstance())
                 applyThemedBackground(this, themeSurface)
                 applyLineNumberBackground(this, dark)
+                appliedThemeState.value = dark to themeSurface
+                onBackgroundResolved(Color(colorScheme.getColor(EditorColorScheme.WHOLE_BACKGROUND)))
                 state.scopeName?.let { scope ->
                     val language = TextMateLanguage.create(scope, false)
                     // 有插件词表匹配当前文件时包一层补全，其余行为仍由 TextMate 语言提供。
@@ -827,11 +837,14 @@ private fun EditorSurface(
     val editor = editorRef.value
     LaunchedEffect(dark, themeSurface, editor) {
         editor ?: return@LaunchedEffect
+        val targetTheme = dark to themeSurface
+        if (appliedThemeState.value == targetTheme) return@LaunchedEffect
         TextMateSetup.applyTheme(dark)
         editor.colorScheme = TextMateColorScheme.create(ThemeRegistry.getInstance())
         applyThemedBackground(editor, themeSurface)
         applyLineNumberBackground(editor, dark)
         editor.invalidate()
+        appliedThemeState.value = targetTheme
         onBackgroundResolved(Color(editor.colorScheme.getColor(EditorColorScheme.WHOLE_BACKGROUND)))
     }
 

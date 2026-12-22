@@ -13,6 +13,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import com.aharou.MainActivity
 import com.aharou.core.util.FileLogger
 import com.aharou.R
@@ -60,6 +61,7 @@ class TerminalKeepaliveService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        serviceActive = true
         FileLogger.i(TAG, "Service created")
         // 进程被系统回收后 START_STICKY 重建：persistent 是内存态会丢失。
         // 从持久化开关恢复常驻前台，否则服务空转后 stopSelf，保活形同虚设。
@@ -73,6 +75,7 @@ class TerminalKeepaliveService : Service() {
     }
 
     override fun onDestroy() {
+        serviceActive = false
         foregroundStarted = false
         lastForegroundText = null
         serviceScope.cancel()
@@ -84,14 +87,12 @@ class TerminalKeepaliveService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
-        // 开关开着就不动它：国产 ROM 的「清理 / 内存加速」同样会走这个回调，
-        // 一律停掉等于让开关失效——而且这里会把 KeepaliveWorker 一并取消，
-        // 进程被杀后系统不会再拉起，用户看到的就是「锁了后台还是掉」。
-        if (persistent) {
-            FileLogger.i(TAG, "Task removed, persistent keepalive kept")
+        // 开关开着或仍有后台终端会话在跑时不主动停服：保留保活至任务结束，避免划掉最近任务就把构建/长命令杀掉。
+        if (persistent || sessionCount > 0) {
+            FileLogger.i(TAG, "Task removed, keepalive kept (persistent=$persistent, sessions=$sessionCount)")
             return
         }
-        // 没开常驻：用户从最近任务划掉 app = 明确不要后台运行，停服务并取消周期兜底。
+        // 没开常驻且无活跃会话：用户从最近任务划掉 app = 明确不要后台运行，停服务并取消周期兜底。
         KeepaliveWorker.cancel(this)
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -309,30 +310,48 @@ class TerminalKeepaliveService : Service() {
         const val ACTION_ENABLE_PERSISTENT = "com.aharou.agent.action.ENABLE_PERSISTENT"
         const val ACTION_DISABLE_PERSISTENT = "com.aharou.agent.action.DISABLE_PERSISTENT"
 
+        @Volatile
+        private var serviceActive = false
+
+        /** 判断异常是否属于 Android 8+/12+ 后台启动前台服务限制。 */
+        private fun isBackgroundStartRestricted(t: Throwable): Boolean =
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && t is android.app.ForegroundServiceStartNotAllowedException) ||
+                (t is IllegalStateException && t.message?.contains("app is in background", ignoreCase = true) == true)
+
+        /** 统一以前台服务方式拉起保活，优雅捕获 Android 12+ 后台限制异常。 */
+        private fun startForegroundSafely(context: Context, intent: Intent, caller: String): Boolean =
+            runCatching { ContextCompat.startForegroundService(context, intent) }
+                .onFailure {
+                    if (isBackgroundStartRestricted(it)) {
+                        FileLogger.i(TAG, "$caller skipped: background FGS start restricted, deferred")
+                    } else {
+                        FileLogger.e(TAG, "$caller startForegroundService failed", it)
+                    }
+                }
+                .isSuccess
+
         /** 开启常驻保活（幂等）。 */
         fun enablePersistent(context: Context) {
             val intent = Intent(context, TerminalKeepaliveService::class.java).apply {
                 action = ACTION_ENABLE_PERSISTENT
             }
-            runCatching { context.startService(intent) }
-                .onFailure {
-                    // 后台冷启动时系统拒绝 startService（Android 8+ 后台执行限制），属预期场景，
-                    // 保活会在 App 回到前台或 WorkManager 兜底时恢复，不必刷全栈吓人日志。
-                    if (it.message?.contains("app is in background") == true) {
-                        FileLogger.i(TAG, "enablePersistent skipped: app in background, keepalive deferred")
-                    } else {
-                        FileLogger.e(TAG, "enablePersistent startService failed", it)
-                    }
-                }
+            startForegroundSafely(context, intent, "enablePersistent")
         }
 
-        /** 关闭常驻保活（幂等）。仅在确曾开启过时调用，避免为关闭而凭空拉起 Service。 */
+        /** 关闭常驻保活（幂等）。仅在服务活跃时发送停止动作，避免为关闭而凭空拉起 Service。 */
         fun disablePersistent(context: Context) {
+            if (!serviceActive && !isRunning(context)) return
             val intent = Intent(context, TerminalKeepaliveService::class.java).apply {
                 action = ACTION_DISABLE_PERSISTENT
             }
             runCatching { context.startService(intent) }
-                .onFailure { FileLogger.e(TAG, "disablePersistent startService failed", it) }
+                .onFailure {
+                    if (isBackgroundStartRestricted(it)) {
+                        FileLogger.i(TAG, "disablePersistent skipped: app in background")
+                    } else {
+                        FileLogger.e(TAG, "disablePersistent startService failed", it)
+                    }
+                }
         }
 
         /** 登记一个后台会话（不改变用户常驻开关）。由调用方按状态迁移保证不重复计数。 */
@@ -341,25 +360,31 @@ class TerminalKeepaliveService : Service() {
                 action = ACTION_START_SESSION
                 workspacePath?.let { putExtra(EXTRA_WORKSPACE, it) }
             }
-            return runCatching { context.startService(intent) }
-                .onFailure { FileLogger.e(TAG, "startSession startService failed", it) }
-                .getOrNull() != null
+            return startForegroundSafely(context, intent, "startSession")
         }
 
-        /** 结束一个后台会话。 */
+        /** 结束一个后台会话。仅在服务活跃时发送停止动作，避免后台冷拉起。 */
         fun stopSession(context: Context, workspacePath: String? = null) {
+            if (!serviceActive && !isRunning(context)) return
             val intent = Intent(context, TerminalKeepaliveService::class.java).apply {
                 action = ACTION_STOP_SESSION
                 workspacePath?.let { putExtra(EXTRA_WORKSPACE, it) }
             }
             runCatching { context.startService(intent) }
-                .onFailure { FileLogger.e(TAG, "stopSession startService failed", it) }
+                .onFailure {
+                    if (isBackgroundStartRestricted(it)) {
+                        FileLogger.i(TAG, "stopSession skipped: app in background")
+                    } else {
+                        FileLogger.e(TAG, "stopSession startService failed", it)
+                    }
+                }
         }
 
-        /** 判断保活服务当前是否在运行。WorkManager 兜底拉起前先探测，避免反复 startService。 */
+        /** 判断保活服务当前是否在运行。WorkManager 兜底拉起前先探测，避免反复拉起。 */
         @Suppress("DEPRECATION")
         fun isRunning(context: Context): Boolean {
-            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            if (serviceActive) return true
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
             val serviceName = TerminalKeepaliveService::class.java.name
             return am.getRunningServices(Int.MAX_VALUE)
                 .any { it.service.packageName == context.packageName && it.service.className == serviceName }

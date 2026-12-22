@@ -5,6 +5,7 @@
  */
 package com.aharou.feature.plugin.data.market
 
+import java.io.File
 import java.io.IOException
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -162,9 +163,9 @@ sealed interface OperitMarketPageResult {
     data object End : OperitMarketPageResult
 }
 
-/** 一次下载的结果。 */
+/** 一次下载的结果；[file] 落应用缓存目录，调用方用完须清理。 */
 data class OperitMarketDownload(
-    val bytes: ByteArray,
+    val file: File,
     val assetName: String
 )
 

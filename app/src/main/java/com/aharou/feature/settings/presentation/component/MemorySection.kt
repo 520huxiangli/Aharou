@@ -64,7 +64,13 @@ import com.aharou.feature.agent.domain.memory.MemoryType
 import com.aharou.feature.agent.domain.memory.isLocalSideConflict
 import com.aharou.feature.settings.presentation.DistillOutcome
 import com.aharou.feature.settings.presentation.MemoryActionError
+import com.aharou.feature.settings.presentation.MemorySettingsController
+import com.aharou.feature.settings.presentation.RemoteConflictPreview
 import com.aharou.feature.settings.presentation.SettingsViewModel
+import dagger.hilt.EntryPoint
+import dagger.hilt.InstallIn
+import dagger.hilt.android.EntryPointAccessors
+import dagger.hilt.components.SingletonComponent
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.ArrowLeft
 import compose.icons.feathericons.Star
@@ -88,6 +94,12 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
     val context = LocalContext.current
     val store = remember { AharouMemoryStore(context.applicationContext) }
     val trace = remember { MemoryTraceLog(context.applicationContext) }
+    val memoryController = remember(context) {
+        EntryPointAccessors.fromApplication(
+            context.applicationContext,
+            MemorySectionEntryPoint::class.java,
+        ).memorySettingsController()
+    }
 
     val page by viewModel.memoryPage.collectAsStateWithLifecycle()
     val scope = page.scope
@@ -117,6 +129,8 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
     var records by remember { mutableStateOf(emptyList<MemoryTraceLog.Record>()) }
     var editing by remember(scope, page.root) { mutableStateOf<Memory?>(null) }
     var deleteTarget by remember(scope, page.root) { mutableStateOf<Memory?>(null) }
+    var previewArchive by remember(scope, page.root) { mutableStateOf<Pair<String, String>?>(null) }
+    var loadingArchiveName by remember(scope, page.root) { mutableStateOf<String?>(null) }
     var showProfile by remember(scope, page.root) { mutableStateOf(false) }
     var writing by remember { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
@@ -198,6 +212,54 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
         )
     }
 
+    previewArchive?.let { (fileName, rawContent) ->
+        AlertDialog(
+            onDismissRequest = { previewArchive = null },
+            title = {
+                Text(
+                    text = fileName,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 14.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    Text(
+                        text = rawContent.ifBlank { stringResource(R.string.memory_archive_preview_empty) },
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !writing, onClick = {
+                    writing = true
+                    coroutineScope.launch {
+                        try {
+                            if (viewModel.restoreMemoryArchive(page, fileName)) {
+                                previewArchive = null
+                            }
+                        } finally { writing = false }
+                    }
+                }) {
+                    Text(stringResource(R.string.memory_archive_restore))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { previewArchive = null }) {
+                    Text(stringResource(R.string.common_close))
+                }
+            },
+        )
+    }
+
     val editingMemory = editing
     if (showProfile) {
         MemoryProfileSheet(
@@ -230,10 +292,21 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
         )
     }
     if (editingMemory != null) {
+        var remoteConflict by remember(editingMemory.name, editingMemory.version, page) {
+            mutableStateOf<RemoteConflictPreview?>(null)
+        }
+        LaunchedEffect(editingMemory, page) {
+            remoteConflict = if (isLocalSideConflict(editingMemory)) {
+                memoryController.readRemoteConflict(page, editingMemory)
+            } else {
+                null
+            }
+        }
         BackHandler { if (!writing) editing = null }
         MemoryEditorPane(
             memory = editingMemory,
             counterpart = page.counterpart(editingMemory),
+            remoteConflict = remoteConflict,
             writing = writing || page.loading,
             onBack = { if (!writing) editing = null },
             onSave = { description, content, confirm ->
@@ -244,6 +317,20 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
                             page, editingMemory.name, description, content, editingMemory.type,
                             pending = if (confirm) false else editingMemory.pending,
                             original = editingMemory,
+                        )
+                        if (saved) editing = null
+                    } finally { writing = false }
+                }
+            },
+            onResolveRemoteConflict = { useRemote ->
+                writing = true
+                coroutineScope.launch {
+                    try {
+                        val saved = memoryController.resolveRemoteConflict(
+                            page = page,
+                            memory = editingMemory,
+                            remote = remoteConflict,
+                            useRemote = useRemote,
                         )
                         if (saved) editing = null
                     } finally { writing = false }
@@ -408,6 +495,19 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .clickable(enabled = loadingArchiveName == null) {
+                                loadingArchiveName = info.fileName
+                                coroutineScope.launch {
+                                    try {
+                                        val content = memoryController.readArchive(page, info.fileName)
+                                        if (content != null) {
+                                            previewArchive = info.fileName to content
+                                        }
+                                    } finally {
+                                        loadingArchiveName = null
+                                    }
+                                }
+                            }
                             .padding(horizontal = Spacing.lg, vertical = 11.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -425,6 +525,24 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                        }
+                        TextButton(
+                            enabled = loadingArchiveName == null,
+                            onClick = {
+                                loadingArchiveName = info.fileName
+                                coroutineScope.launch {
+                                    try {
+                                        val content = memoryController.readArchive(page, info.fileName)
+                                        if (content != null) {
+                                            previewArchive = info.fileName to content
+                                        }
+                                    } finally {
+                                        loadingArchiveName = null
+                                    }
+                                }
+                            },
+                        ) {
+                            Text(stringResource(R.string.common_preview))
                         }
                         TextButton(enabled = !writing, onClick = {
                             writing = true
@@ -623,9 +741,11 @@ private fun MemoryEntryRow(memory: Memory, modified: Long, onClick: () -> Unit) 
 private fun MemoryEditorPane(
     memory: Memory,
     counterpart: Memory?,
+    remoteConflict: RemoteConflictPreview?,
     writing: Boolean,
     onBack: () -> Unit,
     onSave: (description: String, content: String, confirm: Boolean) -> Unit,
+    onResolveRemoteConflict: (useRemote: Boolean) -> Unit,
     onDelete: () -> Unit,
 ) {
     var description by remember(memory.name) { mutableStateOf(memory.description) }
@@ -655,14 +775,51 @@ private fun MemoryEditorPane(
             SettingsGroupHeader(text = stringResource(R.string.mem_center_compare))
             SettingsGroup {
                 Column(Modifier.padding(Spacing.lg), verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                    if (counterpart == null) {
-                        Text(stringResource(if (isLocalSideConflict(memory)) R.string.mem_center_remote
-                            else R.string.mem_center_unlinked))
-                    } else {
-                        Text(stringResource(R.string.mem_center_reference, counterpart.name),
-                            style = MaterialTheme.typography.titleSmall)
+                    if (counterpart != null) {
+                        Text(
+                            stringResource(R.string.mem_center_reference, counterpart.name),
+                            style = MaterialTheme.typography.titleSmall,
+                        )
                         Text(counterpart.description, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text(counterpart.content)
+                    } else if (isLocalSideConflict(memory)) {
+                        if (remoteConflict != null) {
+                            Text(
+                                text = stringResource(R.string.mem_center_remote_preview, remoteConflict.archiveFileName),
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                            if (remoteConflict.description.isNotBlank()) {
+                                Text(remoteConflict.description, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Text(remoteConflict.content)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                            ) {
+                                TextButton(
+                                    enabled = !writing,
+                                    onClick = { onResolveRemoteConflict(false) },
+                                ) {
+                                    Text(stringResource(R.string.mem_center_use_local))
+                                }
+                                Button(
+                                    enabled = !writing,
+                                    onClick = { onResolveRemoteConflict(true) },
+                                ) {
+                                    Text(stringResource(R.string.mem_center_use_remote))
+                                }
+                            }
+                        } else {
+                            Text(stringResource(R.string.mem_center_remote))
+                            TextButton(
+                                enabled = !writing,
+                                onClick = { onResolveRemoteConflict(false) },
+                            ) {
+                                Text(stringResource(R.string.mem_center_use_local))
+                            }
+                        }
+                    } else {
+                        Text(stringResource(R.string.mem_center_unlinked))
                     }
                 }
             }
@@ -734,6 +891,12 @@ private fun formatBytes(bytes: Long): String = when {
     bytes < 1024 -> "$bytes B"
     bytes < 1024 * 1024 -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
     else -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+}
+
+@EntryPoint
+@InstallIn(SingletonComponent::class)
+internal interface MemorySectionEntryPoint {
+    fun memorySettingsController(): MemorySettingsController
 }
 
 private fun formatDate(epochMs: Long): String =

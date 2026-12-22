@@ -81,6 +81,9 @@ class ConfigTool @Inject constructor(
         const val NOTE_USER_CONFIRMED = "（用户已确认）"
         const val NOTE_AUTO_APPROVED = "（AUTO 模式已自动批准，未弹确认）"
 
+        /** PLAN 模式下安全放行的只读配置动作；reveal（读明文）与 test_model（发外部请求）仍按写/敏感处理。 */
+        val READ_ONLY_ACTIONS = setOf("list", "get", "logs")
+
         init {
             // AUTO 模式的自动批准策略装到闸门上（幂等，类加载时即生效）。
             // AIEditorApp 已顶到 1000 行门禁，放不进启动注入处；这里挂在工具的类加载上，
@@ -102,6 +105,15 @@ class ConfigTool @Inject constructor(
             "敏感字段（密钥 / 密码 / 凭据）与集合的增删、以及 reveal 读明文一律照旧弹确认面板；用户同意后才生效，并写审计、可回滚。"
 
     override val capabilities = setOf(ToolCapability.MODIFY_AGENT_CONFIG)
+
+    override fun effectiveCapabilities(args: Map<String, JsonElement>): Set<ToolCapability> {
+        val action = (args["action"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()
+        return if (action in READ_ONLY_ACTIONS) {
+            setOf(ToolCapability.READ_AGENT_CONFIG)
+        } else {
+            capabilities
+        }
+    }
 
     override val parameters: Map<String, ToolParameter> = mapOf(
         "action" to ToolParameter(

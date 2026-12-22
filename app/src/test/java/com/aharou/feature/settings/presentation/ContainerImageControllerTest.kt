@@ -1,5 +1,6 @@
 package com.aharou.feature.settings.presentation
 
+import com.aharou.feature.settings.data.remote.ContainerImageDownloader
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -27,6 +28,18 @@ class ContainerImageControllerTest {
         stale.forEach { assertFalse(it.exists()) }
         unrelated.forEach { assertTrue(it.isFile) }
         assertTrue(directory.isDirectory)
+    }
+
+    @Test fun `重启后保留稳定断点但清理旧随机临时文件与孤立成品`() {
+        val name = "download_debian-13_13.8_src-aharou.tar.xz"
+        val resume = ContainerImageDownloader.partialFileFor(folder.root, name).apply { writeText("prefix") }
+        val legacy = folder.newFile(partial(archive)).apply { writeText("old") }
+        val orphan = folder.newFile(name).apply { writeText("orphan") }
+
+        assertEquals(ImageSweepResult(2, 9L), sweepImageDownloads(folder.root, emptySet(), emptySet()))
+        assertEquals("prefix", resume.readText())
+        assertFalse(legacy.exists())
+        assertFalse(orphan.exists())
     }
 
     @Test fun `下载中的多个目标及其临时文件与已有引用均保留`() {

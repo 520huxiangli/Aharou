@@ -31,6 +31,7 @@ import com.aharou.feature.plugin.domain.PluginErrorCode
 import com.aharou.feature.plugin.domain.PluginInstallOrigin
 import com.aharou.feature.plugin.domain.PluginInstallResult
 import com.aharou.core.identity.UserIdentityStore
+import com.aharou.feature.plugin.domain.PluginLifecycleCoordinator
 import com.aharou.feature.plugin.domain.PluginManager
 import com.aharou.feature.plugin.domain.PluginPublisher
 import com.aharou.feature.plugin.domain.PluginPreview
@@ -43,12 +44,9 @@ import com.aharou.feature.plugin.runtime.PluginEventBus
 import com.aharou.feature.plugin.runtime.PluginHookDispatcher
 import com.aharou.feature.plugin.runtime.PluginHostApiDispatcher
 import com.aharou.feature.plugin.runtime.PluginModelService
-import com.aharou.feature.plugin.runtime.PluginProviderRegistrar
 import com.aharou.feature.plugin.runtime.PluginRuntimeManager
 import com.aharou.feature.plugin.runtime.PluginRuntimeProcessStatus
 import com.aharou.feature.plugin.runtime.PluginRuntimeStatus
-import com.aharou.feature.plugin.runtime.PluginTerminalRunner
-import com.aharou.feature.plugin.runtime.PluginTipManager
 import com.aharou.feature.workspace.domain.FileAccessProvider
 import com.aharou.feature.workspace.domain.PathHomeResolver
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -157,14 +155,12 @@ class PluginsViewModel @Inject constructor(
     private val eventBus: PluginEventBus,
     private val pluginRuntimeManager: PluginRuntimeManager,
     private val pluginHookDispatcher: PluginHookDispatcher,
-    private val pluginTerminalRunner: PluginTerminalRunner,
-    private val pluginProviderRegistrar: PluginProviderRegistrar,
+    private val lifecycleCoordinator: PluginLifecycleCoordinator,
     private val shizukuPermissionRepository: PluginShizukuPermissionRepository,
     private val overlayPermissionRepository: PluginOverlayPermissionRepository,
     private val backupPermissionRepository: PluginBackupPermissionRepository,
     private val overlayManager: PluginOverlayManager,
     private val shizukuManager: ShizukuManager,
-    private val tipManager: PluginTipManager,
     private val devSettingsRepository: PluginDevSettingsRepository,
     private val indexSourceRepository: PluginIndexSourceRepository,
     private val storeSettingsRepository: PluginStoreSettingsRepository,
@@ -386,7 +382,7 @@ class PluginsViewModel @Inject constructor(
                         shizukuPermissionRepository.revoke(result.pluginId)
                         overlayManager.revokePermissionAndClosePlugin(result.pluginId)
                     }
-                    syncProviders(result.pluginId)
+                    lifecycleCoordinator.syncProviders(result.pluginId)
                     pluginHookDispatcher.dispatchPluginInstalled(
                         result.pluginId,
                         state.preview.installedVersion
@@ -550,37 +546,13 @@ class PluginsViewModel @Inject constructor(
 
     fun setEnabled(id: String, enabled: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
-            if (!enabled) pluginHookDispatcher.dispatchPluginDisabled(id)
-            if (manager.setEnabled(id, enabled)) {
-                if (enabled) {
-                    syncProviders(id)
-                    pluginHookDispatcher.dispatchPluginEnabled(id)
-                } else {
-                    removeProviders(id)
-                }
-            }
-            if (!enabled) {
-                pluginTerminalRunner.closePlugin(id)
-                tipManager.dismissPlugin(id)
-                overlayManager.closePlugin(id)
-            }
+            lifecycleCoordinator.setEnabled(id, enabled)
         }
     }
 
     fun uninstall(id: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            pluginHookDispatcher.dispatchPluginUninstalled(id)
-            manager.uninstall(id)
-            if (manager.plugins.value.none { it.id == id }) {
-                removeProviders(id)
-                shizukuPermissionRepository.revoke(id)
-                overlayManager.revokePermissionAndClosePlugin(id)
-                backupPermissionRepository.revoke(id)
-            } else {
-                overlayManager.closePlugin(id)
-            }
-            pluginTerminalRunner.closePlugin(id)
-            tipManager.dismissPlugin(id)
+            lifecycleCoordinator.uninstall(id)
         }
     }
 
@@ -617,23 +589,6 @@ class PluginsViewModel @Inject constructor(
             } else {
                 backupPermissionRepository.revoke(plugin.id)
             }
-        }
-    }
-
-    /** 提供商注册失败不影响安装/启停本身；插件页重新切换一次即可重试。 */
-    private suspend fun syncProviders(pluginId: String) {
-        try {
-            pluginProviderRegistrar.sync(pluginId)
-        } catch (e: Exception) {
-            FileLogger.e(TAG, "同步插件提供商失败: $pluginId", e)
-        }
-    }
-
-    private suspend fun removeProviders(pluginId: String) {
-        try {
-            pluginProviderRegistrar.removeAll(pluginId)
-        } catch (e: Exception) {
-            FileLogger.e(TAG, "移除插件提供商失败: $pluginId", e)
         }
     }
 
@@ -725,7 +680,7 @@ class PluginsViewModel @Inject constructor(
             if (preview.preview.installedVersion == null) return false
             when (val result = manager.install(preview.preview.token)) {
                 is PluginInstallResult.Installed -> {
-                    syncProviders(result.pluginId)
+                    lifecycleCoordinator.syncProviders(result.pluginId)
                     pluginHookDispatcher.dispatchPluginInstalled(
                         result.pluginId,
                         preview.preview.installedVersion

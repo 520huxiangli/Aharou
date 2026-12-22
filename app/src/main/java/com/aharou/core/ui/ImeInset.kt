@@ -1,6 +1,7 @@
 package com.aharou.core.ui
 
 import android.os.Build
+import android.view.View
 import androidx.compose.animation.core.animateIntAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.WindowInsets
@@ -19,6 +20,74 @@ import androidx.compose.ui.unit.Dp
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
+import java.util.WeakHashMap
+import java.util.concurrent.CopyOnWriteArraySet
+
+private interface ImeInsetListener {
+    fun onPrepare()
+    fun onProgress(bottomPx: Int)
+    fun onEnd()
+}
+
+/**
+ * 按 View 维度单点注册的 IME 动画分发器。
+ *
+ * ViewCompat.setWindowInsetsAnimationCallback 在同一个 View 上只有一个槽位：
+ * 大屏分屏下 ChatDrawer / ChatInputBar / TerminalScreen 并发挂载时，若各自直接调用
+ * setWindowInsetsAnimationCallback，后挂载者会顶掉前者导致前者拿不到逐帧 onProgress。
+ * 这里通过 WeakHashMap<View, SharedImeInsetHost> 统一注册一次回调并扇出给全部在场监听者。
+ */
+private class SharedImeInsetHost(view: View) {
+    private val listeners = CopyOnWriteArraySet<ImeInsetListener>()
+    private val callback = object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+        override fun onPrepare(animation: WindowInsetsAnimationCompat) {
+            if (animation.typeMask and WindowInsetsCompat.Type.ime() != 0) {
+                for (listener in listeners) listener.onPrepare()
+            }
+        }
+
+        override fun onProgress(
+            insets: WindowInsetsCompat,
+            runningAnimations: MutableList<WindowInsetsAnimationCompat>
+        ): WindowInsetsCompat {
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+            val bottomPx = maxOf(ime, nav)
+            for (listener in listeners) listener.onProgress(bottomPx)
+            return insets
+        }
+
+        override fun onEnd(animation: WindowInsetsAnimationCompat) {
+            if (animation.typeMask and WindowInsetsCompat.Type.ime() != 0) {
+                for (listener in listeners) listener.onEnd()
+            }
+        }
+    }
+
+    init {
+        ViewCompat.setWindowInsetsAnimationCallback(view, callback)
+    }
+
+    fun add(listener: ImeInsetListener) {
+        listeners.add(listener)
+    }
+
+    fun remove(listener: ImeInsetListener) {
+        listeners.remove(listener)
+    }
+
+    companion object {
+        private val hosts = WeakHashMap<View, SharedImeInsetHost>()
+
+        fun register(view: View, listener: ImeInsetListener): () -> Unit {
+            val host = synchronized(hosts) {
+                hosts.getOrPut(view) { SharedImeInsetHost(view) }
+            }
+            host.add(listener)
+            return { host.remove(listener) }
+        }
+    }
+}
 
 /**
  * 跟随软键盘逐帧移动的底部内边距（用于把底栏 / 操作栏顶在键盘之上）。
@@ -57,28 +126,21 @@ fun rememberImeBottomInset(): Dp {
 
     if (Build.VERSION.SDK_INT >= 30) {
         DisposableEffect(view) {
-            val callback = object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
-                override fun onPrepare(animation: WindowInsetsAnimationCompat) {
-                    if (animation.typeMask and WindowInsetsCompat.Type.ime() != 0) animating = true
+            val listener = object : ImeInsetListener {
+                override fun onPrepare() {
+                    animating = true
                 }
 
-                override fun onProgress(
-                    insets: WindowInsetsCompat,
-                    runningAnimations: MutableList<WindowInsetsAnimationCompat>
-                ): WindowInsetsCompat {
-                    val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
-                    val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
-                    progressPx = maxOf(ime, nav)
-                    return insets
+                override fun onProgress(bottomPx: Int) {
+                    progressPx = bottomPx
                 }
 
-                override fun onEnd(animation: WindowInsetsAnimationCompat) {
-                    if (animation.typeMask and WindowInsetsCompat.Type.ime() != 0) animating = false
+                override fun onEnd() {
+                    animating = false
                 }
             }
-            ViewCompat.setWindowInsetsAnimationCallback(view, callback)
-
-            onDispose { }
+            val unregister = SharedImeInsetHost.register(view, listener)
+            onDispose { unregister() }
         }
     }
 

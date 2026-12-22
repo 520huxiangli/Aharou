@@ -27,7 +27,7 @@ import com.aharou.feature.agent.domain.tool.ToolOutputStore
 import com.aharou.feature.agent.domain.tool.ToolParameter
 import com.aharou.feature.agent.domain.tool.ToolResult
 import com.aharou.feature.agent.domain.tool.toTransportString
-import com.aharou.feature.agent.domain.workflow.GeneratedImagePersister
+import com.aharou.feature.agent.domain.prompt.TurnDynamicPrefix
 import com.aharou.feature.agent.domain.workflow.StatefulAgentWorkflow.Companion.hasSnapshotData
 import com.aharou.feature.agent.domain.workflow.StatefulAgentWorkflow.Companion.persistenceConfirmed
 import com.aharou.feature.agent.presentation.AgentAttachment
@@ -164,10 +164,9 @@ class StatefulAgentWorkflowTest {
         every { provider.completeStream(any(), any(), any(), any()) } returns chunks
         every { prompts.memoryMode(any()) } returns SessionMemoryMode.NORMAL
         every { prompts.build(any(), any()) } returns "system"
-        // 记忆清单改装在当轮 user 前缀里；默认不注入，让各用例断言的消息数组保持原样。
         every { prompts.requestMemory(any()) } returns null
+        every { prompts.turnDynamicPrefixBlock(any(), true) } returns null
         every { prompts.recordMemoryInjection(any(), any()) } returns Unit
-        // 卡死提示改为文件驱动后，workflow 首次用到时会 resolvePrompt；不打桩会抛 MockKException。
         every { prompts.resolvePrompt(any()) } returns "（测试）你在重复同一个动作"
         coEvery { metadata.resolve(any(), any(), any()) } returns ModelMetadata("model", contextTokens = 100_000, supportsVision = true)
         coEvery { compactor.compactIfNeeded(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } answers {
@@ -189,14 +188,20 @@ class StatefulAgentWorkflowTest {
     @Test
     fun compactionRecomputesEstimateAndRecordsOnlyFinalMemory() = runTest {
         prepare(flow {})
+        var mode = SessionMemoryMode.NORMAL
+        every { prompts.memoryMode("session") } answers { mode }
+        every { prompts.build(any(), false) } answers { mode.name }
+        every { prompts.turnDynamicPrefixBlock(any(), true) } returns TurnDynamicPrefix("rule-marker", "inbox-marker") { "log-marker" }
         val replacement = listOf(AgentMessage.UserMessage(content = "compacted"))
         val names = listOf("project:after")
         every { prompts.requestMemory(any()) } returnsMany listOf(
             SystemPromptProvider.RequestMemory("before", listOf("project:before")),
             SystemPromptProvider.RequestMemory("after", names)
         )
-        coEvery { compactor.compactIfNeeded(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns
+        coEvery { compactor.compactIfNeeded(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } answers {
+            mode = SessionMemoryMode.PROJECT_ONLY
             CompactionResult(replacement, true)
+        }
         val sent = slot<List<AgentMessage>>()
         val system = slot<String>()
         every { provider.completeStream(capture(system), capture(sent), any(), any(), any()) } returns
@@ -208,6 +213,9 @@ class StatefulAgentWorkflowTest {
         }
         val text = (sent.captured.single() as AgentMessage.UserMessage).content
         assertTrue(text.contains("after") && text.endsWith("compacted"))
+        assertEquals("PROJECT_ONLY", system.captured)
+        assertTrue("rule-marker" in text && "inbox-marker" in text && "log-marker" !in text)
+        verify(exactly = 1) { prompts.turnDynamicPrefixBlock(any(), true) }
         assertEquals(ContextTokenEstimator.estimate(system.captured, sent.captured, emptyList()), usage.first().inputTokens)
         verify(exactly = 1) { prompts.recordMemoryInjection(any(), names) }
         verify(exactly = 1) { prompts.recordMemoryInjection(any(), any()) }
@@ -543,19 +551,12 @@ class StatefulAgentWorkflowTest {
 
     private suspend fun verifyManualToolFiltering(parentId: String?, expectedNames: List<String>) {
         prepare(flow {})
-        val allTools = listOf("readFile", "task", "messageParent").map { toolName ->
-            mockk<AgentTool> {
-                every { name } returns toolName
-                every { deferredLoading } returns false
-            }.also { registry.register(toolName, it) }
-        }
+        val allTools = listOf("readFile", "task", "messageParent").map { name -> FakeEchoTool(name).also { registry.register(name, it) } }
         coEvery { sessions.getSessionById("session") } returns ChatSessionEntity("session", "Session", 0, 0,
             workspacePath = "/workspace", providerId = "provider", model = "model", parentId = parentId)
         coEvery { persistence.buildHistory("session", "__manual_compress__") } returns listOf(
             AgentMessage.UserMessage(content = "one"), AgentMessage.AssistantMessage(content = "two"),
             AgentMessage.UserMessage(content = "three"))
-        // ToolRegistry.getAvailableTools() 按名字排序返回（工具列表是前缀缓存最靠前的一段，顺序必须稳定），
-        // 所以这里不能按注册顺序断言。
         val expectedTools = allTools.filter { it.name in expectedNames }.sortedBy { it.name }
         coEvery { compactor.compactIfNeeded(any(), provider, "session", true, provider,
             "system", expectedTools, 0, false, any()) } answers { CompactionResult(firstArg(), true) }
@@ -568,14 +569,8 @@ class StatefulAgentWorkflowTest {
     fun manualCompactionRestoresDisabledSubagentDefinitionModeAndFilteredTools() = runTest {
         prepare(flow {})
         val definition = mockk<AgentDefinition>()
-        val readTool = mockk<AgentTool> {
-            every { name } returns "readFile"
-            every { deferredLoading } returns false
-        }
-        val taskTool = mockk<AgentTool> {
-            every { name } returns "task"
-            every { deferredLoading } returns false
-        }
+        val readTool = FakeEchoTool("readFile")
+        val taskTool = FakeEchoTool("task")
         registry.register("readFile", readTool)
         registry.register("task", taskTool)
         coEvery { sessions.getSessionById("session") } returns ChatSessionEntity("session", "Session", 0, 0,
@@ -881,12 +876,8 @@ class StatefulAgentWorkflowTest {
         val secondRoundMessages: List<AgentMessage>
     )
 
-    /**
-     * 真实工具实现（不用 mock）：token 估算会读 name / description / toJsonSchema()，
-     * mock 要逐项打桩，真实子类更接近生产路径且不会因为漏桩而抛 MockKException。
-     */
-    private class FakeEchoTool : AgentTool() {
-        override val name = "echo"
+    // 真实工具供注册、可用性检查和 token 估算共用。
+    private class FakeEchoTool(override val name: String = "echo") : AgentTool() {
         override val description = "测试用回声工具"
         override val parameters: Map<String, ToolParameter> = emptyMap()
         // 工具批是 async 并行执行的，普通 ArrayList 并发 add 会丢元素，让本文件的执行次数断言随机变成 1。
@@ -902,7 +893,12 @@ class StatefulAgentWorkflowTest {
     }
 
     @Test fun failoverCollectsOnlyReplacementReplyAndClosesBothProviders() = runTest {
-        prepare(flow { error("HTTP 401 from upstream") })
+        var mode = SessionMemoryMode.NORMAL
+        prepare(flow { mode = SessionMemoryMode.PROJECT_ONLY; error("HTTP 401 from upstream") })
+        every { prompts.memoryMode("session") } answers { mode }
+        every { prompts.build(any(), false) } answers { mode.name }
+        every { prompts.turnDynamicPrefixBlock(any(), true) } returns TurnDynamicPrefix("rule-marker", "inbox-marker") { "log-marker" }
+        val sent = slot<List<AgentMessage>>()
         val target = config.copy(id = "fallback", name = "Fallback")
         val fallback = mockk<AIProvider>(relaxed = true)
         coEvery { providers.getProviderById(target.id) } returns target
@@ -910,12 +906,15 @@ class StatefulAgentWorkflowTest {
         coEvery { workflow["createStandaloneProvider"](target, "session") } returns fallback
         every { fallback.providerId } returns target.id
         every { fallback.model } returns "model"
-        every { fallback.completeStream(any(), any(), any(), any(), any()) } returns flow { emit(AIStreamChunk.Final(AIResponse("replacement"))) }
+        every { fallback.completeStream("PROJECT_ONLY", capture(sent), any(), any(), any()) } returns flow { emit(AIStreamChunk.Final(AIResponse("replacement"))) }
         val replies = mutableListOf<String>()
         workflow.executeEvents("request", context, emptyList()).collect {
             if (it is AgentEvent.AssistantText) { replies.add(it.content); it.persisted?.complete(Unit) }
         }
         assertEquals(listOf("replacement"), replies)
+        val text = sent.captured.filterIsInstance<AgentMessage.UserMessage>().last().content
+        assertTrue("rule-marker" in text && "inbox-marker" in text && "log-marker" !in text)
+        verify(exactly = 1) { prompts.turnDynamicPrefixBlock(any(), true) }
         coVerify { provider.close(); fallback.close() }
     }
 

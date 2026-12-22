@@ -117,8 +117,16 @@ class SkillSettingsController @Inject constructor(
     private val _marketCategories = MutableStateFlow<Map<String, List<String>>>(emptyMap())
     val marketCategories: StateFlow<Map<String, List<String>>> = _marketCategories.asStateFlow()
 
+    /** 当前是否正在后台进行分类打标，供列表空分类提示准确判断（避免拿全局缓存大小对比当前源大小）。 */
+    private val _marketCategorizing = MutableStateFlow(false)
+    val marketCategorizing: StateFlow<Boolean> = _marketCategorizing.asStateFlow()
+
     /** 当前源的分类打标任务：换源时取消上一轮。 */
     private var marketCategoryJob: Job? = null
+
+    /** 当前正在安装/更新的市场技能 key（[MarketSkill.translationKey]），用于按钮 loading 与防连点。 */
+    private val _installingSkillKey = MutableStateFlow<String?>(null)
+    val installingSkillKey: StateFlow<String?> = _installingSkillKey.asStateFlow()
 
     private val _marketLoading = MutableStateFlow(false)
     val marketLoading: StateFlow<Boolean> = _marketLoading.asStateFlow()
@@ -243,14 +251,30 @@ class SkillSettingsController @Inject constructor(
         }
     }
 
-    /** 把归档的技能搬回原作用域；同名已存在时保持归档不动。 */
-    fun restoreArchived(skill: SkillRepository.ArchivedSkill) {
+    /** 把归档的技能搬回原作用域；同名已存在或目录不存在时失败，通过 [onResult] 在主线程回调。 */
+    fun restoreArchived(
+        skill: SkillRepository.ArchivedSkill,
+        onResult: (Boolean, Int?) -> Unit = { _, _ -> }
+    ) {
         scope.launch {
-            val restored = withContext(Dispatchers.IO) { skillRepository.restoreArchivedSkill(skill) }
-            if (restored) {
+            val result = withContext(Dispatchers.IO) {
+                val restored = skillRepository.restoreArchivedSkill(skill)
+                if (restored) {
+                    true to null
+                } else {
+                    val reason = if (skillRepository.hasSkillDirConflict(skill)) {
+                        R.string.skills_import_error_name_conflict
+                    } else {
+                        R.string.skills_editor_error_io
+                    }
+                    false to reason
+                }
+            }
+            if (result.first) {
                 refreshSkills()
                 refreshArchived()
             }
+            withContext(Dispatchers.Main) { onResult(result.first, result.second) }
         }
     }
 
@@ -276,6 +300,7 @@ class SkillSettingsController @Inject constructor(
                     if (done.isNotEmpty() && root != null) skillMarketRepository.forgetInstalls(root, done)
                 }
                 refreshSkills()
+                refreshArchived()
             } finally {
                 _deleting.value = null
             }
@@ -493,17 +518,47 @@ class SkillSettingsController @Inject constructor(
 
     /**
      * 关键词搜索：地址框填了仓库地址就在那个仓库里筛，没填就在当前选中的源里筛。
+     * 传空关键词时自动退回当前源完整列表。
      */
     @Synchronized
     fun searchMarket(query: String, address: String) {
         val q = query.trim()
-        if (q.isBlank()) return
         val addr = address.trim()
+        if (q.isBlank()) {
+            if (_marketSearching.value) {
+                lastMarketQuery = ""
+                _marketSearching.value = false
+                _marketAlert.value = null
+                val source = if (_marketSourceId.value == ADHOC_MARKET_ID) marketAdhocSkills else marketSourceSkills
+                publishMarket(source)
+            }
+            return
+        }
         when {
             addr.isNotEmpty() -> searchMarketInRepo(addr, q)
             _marketSourceId.value == ADHOC_MARKET_ID ->
                 marketAdhocInput.takeIf { it.isNotBlank() }?.let { searchMarketInRepo(it, q) }
             else -> searchMarketInSource(q)
+        }
+    }
+
+    /** 在线检索：调用已配置的检索型源（如 skills.sh）做全网关键词搜索。 */
+    @Synchronized
+    fun searchMarketOnline(query: String) {
+        val q = query.trim()
+        if (q.length < 2) return
+        val searchSourceId = skillMarketRepository.defaultSearchSourceId() ?: return
+        startMarketLoad(clear = true, adhoc = false) { request ->
+            val listing = skillMarketRepository.searchSkills(searchSourceId, q)
+            publishIfCurrent(request) {
+                marketSourceSkills = listing.skills
+                lastMarketQuery = ""
+                _marketSearching.value = true
+                publishMarket(listing.skills)
+                translateMarket(listing.skills)
+                if (listing.failed) _marketAlert.value = MarketAlert.LoadFailed
+                else if (listing.skills.isEmpty()) _marketAlert.value = MarketAlert.NoMatchInRepo
+            }
         }
     }
 
@@ -672,6 +727,7 @@ class SkillSettingsController @Inject constructor(
         marketLoadJob?.cancel()
         marketTranslateJob?.cancel()
         marketCategoryJob?.cancel()
+        _marketCategorizing.value = false
         closeMarketDetail()
         _marketLoading.value = false
     }
@@ -750,13 +806,24 @@ class SkillSettingsController @Inject constructor(
     private fun categorizeMarket(skills: List<MarketSkill>) {
         val request = marketRequest ?: return
         marketCategoryJob?.cancel()
-        if (skills.isEmpty()) return
+        if (skills.isEmpty()) {
+            _marketCategorizing.value = false
+            return
+        }
+        _marketCategorizing.value = true
         marketCategoryJob = scope.launch {
-            val cached = skillCategoryTagger.cached()
-            publishIfCurrent(request) { _marketCategories.value = cached }
-            if (skills.all { it.translationKey() in cached }) return@launch
-            skillCategoryTagger.categorize(skills) { batch ->
-                publishIfCurrent(request) { _marketCategories.value = _marketCategories.value + batch }
+            val job = coroutineContext[Job]
+            try {
+                val cached = skillCategoryTagger.cached()
+                publishIfCurrent(request) { _marketCategories.value = cached }
+                if (skills.all { it.translationKey() in cached }) return@launch
+                skillCategoryTagger.categorize(skills) { batch ->
+                    publishIfCurrent(request) { _marketCategories.value = _marketCategories.value + batch }
+                }
+            } finally {
+                publishIfCurrent(request) {
+                    if (marketCategoryJob === job) _marketCategorizing.value = false
+                }
             }
         }
     }
@@ -812,34 +879,75 @@ class SkillSettingsController @Inject constructor(
             val detail = runCatching { skillMarketRepository.loadDetail(selected) }.getOrNull()
             publishIfCurrent(request) {
                 if (marketDetailJob === job) {
-                    _marketDetail.value = _marketDetail.value?.copy(loading = false, detail = detail)
+                    val enriched = detail?.enrichedSkill
+                    if (enriched != null && enriched != selected) {
+                        applyEnrichedSkill(selected, enriched)
+                    }
+                    val currentUi = toMarketUi(enriched ?: selected)
+                    _marketDetail.value = _marketDetail.value?.copy(ui = currentUi, loading = false, detail = detail)
                 }
             }
+        }
+    }
+
+    /** 详情读到 SKILL.md 后同步回填内存里的列表条目，缓解 MAX_ENRICH 之后缺描述/缺版本更新检测。 */
+    private fun applyEnrichedSkill(original: MarketSkill, enriched: MarketSkill) {
+        fun replace(list: List<MarketSkill>): List<MarketSkill> = list.map { item ->
+            if (item.sourceId == original.sourceId && item.host == original.host &&
+                item.repo == original.repo && item.branch == original.branch &&
+                item.dir == original.dir && item.isDirectory == original.isDirectory &&
+                item.archivePath == original.archivePath
+            ) enriched else item
+        }
+        marketSourceSkills = replace(marketSourceSkills)
+        if (_marketSourceId.value == ADHOC_MARKET_ID) {
+            marketAdhocSkills = replace(marketAdhocSkills)
+        }
+        _marketSkills.value = _marketSkills.value.map { ui ->
+            val item = ui.skill
+            if (item.sourceId == original.sourceId && item.host == original.host &&
+                item.repo == original.repo && item.branch == original.branch &&
+                item.dir == original.dir && item.isDirectory == original.isDirectory &&
+                item.archivePath == original.archivePath
+            ) toMarketUi(enriched) else ui
         }
     }
 
     /** 从市场安装（已存在则覆盖更新）一个技能到指定作用域，完成后刷新市场与本地列表。 */
     @Synchronized
     fun installFromMarket(skill: MarketSkill, skillScope: SkillScope) {
-        if (_importState.value is SkillImportState.Running || marketRequest == null) return
+        if (_importState.value is SkillImportState.Running || _installingSkillKey.value != null || marketRequest == null) return
         val selected = currentListingSkill(skill) ?: _marketDetail.value?.ui?.skill?.takeIf { it == skill } ?: return
-        val location = marketLocation
-        if (location == null || location.root(skillScope) != skillMarketRepository.installLocation()?.root(skillScope)) {
+        val location = marketLocation ?: skillMarketRepository.installLocation()?.also { marketLocation = it }
+        if (location == null) {
             _importState.value = SkillImportState.Done(SkillImportReport(emptyList(), fatal = SkillImportError.IO_FAILED))
             return
         }
+        if (skillScope == SkillScope.PROJECT && !location.hasProjectAccess) {
+            _importState.value = SkillImportState.Done(SkillImportReport(emptyList(), fatal = SkillImportError.NO_WORKSPACE))
+            return
+        }
+        if (location.root(skillScope) != skillMarketRepository.installLocation()?.root(skillScope)) {
+            _importState.value = SkillImportState.Done(SkillImportReport(emptyList(), fatal = SkillImportError.IO_FAILED))
+            return
+        }
+        _installingSkillKey.value = selected.translationKey()
         _importState.value = SkillImportState.Running
         scope.launch(Dispatchers.IO) {
-            val report = try {
-                skillMarketRepository.install(selected, skillScope, location)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                FileLogger.w(TAG, "市场技能安装失败", e)
-                SkillImportReport(emptyList(), fatal = SkillImportError.IO_FAILED)
+            try {
+                val report = try {
+                    skillMarketRepository.install(selected, skillScope, location)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    FileLogger.w(TAG, "市场技能安装失败", e)
+                    SkillImportReport(emptyList(), fatal = SkillImportError.IO_FAILED)
+                }
+                finishSkillImport(report)
+                if (report.imported.isNotEmpty()) refreshMarketInstalls(location, skillScope)
+            } finally {
+                _installingSkillKey.value = null
             }
-            finishSkillImport(report)
-            if (report.imported.isNotEmpty()) refreshMarketInstalls(location, skillScope)
         }
     }
 

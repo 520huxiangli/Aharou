@@ -310,6 +310,7 @@ fun CharSequence.hasVisibleContent(): Boolean {
 @Immutable
 data class RunningToolOutput(val messageId: String, val text: String, val toolName: String = "", val toolArgs: String = "")
 
+@Immutable
 data class QueuedRequest(
     val id: String,
     val request: String,
@@ -338,6 +339,7 @@ internal const val REASONING_CONTENT_TYPE = "reasoning"
  *
  * [endMessageId] 是轮末助手消息 id，据此查本轮耗时（口径与耗时计算函数一致）。
  */
+@Immutable
 internal data class TurnHeaderState(
     val key: String,
     val endMessageId: String?,

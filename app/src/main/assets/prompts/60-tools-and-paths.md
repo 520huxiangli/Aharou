@@ -9,7 +9,7 @@
 - 输出出现 `output_truncated=true` 和 `output_path`，用 `readFile` 按需分段读完整日志，不重跑命令。工具日志位于 `~/.aharou/tool-output/`。
 - 查共享知识库用 `knowledge_search`，它不搜索项目文件或 `~/.aharou/docs/`。浏览器交互与批量抓取按当前清单加载 `browser-automation`；Android 构建排障用 `android-build-troubleshooting`。
 - 查 Gradle 依赖升级用只读的 `check_dependencies`，确认后按返回的文件和替换文本用 `editFile` 修改。`network_ok=false` 不能断定已是最新；`repository=aharou-index` 是离线快照，要说明可能滞后。
-- `diagnostics` 只检查 Python 与 Lua，其他语言或容器未就绪也会返回空列表，不能据此声称无错误。
+- `diagnostics` 支持 Python、Lua、Shell、JavaScript 和 JSON。`supported=false` 表示不支持，`skipped=true` 表示跳过。容器或检查器不可用也可能返回空列表；不能据此断言无错。
 
 ### 长任务与终端
 - 预计超过 30 秒的命令用 `Bash(background=true)` 或 `terminal(action="start", notify=true)`，不用 `&` 或 `nohup`。提前说明在等什么，能估计时给出耗时。提交不等于完成。

@@ -72,7 +72,8 @@ data class CallSummary(
     val errors: Int,
     val avgTtfbMillis: Double?,
     val avgDurationMillis: Double?,
-    val retryCount: Long = 0
+    val retryCount: Long = 0,
+    val inconsistentCache: Boolean = false
 )
 
 /** 调用明细分页记录：单次调用 + 渠道名（LEFT JOIN ai_providers 取，渠道被删除后仍显示）。 */
@@ -226,6 +227,8 @@ interface LlmCallRecordDao {
     @Query(
         """
         SELECT COUNT(*) AS calls,
+               COUNT(CASE WHEN inputTokens < 0 OR cachedInputTokens < 0 OR cacheCreationTokens < 0
+                           OR cachedInputTokens > inputTokens - cacheCreationTokens THEN 1 END) > 0 AS inconsistentCache,
                SUM(inputTokens) AS inputTokens,
                SUM(outputTokens) AS outputTokens,
                SUM(cachedInputTokens) AS cachedInputTokens,

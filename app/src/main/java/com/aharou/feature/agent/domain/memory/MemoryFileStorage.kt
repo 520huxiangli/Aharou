@@ -128,7 +128,13 @@ internal object MemoryFileStorage {
             if (MemorySource.archiveExistingFile(root, file.nameWithoutExtension) == null) return@synchronized false
         }
         val payload = MemoryParser.format(
-            name, description, content, first.type, group.flatMap { it.keywords }.distinct(), first.expiresAt
+            name,
+            description,
+            content,
+            first.type,
+            group.flatMap { it.keywords }.distinct(),
+            first.expiresAt,
+            avoid = group.any { it.avoid }
         )
         if (!write(target, payload)) return@synchronized false
         var deleted = true
@@ -137,6 +143,64 @@ internal object MemoryFileStorage {
         }
         deleted
     }
+
+    private val syncMarker = Regex("\\s*\\[待确认 \\d{4}-\\d{2}-\\d{2}，与(?:本机|远端)版本冲突\\]\\s*$")
+
+    private fun remoteArchive(file: File) =
+        File(File(file.parentFile, MemorySource.ARCHIVE_DIR), "remote-${file.name}")
+
+    private fun File.isLinkedArchive() =
+        Files.isSymbolicLink(parentFile!!.toPath()) || Files.isSymbolicLink(toPath())
+
+    fun readRemoteConflict(local: Memory): Memory? {
+        val file = local.file ?: return null
+        if (!isLocalSideConflict(local)) return null
+        val archive = remoteArchive(file)
+        if (archive.isLinkedArchive()) return null
+        val remote = MemoryParser.parse(archive, local.scope) ?: return null
+        return remote.copy(description = remote.description.replace(syncMarker, ""))
+    }
+
+    fun resolveRemoteConflict(local: Memory, preview: Memory?, useRemote: Boolean): MemoryWriteResult =
+        synchronized(lock) {
+            val file = local.file ?: return@synchronized MemoryWriteResult.Failure("SAVE_FAILED", "记忆文件不可用")
+            val root = file.parentFile ?: return@synchronized MemoryWriteResult.Failure("SAVE_FAILED", "记忆目录不可用")
+            val archive = remoteArchive(file)
+            if (isSoulFile(file) || Files.isSymbolicLink(file.toPath()) || archive.isLinkedArchive() ||
+                MemorySource.resolveMemoryFile(root, file.nameWithoutExtension) != file
+            ) return@synchronized MemoryWriteResult.Failure("PROTECTED_FILE", "记忆路径不可用")
+
+            val current = MemoryParser.parse(file, local.scope)
+            if (current == null || current.version != local.version || current.name != local.name || !isLocalSideConflict(current)) {
+                return@synchronized MemoryWriteResult.VersionConflict(
+                    local.name, current?.version.orEmpty(), current?.content.orEmpty(), missing = current == null
+                )
+            }
+            // 选本机也会解除待确认；预览时没有归档、点击时刚出现，同样需要重新核对。
+            val remote = readRemoteConflict(current)
+            val stale = if (preview == null) {
+                useRemote || archive.exists()
+            } else {
+                remote == null || preview.file != archive || preview.scope != local.scope || preview.version != remote.version
+            }
+            if (stale) {
+                return@synchronized MemoryWriteResult.VersionConflict(
+                    archive.name, remote?.version.orEmpty(), remote?.content.orEmpty(), missing = remote == null
+                )
+            }
+            val chosen = if (useRemote) requireNotNull(remote) else current.copy(
+                description = current.description.replace(syncMarker, "")
+            )
+            if (current.type == MemoryType.DIGEST && chosen.type != MemoryType.DIGEST) {
+                return@synchronized MemoryWriteResult.Failure("DIGEST_PROTECTED", "上下文压缩摘要不能改成其它类型")
+            }
+            // 选边是整条替换；普通保存的 null 表示沿用本机值，不能拿它表达远端没有过期时间。
+            val payload = MemoryParser.format(
+                current.name, chosen.description, chosen.content,
+                chosen.type, chosen.keywords, chosen.expiresAt, pending = false, avoid = chosen.avoid
+            )
+            commit(file, payload, archiveCurrent = true)
+        }
 
     fun save(
         root: File,
@@ -200,17 +264,22 @@ internal object MemoryFileStorage {
                 type ?: existing?.type,
                 keywords ?: existing?.keywords,
                 expiresAt ?: existing?.expiresAt,
-                pending ?: existing?.pending ?: false
+                pending ?: existing?.pending ?: false,
+                avoid = existing?.avoid ?: false
             )
             if (currentText == payload) return@synchronized MemoryWriteResult.Success
-            if (currentText != null && MemorySource.archiveExistingFile(root, name) == null) {
-                return@synchronized MemoryWriteResult.Failure("SAVE_ARCHIVE_FAILED", "归档旧版记忆失败，原文未修改")
-            }
-            if (write(file, payload)) MemoryWriteResult.Success
-            else MemoryWriteResult.Failure("SAVE_WRITE_FAILED", "写入记忆文件失败，原文未修改")
+            commit(file, payload, archiveCurrent = currentText != null)
         } catch (e: Exception) {
             FileLogger.w("MemoryFileStorage", "保存记忆失败: $name", e)
             MemoryWriteResult.Failure("SAVE_FAILED", "保存记忆失败: ${e.message}")
         }
+    }
+
+    private fun commit(file: File, payload: String, archiveCurrent: Boolean): MemoryWriteResult {
+        if (archiveCurrent && MemorySource.archiveExistingFile(file.parentFile!!, file.nameWithoutExtension) == null) {
+            return MemoryWriteResult.Failure("SAVE_ARCHIVE_FAILED", "归档旧版记忆失败，原文未修改")
+        }
+        return if (write(file, payload)) MemoryWriteResult.Success
+        else MemoryWriteResult.Failure("SAVE_WRITE_FAILED", "写入记忆文件失败，原文未修改")
     }
 }

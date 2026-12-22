@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
@@ -22,9 +23,14 @@ private val FILE_TITLE_HORIZONTAL_PADDING = 12.dp
 /** 文件读写统一按 UTF-8，小栏右侧展示用。 */
 private const val FILE_ENCODING = "UTF-8"
 
-/** 导航栏下方的文件名小栏：左侧文件名（未保存时名前加星号），右侧行:列与文件编码。 */
+/** 导航栏下方的文件名小栏：左侧文件名（未保存时名前加星号），右侧行:列与文件编码。
+ * 光标位置通过 [cursorPosition] 传入 State 对象并只在这里读取，避免每次敲键/移光标重组整个 CodeEditorScreen。 */
 @Composable
-internal fun EditorFileTitleBar(fileName: String, dirty: Boolean, line: Int, column: Int) {
+internal fun EditorFileTitleBar(
+    fileName: String,
+    dirty: Boolean,
+    cursorPosition: State<Pair<Int, Int>>
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -49,13 +55,7 @@ internal fun EditorFileTitleBar(fileName: String, dirty: Boolean, line: Int, col
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
-        Text(
-            text = "$line:$column",
-            style = MaterialTheme.typography.labelMedium,
-            fontFamily = FontFamily.Monospace,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(start = Spacing.sm)
-        )
+        CursorPositionLabel(cursorPosition = cursorPosition)
         Text(
             text = FILE_ENCODING,
             style = MaterialTheme.typography.labelMedium,
@@ -63,4 +63,16 @@ internal fun EditorFileTitleBar(fileName: String, dirty: Boolean, line: Int, col
             modifier = Modifier.padding(start = Spacing.md)
         )
     }
+}
+
+@Composable
+private fun CursorPositionLabel(cursorPosition: State<Pair<Int, Int>>) {
+    val (line, column) = cursorPosition.value
+    Text(
+        text = "$line:$column",
+        style = MaterialTheme.typography.labelMedium,
+        fontFamily = FontFamily.Monospace,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = Spacing.sm)
+    )
 }

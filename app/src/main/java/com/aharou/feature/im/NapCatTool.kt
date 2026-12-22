@@ -40,6 +40,7 @@ class NapCatTool @Inject constructor(
     @param:ApplicationContext private val context: Context,
 ) : AgentTool() {
     override val name = "napcat"
+    override val deferredLoading: Boolean = true
     override val description = "管理个人 QQ NapCat：状态、安装更新、启停、登录入口、刷新二维码、退出登录与脱敏日志，只读查询群列表、群成员与好友，以及在该独立 Debian 环境里执行命令改配置。登录密码及验证码只能在设置页 WebUI 中填写，不接受密码或登录凭据参数。"
     override val parameters = mapOf(
         "action" to ToolParameter("action", ParameterType.STRING, "操作", enum = ACTIONS),

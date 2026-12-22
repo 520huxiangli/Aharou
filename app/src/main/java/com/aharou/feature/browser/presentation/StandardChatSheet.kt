@@ -18,6 +18,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -30,7 +31,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aharou.R
 import com.aharou.core.ui.AdaptiveModalBottomSheet
-import com.aharou.core.ui.ChatColors
 
 /**
  * Standardized half-screen modal sheet used by every popup launched from the
@@ -64,7 +64,7 @@ fun StandardChatSheet(
     AdaptiveModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = ChatColors.background,
+        containerColor = MaterialTheme.colorScheme.surface,
         dragHandle = { CompactDragHandle() },
     ) {
         Column(
@@ -77,7 +77,7 @@ fun StandardChatSheet(
                 onDismiss = onDismiss,
                 leadingAction = leadingAction,
             )
-            HorizontalDivider(thickness = 0.5.dp, color = ChatColors.separator)
+            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
             Box(modifier = Modifier.fillMaxSize()) {
                 content()
             }
@@ -103,7 +103,7 @@ private fun CompactDragHandle() {
                 .width(32.dp)
                 .height(4.dp)
                 .background(
-                    color = ChatColors.secondaryText.copy(alpha = 0.4f),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
                     shape = RoundedCornerShape(2.dp),
                 ),
         )
@@ -137,14 +137,14 @@ fun StandardChatSheetHeader(
             text = title,
             fontSize = 16.sp,
             fontWeight = FontWeight.SemiBold,
-            color = ChatColors.primaryText,
+            color = MaterialTheme.colorScheme.onSurface,
         )
         Spacer(modifier = Modifier.weight(1f))
         IconButton(onClick = onDismiss) {
             Icon(
                 imageVector = Icons.Default.Close,
                 contentDescription = stringResource(R.string.standard_sheet_close),
-                tint = ChatColors.secondaryText,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }

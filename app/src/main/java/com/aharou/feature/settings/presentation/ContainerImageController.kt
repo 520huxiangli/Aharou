@@ -73,6 +73,10 @@ class ContainerImageController @Inject constructor(
     private val _download = MutableStateFlow<ContainerImageDownloadUiState>(ContainerImageDownloadUiState.Idle)
     val download: StateFlow<ContainerImageDownloadUiState> = _download.asStateFlow()
 
+    /** 当前下载实时速率（字节/秒），随 150ms 节流回调刷新，空闲/结束时归零。 */
+    private val _downloadSpeedBytesPerSec = MutableStateFlow(0L)
+    val downloadSpeedBytesPerSec: StateFlow<Long> = _downloadSpeedBytesPerSec.asStateFlow()
+
     /**
      * 删除被拒时的占用方容器名（null = 没有提示）。
      * 镜像一旦被导入为容器，rootfs 就是那个容器的根目录，删了文件容器就永久报「布局缺失」。
@@ -90,27 +94,34 @@ class ContainerImageController @Inject constructor(
     fun ensureStarted() {
         if (started) return
         started = true
-        _imageCatalog.value = catalog.load()
-        // 启动时的远端刷新是异步的：上面的 load() 可能先读到旧缓存并定格，
-        // 刷新成功后需要跟随更新，否则列表一直显示旧内容（含空初值，故忽略空表）。
+        // 避免冷启动在主线程读盘并解析 JSON：统一切到 Dispatchers.IO 加载目录与源列表。
+        scope.launch(Dispatchers.IO) {
+            catalog.load()
+        }
+        // 订阅目录完整快照（sources + images）：冷启动异步 load() 与远端刷新完成后同步更新列表与下载源。
         scope.launch {
-            catalog.images.collect { list ->
-                if (list.isNotEmpty()) _imageCatalog.value = list
+            catalog.catalogData.collect { data ->
+                if (data.images.isNotEmpty()) _imageCatalog.value = data.images
+                val ids = data.sources.keys.toList()
+                if (ids.isNotEmpty()) {
+                    _sourceOptions.value = ids
+                    if (_selectedSource.value !in ids) {
+                        _selectedSource.value = ids.firstOrNull { it == "aharou" }
+                            ?: ids.firstOrNull { it == "official" }
+                            ?: ids.first()
+                    }
+                }
             }
         }
-        _sourceOptions.value = catalog.sourceIds
-        _selectedSource.value = catalog.sourceIds.firstOrNull { it == "aharou" }
-            ?: catalog.sourceIds.firstOrNull { it == "official" }
-            ?: catalog.sourceIds.firstOrNull() ?: "aharou"
         // 已下载/已安装记录跨重启保留
         scope.launch {
             containerSettings.downloadedImagesFlow.collect { records ->
                 _downloaded.value = records.associateBy { it.entryId }
             }
         }
-        // 当前源下不可用的镜像集合（源切换后自动更新）
+        // 当前源下不可用的镜像集合（源切换或目录刷新后自动更新）
         scope.launch {
-            combine(_imageCatalog, _selectedSource) { entries, sourceId ->
+            combine(_imageCatalog, _selectedSource, _sourceOptions) { entries, sourceId, _ ->
                 entries.filter {
                     try {
                         catalog.urlFor(it, sourceId, ContainerImageCatalog.CURRENT_ABI) == null
@@ -129,10 +140,7 @@ class ContainerImageController @Inject constructor(
         _deleteBlocked.value = null
     }
 
-    /**
-     * 清掉下载目录里的半成品：进程被杀时下到一半的文件不在已下载记录里，用户在界面上看不到也删不掉，
-     * 会一直占着几百 MB。只删本类命名的镜像及对应的隐藏临时文件，同目录还有手动导入的镜像副本。
-     */
+    /** 启动时只清理无引用的成品和旧随机临时文件；稳定的 .part 仍可在重启后续传。 */
     private fun sweepOrphanDownloads() {
         scope.launch(Dispatchers.IO) {
             runCatching {
@@ -198,7 +206,8 @@ class ContainerImageController @Inject constructor(
             url.endsWith(".tgz") -> "tgz"
             else -> "tar.gz"
         }
-        val fileName = "download_${entry.id}_${entry.version}_${System.currentTimeMillis()}.$suffix"
+        val safeVersion = entry.version.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val fileName = "download_${entry.id}_${safeVersion}_src-${sourceId}.$suffix"
         downloadJob = scope.launch {
             if (!sweepLock.withLock { activeDownloads.add(fileName) }) return@launch
             _download.value =
@@ -206,9 +215,10 @@ class ContainerImageController @Inject constructor(
             try {
                 val expectedSha256 = entry.sha256For(ContainerImageCatalog.CURRENT_ABI, sourceId)
                     .takeIf { sourceId in CHECKSUM_SOURCES || sourceId in entry.preinstalledPaths }
-                val uri = downloader.download(url, fileName, expectedSha256) { read, total ->
+                val uri = downloader.downloadWithSpeed(url, fileName, expectedSha256) { read, total, speed ->
+                    _downloadSpeedBytesPerSec.value = speed
                     _download.value = ContainerImageDownloadUiState.Downloading(
-                        entry.id, entry.name, entry.version, sourceId, read, total
+                        entry.id, entry.name, entry.version, sourceId, read, total, speed
                     )
                 }
                 // 下载完成即持久化记录，安装与否都保留，跨重启可见。版本一并记下：目录版本会随上游刷新，
@@ -227,12 +237,13 @@ class ContainerImageController @Inject constructor(
                     e.message ?: context.getString(R.string.container_download_failed, "")
                 )
             } finally {
+                _downloadSpeedBytesPerSec.value = 0L
                 withContext(NonCancellable) { sweepLock.withLock { activeDownloads.remove(fileName) } }
             }
         }
     }
 
-    /** 取消正在进行的下载（半成品文件由下载器清理）。 */
+    /** 取消正在进行的下载，保留可续传的部分文件。 */
     fun cancelDownload() {
         downloadJob?.cancel()
         downloadJob = null
@@ -335,9 +346,12 @@ class ContainerImageController @Inject constructor(
     }
 }
 
-private const val IMAGE_NAME = """download_.+_.+_[0-9]+\.(?:tar\.gz|tar\.xz|tgz)"""
-private val imageDownloadName = Regex(IMAGE_NAME)
-private val partialImageName = Regex("""\.($IMAGE_NAME)\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.part""")
+private const val LEGACY_IMAGE_NAME = """download_.+_.+_[0-9]+\.(?:tar\.gz|tar\.xz|tgz)"""
+private const val STABLE_IMAGE_NAME = """download_.+_.+_(?:[0-9]+|src-[A-Za-z0-9-]+)\.(?:tar\.gz|tar\.xz|tgz)"""
+private val imageDownloadName = Regex(STABLE_IMAGE_NAME)
+private val legacyPartialImageName = Regex(
+    """\.($LEGACY_IMAGE_NAME)\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.part"""
+)
 
 internal data class ImageSweepResult(val deleted: Int, val bytes: Long)
 
@@ -352,7 +366,7 @@ internal fun sweepImageDownloads(
     for (file in dir.listFiles().orEmpty()) {
         val name = file.name
         val target = if (imageDownloadName.matches(name)) name else {
-            partialImageName.matchEntire(name)?.groupValues?.get(1) ?: continue
+            legacyPartialImageName.matchEntire(name)?.groupValues?.get(1) ?: continue
         }
         if (target in activeDownloads || file.absolutePath in keep || !file.isFile) continue
         val size = file.length()

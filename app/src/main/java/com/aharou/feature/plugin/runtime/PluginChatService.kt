@@ -607,7 +607,7 @@ class PluginChatService @Inject constructor(
         put("isCompactionMarker", message.isCompactionMarker)
         put("inputTokens", message.inputTokens)
         put("outputTokens", message.outputTokens)
-        put("cachedInputTokens", message.cachedInputTokens)
+        put("cachedInputTokens", message.cachedInputTokens.coerceAtLeast(0))
         message.reasoning?.takeIf { it.isNotBlank() }?.let { reasoning ->
             val capped = capText(reasoning, MAX_REASONING_CHARS)
             put("reasoning", capped)

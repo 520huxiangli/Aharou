@@ -661,7 +661,6 @@ class LinuxContainerEngine @Inject constructor(
     }
 
     suspend fun ensureInstalledFor(profile: ContainerProfile) {
-        ensureTawcrootProbed(profile)
         val startedAt = System.currentTimeMillis()
         FileLogger.i(
             TAG,
@@ -673,6 +672,7 @@ class LinuxContainerEngine @Inject constructor(
         if (containerInstaller.isInstalledFor(profile)) {
             // 旧 rootfs（如已导入的 Ubuntu 26.04）不会重新解压，这里兜底巡检修复已知兼容性问题
             containerInstaller.repairRootfsCompatibility(containerInstaller.rootfsDirFor(profile))
+            ensureTawcrootProbed(profile)
             _initProgress.value = ContainerInitState.Ready
             refreshContainerHome(profile)
             detectAndCacheOsIfNeeded(profile)
@@ -701,6 +701,7 @@ class LinuxContainerEngine @Inject constructor(
         // 等待完成；若调用方（终端页）被取消，join 抛 CancellationException，但后台 job 继续执行。
         job.join()
         if (containerInstaller.isInstalledFor(profile)) {
+            ensureTawcrootProbed(profile)
             _initProgress.value = ContainerInitState.Ready
             refreshContainerHome(profile)
             detectAndCacheOsIfNeeded(profile)

@@ -660,6 +660,7 @@ class BrowserUseManager(
     }
 
     private suspend fun attachSnapshot(result: BrowserActionResult): BrowserActionResult {
+        if (!BrowserUiSession.isAttached) return result
         return try {
             delay(300) // Let page settle
             val bitmap = captureWebViewBitmap() ?: return result
@@ -985,14 +986,11 @@ class BrowserUseManager(
         }
     }
 
-    private fun saveBitmapToFile(bitmap: Bitmap, prefix: String, quality: Int = SCREENSHOT_QUALITY): File {
-        val filename = "${prefix}_${System.currentTimeMillis()}.jpg"
-        val file = File(screenshotsDir, filename)
-        file.outputStream().use { out ->
-            bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
-        }
+    private suspend fun saveBitmapToFile(bitmap: Bitmap, prefix: String, quality: Int = SCREENSHOT_QUALITY): File = withContext(Dispatchers.IO) {
+        val file = File(screenshotsDir, "${prefix}_${System.currentTimeMillis()}.jpg")
+        file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, quality, it) }
         BrowserScreenshotCleaner.onScreenshotWritten(screenshotsDir)
-        return file
+        file
     }
 
     // -- Click --

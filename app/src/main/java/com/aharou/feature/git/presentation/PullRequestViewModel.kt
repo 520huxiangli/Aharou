@@ -10,6 +10,7 @@ import com.aharou.feature.git.data.GitHubApiClient
 import com.aharou.feature.git.data.GitHubTokenStore
 import com.aharou.feature.git.data.PrApiException
 import com.aharou.feature.git.data.PrErrorKind
+import com.aharou.feature.git.domain.GitOperationTarget
 import com.aharou.feature.git.domain.GitRepository
 import com.aharou.feature.git.domain.pr.CiStatus
 import com.aharou.feature.git.domain.pr.GitHubRepo
@@ -18,6 +19,7 @@ import com.aharou.feature.git.domain.pr.parseGitHubRemote
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -65,43 +67,83 @@ class PullRequestViewModel @Inject constructor(
 
     /** 缓存本次解析出的令牌，避免每次刷新都读凭据。 */
     private var cachedToken: String? = null
+    /** 当前绑定的仓库目标；切仓时引用变化，用于取消旧任务并丢弃过期回包。 */
+    private var boundTarget: GitOperationTarget? = null
+    private var refreshJob: Job? = null
 
-    /** 重新拉取 PR 与 CI。branch 由 Git 页传入（当前分支），null 时退化为按 HEAD 提交关联查询。 */
-    fun refresh(branch: String?) {
-        if (_state.value.loading) return
-        viewModelScope.launch {
+    /** 绑定当前展示的仓库目标；目标变化（含切仓/退回非仓库/未就绪）时立即取消旧任务并清空旧 PR 状态。 */
+    fun bindTarget(target: GitOperationTarget?) {
+        if (boundTarget === target) return
+        boundTarget = target
+        refreshJob?.cancel()
+        refreshJob = null
+        cachedToken = null
+        _state.value = PullRequestUiState()
+    }
+
+    /** 重新拉取 PR 与 CI。绑定 [target] 避免切仓串卡，[branch] 为 null 时退化为按 HEAD 提交关联查询。 */
+    fun refresh(target: GitOperationTarget?, branch: String?) {
+        if (target == null) {
+            bindTarget(null)
+            return
+        }
+        val targetChanged = boundTarget !== target
+        if (targetChanged) {
+            bindTarget(target)
+        } else if (_state.value.loading && _state.value.branch == branch?.takeIf { it.isNotBlank() && it != "HEAD" }) {
+            return
+        } else {
+            refreshJob?.cancel()
+        }
+        refreshJob = viewModelScope.launch(target) {
+            fun stillBound() = boundTarget === target
             val repoUrl = runCatching { repository.getRepoUrl() }.getOrDefault("")
+            if (!stillBound()) return@launch
             val repo = parseGitHubRemote(repoUrl)
             if (repo == null) {
-                _state.update { it.copy(visible = false, loading = false, pullRequest = null, error = null, repo = null) }
+                _state.update {
+                    if (stillBound()) PullRequestUiState() else it
+                }
                 return@launch
             }
             val branchName = branch?.takeIf { it.isNotBlank() && it != "HEAD" }
-            _state.update { it.copy(visible = true, loading = true, repo = repo, branch = branchName, error = null, needsToken = false) }
-            cachedToken = resolveToken(repo)
-            val hasToken = !cachedToken.isNullOrBlank()
+            _state.update {
+                if (stillBound()) it.copy(visible = true, loading = true, repo = repo, branch = branchName, error = null, needsToken = false)
+                else it
+            }
+            val token = resolveToken(repo)
+            if (!stillBound()) return@launch
+            cachedToken = token
+            val hasToken = !token.isNullOrBlank()
             try {
-                val pr = findPullRequest(repo, branchName, cachedToken)
+                val pr = findPullRequest(repo, branchName, token)
+                if (!stillBound()) return@launch
                 val withChecks = if (pr != null && pr.headSha.isNotBlank()) {
-                    pr.copy(checks = client.checks(repo, pr.headSha, cachedToken))
+                    pr.copy(checks = client.checks(repo, pr.headSha, token))
                 } else {
                     pr
                 }
-                _state.update { it.copy(loading = false, pullRequest = withChecks, error = null, needsToken = false) }
+                if (!stillBound()) return@launch
+                _state.update {
+                    if (stillBound()) it.copy(loading = false, pullRequest = withChecks, error = null, needsToken = false)
+                    else it
+                }
             } catch (e: PrApiException) {
+                if (!stillBound()) return@launch
                 FileLogger.w(TAG, "获取 PR/CI 失败：${e.kind}", e)
                 _state.update {
-                    it.copy(
+                    if (stillBound()) it.copy(
                         loading = false,
                         error = e.kind,
                         rateLimitResetEpochSec = e.rateLimitResetEpochSec,
                         needsToken = !hasToken && e.kind != PrErrorKind.NETWORK
-                    )
+                    ) else it
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
+                if (!stillBound()) return@launch
                 FileLogger.e(TAG, "获取 PR/CI 异常", e)
-                _state.update { it.copy(loading = false, error = PrErrorKind.UNKNOWN) }
+                _state.update { if (stillBound()) it.copy(loading = false, error = PrErrorKind.UNKNOWN) else it }
             }
         }
     }
@@ -131,7 +173,7 @@ class PullRequestViewModel @Inject constructor(
         tokenStore.save(repo.host, trimmed)
         cachedToken = trimmed.takeIf { it.isNotEmpty() }
         _state.update { it.copy(tokenDialogVisible = false, needsToken = false) }
-        if (trimmed.isNotEmpty()) refresh(_state.value.branch)
+        if (trimmed.isNotEmpty()) refresh(boundTarget, _state.value.branch)
     }
 
     /**

@@ -6,6 +6,7 @@ import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.aharou.core.util.FileLogger
 import com.aharou.feature.settings.data.repository.KeepaliveSettingsRepository
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
@@ -35,7 +36,13 @@ class KeepaliveWorker(
         ).keepaliveSettingsRepository()
         if (!keepaliveSettings.isEnabled()) return Result.success()
         if (!TerminalKeepaliveService.isRunning(applicationContext)) {
-            TerminalKeepaliveService.enablePersistent(applicationContext)
+            // 后台拉起内部走 ContextCompat.startForegroundService 并捕获 Android 12+ 限制异常，
+            // 外层再做一次兜底，避免 Worker 被未知异常判失败并触发无效重试风暴。
+            runCatching {
+                TerminalKeepaliveService.enablePersistent(applicationContext)
+            }.onFailure {
+                FileLogger.i("KeepaliveWorker", "deferred keepalive restart in background: ${it.javaClass.simpleName}")
+            }
         }
         return Result.success()
     }

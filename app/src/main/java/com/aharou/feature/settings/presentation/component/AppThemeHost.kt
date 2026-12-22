@@ -10,6 +10,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aharou.core.theme.AIEditorTheme
 import com.aharou.core.theme.AppThemePreset
 import com.aharou.core.theme.SkinBrightness
+import com.aharou.core.ui.DarkChatPalette
+import com.aharou.core.ui.LightChatPalette
+import com.aharou.core.ui.LocalChatPalette
 import com.aharou.feature.agent.data.repository.ChatAppearance
 import com.aharou.feature.agent.data.repository.ChatAppearanceRepository
 import com.aharou.feature.agent.presentation.component.LocalChatAppearance
@@ -70,7 +73,10 @@ fun rememberAppAppearance(themeSettings: ThemeSettingsRepository): AppAppearance
 /** 按外观决议包裹全局主题，并把聊天气泡外观下发给消息区。 */
 @Composable
 fun AppThemeHost(appearance: AppAppearance, content: @Composable () -> Unit) {
-    CompositionLocalProvider(LocalChatAppearance provides appearance.chatAppearance) {
+    CompositionLocalProvider(
+        LocalChatAppearance provides appearance.chatAppearance,
+        LocalChatPalette provides if (appearance.darkTheme) DarkChatPalette else LightChatPalette
+    ) {
         AIEditorTheme(
             darkTheme = appearance.darkTheme,
             preset = appearance.preset,

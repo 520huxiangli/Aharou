@@ -239,8 +239,10 @@ internal fun AgentUIMessage.isSubAgentDispatchCard(): Boolean =
 private fun JsonObject.stringOrNull(key: String): String? =
     (this[key] as? JsonPrimitive)?.contentOrNull
 
+private val WHITESPACE_REGEX = Regex("\\s+")
+
 private fun String.toSingleLine(): String? =
-    replace(Regex("\\s+"), " ").trim().takeIf { it.isNotBlank() }
+    replace(WHITESPACE_REGEX, " ").trim().takeIf { it.isNotBlank() }
 
 /** 从被截断的参数串里捞 `action`；捞不到返回 null（此时按 create 处理，与工具缺省一致）。 */
 private fun literalAction(raw: String): String? =

@@ -58,6 +58,7 @@ import com.aharou.feature.agent.data.local.dao.ModelCallStats
 import com.aharou.feature.agent.data.local.dao.ProviderCallStats
 import com.aharou.feature.agent.data.local.dao.RecentCallRecord
 import com.aharou.feature.agent.data.local.entity.LlmCallRecordEntity
+import com.aharou.feature.agent.domain.provider.cacheHitRatePercent
 import com.aharou.feature.agent.presentation.component.formatTokenCount
 import com.aharou.feature.settings.presentation.TokenStatsPeriod
 import com.aharou.feature.settings.presentation.TokenStatsUiState
@@ -81,7 +82,6 @@ import compose.icons.feathericons.X
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.math.min
 
 private val INPUT_COLOR = TokenStatsPalette.Input
 private val OUTPUT_COLOR = TokenStatsPalette.Output
@@ -975,19 +975,15 @@ private fun formatCache(context: android.content.Context, cachedRead: Long, cach
 private fun formatCallTime(epochMillis: Long): String =
     SimpleDateFormat("yyyy/M/d HH:mm", Locale.getDefault()).format(Date(epochMillis))
 
-/** 单次调用缓存命中率：缓存输入 / 总输入（inputTokens 含缓存命中部分，各 provider 适配器已统一该口径）。 */
-private fun formatRecordCacheHitRate(call: LlmCallRecordEntity): String {
-    if (call.inputTokens <= 0) return "-"
-    val rate = min(call.cachedInputTokens * 100.0 / call.inputTokens, 100.0)
-    return String.format(Locale.getDefault(), "%.1f%%", rate)
-}
+private fun formatRecordCacheHitRate(call: LlmCallRecordEntity): String =
+    formatHitRate(call.inputTokens.toLong(), call.cachedInputTokens.toLong(), call.cacheCreationTokens.toLong())
 
-/** 概览缓存命中率：缓存输入 / 总输入（与单次调用同口径）；clamp 到 100% 兜住个别服务端上报的异常值。 */
-private fun formatCacheHitRate(s: CallSummary): String {
-    if (s.inputTokens <= 0) return "-"
-    val rate = min(s.cachedInputTokens * 100.0 / s.inputTokens, 100.0)
-    return String.format(Locale.getDefault(), "%.1f%%", rate)
-}
+/** 先汇总命中数和完整输入，不能对单次命中率直接取平均。 */
+private fun formatCacheHitRate(s: CallSummary): String =
+    if (s.inconsistentCache) "-" else formatHitRate(s.inputTokens, s.cachedInputTokens, s.cacheCreationTokens)
+
+private fun formatHitRate(input: Long, cached: Long, created: Long): String =
+    cacheHitRatePercent(input, cached, created)?.let { String.format(Locale.getDefault(), "%.1f%%", it) } ?: "-"
 
 private fun formatDuration(ms: Double?): String {
     if (ms == null) return "-"

@@ -51,8 +51,13 @@ class GlobalMemorySource @Inject constructor(
     override fun archiveContent(
         name: String, description: String, content: String, type: MemoryType?,
         keywords: List<String>, expiresAt: Long?, pending: Boolean
+    ): Boolean = archiveContent(name, description, content, type, keywords, expiresAt, pending, avoid = false)
+
+    override fun archiveContent(
+        name: String, description: String, content: String, type: MemoryType?,
+        keywords: List<String>, expiresAt: Long?, pending: Boolean, avoid: Boolean
     ): Boolean = MemorySource.writeArchiveFile(
-        memoryRoot, name, description, content, "GlobalMemorySource", type, keywords, expiresAt, pending
+        memoryRoot, name, description, content, "GlobalMemorySource", type, keywords, expiresAt, pending, avoid
     ) != null
 
     override fun deleteMemory(name: String): Boolean = synchronized(MemoryFileStorage.lock) {

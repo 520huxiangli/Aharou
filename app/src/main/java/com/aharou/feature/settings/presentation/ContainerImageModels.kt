@@ -16,6 +16,7 @@ sealed interface ContainerImageDownloadUiState {
         val sourceId: String,
         val bytesRead: Long,
         val totalBytes: Long,
+        val bytesPerSec: Long = 0L,
     ) : ContainerImageDownloadUiState
 
     data class Done(

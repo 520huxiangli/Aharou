@@ -1,5 +1,9 @@
 package com.aharou.feature.terminal.presentation.component
 
+import com.termux.view.TerminalView
+import io.mockk.mockk
+import io.mockk.verify
+import io.mockk.verifyOrder
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -37,5 +41,24 @@ class TerminalChromeLayoutTest {
     @Test
     fun remainingJustBelowThreshold_collapsesChrome() {
         assertTrue(shouldCollapseTerminalChrome(screenHeightDp = 599, imeHeightDp = 280f))
+    }
+}
+
+class TerminalSearchJumpTest {
+    @Test
+    fun historySearch_redrawsWithoutResettingScrollback() {
+        val view = mockk<TerminalView>(relaxUnitFun = true)
+        SearchMatch(49, 100, "hit").showIn(view, visibleRows = 20, historyRows = 80)
+        SearchMatch(0, 100, "hit").showIn(view, visibleRows = 20, historyRows = 80)
+        SearchMatch(99, 100, "hit").showIn(view, visibleRows = 20, historyRows = 80)
+        verifyOrder {
+            view.topRow = -40
+            view.invalidate()
+            view.topRow = -80
+            view.invalidate()
+            view.topRow = 0
+            view.invalidate()
+        }
+        verify(exactly = 0) { view.onScreenUpdated() }
     }
 }

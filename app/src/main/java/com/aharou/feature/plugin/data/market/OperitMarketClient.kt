@@ -13,7 +13,10 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
@@ -23,8 +26,11 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 
 /**
  * Operit 插件市场的数据入口。
@@ -144,14 +150,16 @@ class OperitMarketClient @Inject constructor(
             val bytes = if (fresh) {
                 runCatching { cache.readBytes() }.getOrNull()
             } else null
+            var usedStaleCache = false
             val payload = bytes ?: try {
-                getBytes(OPERIT2_INDEX_URL, MAX_PAGE_BYTES).also { cache.writeBytes(it) }
+                getBytes(OPERIT2_INDEX_URL, MAX_PAGE_BYTES).also { writeCache(cache, it) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 val stale = runCatching { cache.readBytes() }.getOrNull()
                 if (stale != null) {
                     FileLogger.w(TAG, "Operit2 索引读取失败，使用本地缓存", e)
+                    usedStaleCache = true
                     stale
                 } else {
                     throw OperitMarketException("读取 Operit2 插件索引失败：${e.message}", e)
@@ -195,28 +203,33 @@ class OperitMarketClient @Inject constructor(
                     total = listings.size,
                     totalPages = 1,
                     generatedAt = root["generatedAt"]?.jsonPrimitive?.contentOrNull,
-                    fetchedAt = System.currentTimeMillis(),
-                    stale = fresh
+                    fetchedAt = if (bytes != null || usedStaleCache) cachedAt else System.currentTimeMillis(),
+                    stale = usedStaleCache
                 )
             )
         }
 
     /**
-     * 先直连；直连失败时用 gh-proxy 前缀重试一次（与 `RepoDataFetcher` 同一写法）。
-     * 校验不通过就丢弃整份数据，不写任何落盘文件，调用方拿不到半成品。
+     * 先走 CNB 镜像，再直连；直连失败时用 gh-proxy 前缀重试一次（与 `RepoDataFetcher` 同一写法）。
+     * 流式落盘并在写入同时计算 SHA-256，校验不通过或取消时立即删临时文件，调用方拿不到半成品。
      */
-    suspend fun download(asset: OperitMarketAsset): OperitMarketDownload = withContext(Dispatchers.IO) {
+    suspend fun download(
+        asset: OperitMarketAsset,
+        onProgress: (Float) -> Unit = {},
+        registerCall: (Call) -> Unit = {}
+    ): OperitMarketDownload = withContext(Dispatchers.IO) {
         val url = asset.url.trim()
         if (url.isEmpty()) throw OperitMarketNoAssetException()
         if (!url.startsWith("https://")) throw OperitMarketException("不安全的下载地址：$url")
+        val expectedSha256 = asset.sha256.trim().lowercase()
+        if (expectedSha256.isEmpty()) throw OperitMarketException("市场没有提供该文件的 SHA-256，无法校验")
 
         // 先走 CNB 镜像：同一份文件在 CNB 上通常一瞬间就好，拿不到或校验不过再回退 GitHub
         mirror.resolveUrl(asset.name)?.let { mirrorUrl ->
             try {
-                val mirrored = getBytes(mirrorUrl, MAX_PACKAGE_BYTES, downloadHttp)
-                verifyChecksum(mirrored, asset)
+                val file = streamToTempFile(mirrorUrl, expectedSha256, onProgress, registerCall)
                 FileLogger.i(TAG, "从 CNB 镜像下载: ${asset.name}")
-                return@withContext OperitMarketDownload(bytes = mirrored, assetName = asset.name)
+                return@withContext OperitMarketDownload(file = file, assetName = asset.name)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: OperitMarketTooLargeException) {
@@ -226,8 +239,8 @@ class OperitMarketClient @Inject constructor(
             }
         }
 
-        val bytes = try {
-            getBytes(url, MAX_PACKAGE_BYTES, downloadHttp)
+        val file = try {
+            streamToTempFile(url, expectedSha256, onProgress, registerCall)
         } catch (e: CancellationException) {
             throw e
         } catch (e: OperitMarketTooLargeException) {
@@ -235,18 +248,56 @@ class OperitMarketClient @Inject constructor(
         } catch (e: Exception) {
             if (!isGitHubHost(url)) throw e
             FileLogger.w(TAG, "GitHub 直连失败，改用 gh-proxy: $url", e)
-            getBytes(GITHUB_PROXY_PREFIX + url, MAX_PACKAGE_BYTES, downloadHttp)
+            streamToTempFile(GITHUB_PROXY_PREFIX + url, expectedSha256, onProgress, registerCall)
         }
-        verifyChecksum(bytes, asset)
-        OperitMarketDownload(bytes = bytes, assetName = asset.name)
+        OperitMarketDownload(file = file, assetName = asset.name)
     }
 
-    private fun verifyChecksum(bytes: ByteArray, asset: OperitMarketAsset) {
-        val expected = asset.sha256.trim().lowercase()
-        // Operit 在哈希不符时直接删文件报错；我们连内存里的字节都不再往外传
-        if (expected.isEmpty()) throw OperitMarketException("市场没有提供该文件的 SHA-256，无法校验")
-        val actual = sha256(bytes)
-        if (actual != expected) throw OperitMarketChecksumException(expected, actual)
+    private suspend fun streamToTempFile(
+        url: String,
+        expectedSha256: String,
+        onProgress: (Float) -> Unit,
+        registerCall: (Call) -> Unit
+    ): File {
+        val request = Request.Builder().url(url).header("User-Agent", USER_AGENT).build()
+        val call = downloadHttp.newCall(request)
+        registerCall(call)
+        val file = File(context.cacheDir, "operit-${System.currentTimeMillis()}-${url.hashCode().toUInt()}.tmp")
+        try {
+            call.await().use { response ->
+                if (response.code == 404) throw OperitMarketHttpNotFoundException(url)
+                if (!response.isSuccessful) throw IOException("HTTP ${response.code}: $url")
+                val body = response.body ?: throw IOException("空响应: $url")
+                val declared = body.contentLength()
+                if (declared > MAX_PACKAGE_BYTES) throw OperitMarketTooLargeException(MAX_PACKAGE_BYTES)
+                val digest = MessageDigest.getInstance("SHA-256")
+                var total = 0L
+                body.byteStream().use { input ->
+                    file.outputStream().buffered().use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            total += read
+                            if (total > MAX_PACKAGE_BYTES) throw OperitMarketTooLargeException(MAX_PACKAGE_BYTES)
+                            output.write(buffer, 0, read)
+                            digest.update(buffer, 0, read)
+                            if (declared > 0) {
+                                onProgress((total.toFloat() / declared).coerceIn(0f, 1f))
+                            }
+                        }
+                    }
+                }
+                val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                if (actual != expectedSha256) throw OperitMarketChecksumException(expectedSha256, actual)
+                onProgress(1f)
+            }
+            return file
+        } catch (e: Exception) {
+            file.delete()
+            if (call.isCanceled()) throw CancellationException("已取消下载")
+            throw e
+        }
     }
 
     private fun parseManifest(bytes: ByteArray): List<OperitMarketCategoryOption> {
@@ -352,7 +403,7 @@ class OperitMarketClient @Inject constructor(
      * [preferDirect] 用于用户主动刷新：先试着直连拿最新，失败再退回镜像的隔夜快照，
      * 不让刷新按钮变成「只能看昨天的数据」。
      */
-    private fun fetchMarketBytes(
+    private suspend fun fetchMarketBytes(
         path: String,
         maxBytes: Long,
         preferDirect: Boolean = false
@@ -378,9 +429,9 @@ class OperitMarketClient @Inject constructor(
         return getBytes("$BASE_URL/$path", maxBytes)
     }
 
-    private fun getBytes(url: String, maxBytes: Long, client: OkHttpClient = http): ByteArray {
+    private suspend fun getBytes(url: String, maxBytes: Long, client: OkHttpClient = http): ByteArray {
         val request = Request.Builder().url(url).header("User-Agent", USER_AGENT).build()
-        client.newCall(request).execute().use { response ->
+        client.newCall(request).await().use { response ->
             if (response.code == 404) throw OperitMarketHttpNotFoundException(url)
             if (!response.isSuccessful) throw IOException("HTTP ${response.code}: $url")
             val body = response.body ?: throw IOException("空响应: $url")
@@ -401,11 +452,22 @@ class OperitMarketClient @Inject constructor(
         }
     }
 
+    private suspend fun Call.await(): Response = suspendCancellableCoroutine { continuation ->
+        continuation.invokeOnCancellation { cancel() }
+        enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (continuation.isCancelled) return
+                continuation.resumeWithException(e)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                continuation.resume(response)
+            }
+        })
+    }
+
     private fun isGitHubHost(url: String): Boolean =
         runCatching { URI(url).host?.lowercase() == "github.com" }.getOrDefault(false)
-
-    private fun sha256(bytes: ByteArray): String =
-        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     private class OperitMarketHttpNotFoundException(url: String) : IOException("HTTP 404: $url")
 

@@ -26,12 +26,17 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.ByteArrayInputStream
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import okhttp3.Call
 
 enum class OperitMarketErrorCode {
     NETWORK,
@@ -70,7 +75,9 @@ data class OperitMarketUiState(
     val error: OperitMarketError? = null,
     val query: String = "",
     val installingId: String? = null,
+    val downloadProgress: Float? = null,
     val installError: OperitMarketError? = null,
+    val installedPluginIds: Set<String> = emptySet(),
     val preview: PluginStorePreview? = null,
     /** 当前浏览的是哪个来源；切换会清空列表重新加载。 */
     val source: OperitMarketSource = OperitMarketSource.OPERIT
@@ -101,6 +108,16 @@ class OperitMarketViewModel @Inject constructor(
 
     private var loadToken = 0
     private var started = false
+    private val installs = OperitInstall(_state)
+
+    init {
+        viewModelScope.launch {
+            manager.plugins.collect { installed ->
+                val ids = installed.mapTo(HashSet()) { it.id }
+                _state.update { it.copy(installedPluginIds = ids) }
+            }
+        }
+    }
 
     /** 首次切到 Operit 来源时才拉数据，避免用户从不打开这个标签也白下载一页。 */
     fun ensureLoaded() {
@@ -114,6 +131,7 @@ class OperitMarketViewModel @Inject constructor(
     fun setSource(source: OperitMarketSource) {
         if (_state.value.source == source) return
         loadToken++
+        val needCategories = source == OperitMarketSource.OPERIT && _state.value.categories.isEmpty()
         _state.update {
             it.copy(
                 source = source, items = emptyList(), filtered = emptyList(),
@@ -123,6 +141,7 @@ class OperitMarketViewModel @Inject constructor(
                 page = 0, hasMore = false, error = null, query = ""
             )
         }
+        if (needCategories) loadCategories(force = false)
         loadFirstPage(force = false)
     }
 
@@ -222,33 +241,41 @@ class OperitMarketViewModel @Inject constructor(
             }
             return
         }
-        _state.update { it.copy(installingId = item.id, installError = null) }
-        viewModelScope.launch(Dispatchers.IO) {
+        val job = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            val owner = coroutineContext.job
+            var downloadedFile: java.io.File? = null
             try {
-                val download = client.download(asset)
-                when (val outcome = OperitPluginImporter.prepare(download.assetName, download.bytes)) {
-                    is OperitImportOutcome.NotOperit -> fail(
-                        item.id,
+                val download = client.download(
+                    asset = asset,
+                    onProgress = { installs.progress(owner, it) },
+                    registerCall = { installs.register(owner, it) }
+                )
+                downloadedFile = download.file
+                if (!isActive) return@launch
+                val bytes = download.file.readBytes()
+                when (val outcome = OperitPluginImporter.prepare(download.assetName, bytes)) {
+                    is OperitImportOutcome.NotOperit -> installs.fail(
+                        owner,
                         OperitMarketError(
                             code = OperitMarketErrorCode.CONVERT_FAILED,
                             detail = download.assetName
                         )
                     )
-                    is OperitImportOutcome.Rejected -> fail(
-                        item.id,
+                    is OperitImportOutcome.Rejected -> installs.fail(
+                        owner,
                         OperitMarketError(
                             code = OperitMarketErrorCode.CONVERT_FAILED,
                             pluginErrors = outcome.errors
                         )
                     )
                     is OperitImportOutcome.Importable -> {
+                        if (!isActive) return@launch
                         val result = manager.preview(ByteArrayInputStream(outcome.zip))
                         when (result) {
                             is PluginPreviewResult.Ready -> {
                                 val label = context.getString(R.string.operit_market_source_operit)
-                                _state.update {
+                                installs.finish(owner) {
                                     it.copy(
-                                        installingId = null,
                                         preview = PluginStorePreview(
                                             preview = result.preview,
                                             origin = PluginInstallOrigin(
@@ -268,8 +295,8 @@ class OperitMarketViewModel @Inject constructor(
                                     )
                                 }
                             }
-                            is PluginPreviewResult.Failed -> fail(
-                                item.id,
+                            is PluginPreviewResult.Failed -> installs.fail(
+                                owner,
                                 OperitMarketError(
                                     code = OperitMarketErrorCode.PREVIEW_FAILED,
                                     pluginErrors = result.errors
@@ -281,11 +308,19 @@ class OperitMarketViewModel @Inject constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                FileLogger.w(TAG, "安装 Operit 市场条目失败: ${item.id}", e)
-                fail(item.id, mapError(e))
+                if (isActive) {
+                    FileLogger.w(TAG, "安装 Operit 市场条目失败: ${item.id}", e)
+                    installs.fail(owner, mapError(e))
+                }
+            } finally {
+                installs.finish(owner)
+                downloadedFile?.delete()
             }
         }
+        if (installs.begin(item.id, job)) job.start() else job.cancel()
     }
+
+    fun cancelInstall() = installs.cancel()
 
     private fun loadCategories(force: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -359,10 +394,6 @@ class OperitMarketViewModel @Inject constructor(
         }
     }
 
-    private fun fail(itemId: String, error: OperitMarketError) {
-        _state.update { it.copy(installingId = null, installError = error.copy(itemId = itemId)) }
-    }
-
     private fun mapError(e: Throwable): OperitMarketError = when (e) {
         is OperitMarketChecksumException -> OperitMarketError(
             code = OperitMarketErrorCode.CHECKSUM_MISMATCH,
@@ -391,4 +422,82 @@ class OperitMarketViewModel @Inject constructor(
         const val TAG = "OperitMarketViewModel"
         const val ORIGIN_SOURCE_ID = "operit.market"
     }
+}
+
+/**
+ * 判断 Operit 市场条目是否已安装：导入器生成的插件 ID 为 `operit.<slug>`，
+ * 优先按 `item.id` / `asset.name`（去扩展名）的归一化结果与已安装插件集合比对。
+ */
+internal fun OperitMarketListing.isInstalledIn(installedPluginIds: Set<String>): Boolean {
+    if (installedPluginIds.isEmpty()) return false
+    if (id in installedPluginIds || "operit.${operitSlug(id)}" in installedPluginIds) return true
+    val assetBase = asset?.name?.substringBeforeLast('.')?.takeIf { it.isNotBlank() } ?: return false
+    return "operit.${operitSlug(assetBase)}" in installedPluginIds
+}
+
+// 同一个插件可以取消后立即重试，身份检查必须与状态提交在同一临界区。
+internal class OperitInstall(private val state: MutableStateFlow<OperitMarketUiState>) {
+    private var active: Job? = null
+    private var call: Call? = null
+
+    @Synchronized
+    fun begin(itemId: String, owner: Job): Boolean {
+        if (active != null || owner.isCancelled) return false
+        active = owner
+        state.update { it.copy(installingId = itemId, downloadProgress = null, installError = null) }
+        return true
+    }
+
+    fun register(owner: Job, request: Call) {
+        synchronized(this) {
+            if (owner === active && owner.isActive) {
+                call = request
+                return
+            }
+        }
+        request.cancel()
+    }
+
+    @Synchronized
+    fun progress(owner: Job, value: Float) {
+        if (owner === active && owner.isActive) state.update { it.copy(downloadProgress = value) }
+    }
+
+    fun fail(owner: Job, error: OperitMarketError) = finish(owner) {
+        it.copy(installError = error.copy(itemId = it.installingId))
+    }
+
+    @Synchronized
+    fun finish(owner: Job, result: (OperitMarketUiState) -> OperitMarketUiState = { it }) {
+        if (owner !== active) return
+        active = null
+        call = null
+        state.update {
+            val updated = if (owner.isCancelled) it else result(it)
+            updated.copy(installingId = null, downloadProgress = null)
+        }
+    }
+
+    fun cancel() {
+        val (job, request) = synchronized(this) {
+            val owner = active ?: return
+            val request = call
+            finish(owner)
+            owner to request
+        }
+        job.cancel()
+        request?.cancel()
+    }
+}
+
+private fun operitSlug(raw: String): String {
+    val cleaned = buildString {
+        raw.lowercase().forEach { c ->
+            append(if (c in 'a'..'z' || c in '0'..'9') c else '-')
+        }
+    }
+    val collapsed = cleaned.split('-').filter { it.isNotEmpty() }.joinToString("-")
+    val trimmed = collapsed.take(31).trim('-')
+    if (trimmed.isEmpty()) return "package"
+    return if (trimmed.first() in 'a'..'z') trimmed else "p-$trimmed"
 }

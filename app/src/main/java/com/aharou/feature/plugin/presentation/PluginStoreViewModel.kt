@@ -23,6 +23,9 @@ import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -197,9 +200,13 @@ class PluginStoreViewModel @Inject constructor(
             }
             var firstError: PluginStoreError? = null
             var failureCount = 0
-            sources.forEach { source ->
-                val result = runCatching { client.fetchIndex(source, forceRefresh = force) }
-                if (token != loadToken) return@launch
+            val fetchedResults = coroutineScope {
+                sources.map { source ->
+                    async { source to runCatching { client.fetchIndex(source, forceRefresh = force) } }
+                }.awaitAll()
+            }
+            if (token != loadToken) return@launch
+            fetchedResults.forEach { (source, result) ->
                 result.onSuccess { snapshot ->
                     items += storeItems(source, snapshot.index.plugins)
                     if (!snapshot.stale) {
@@ -288,17 +295,32 @@ class PluginStoreViewModel @Inject constructor(
                     is PluginPreviewResult.Ready -> {
                         val preview = result.preview
                         val manifestVersion = preview.manifest.version.toString()
-                        if (preview.manifest.id != item.plugin.id ||
-                            preview.manifest.publisher != item.plugin.author ||
-                            preview.manifest.repository != item.plugin.repository ||
-                            asset.version != manifestVersion
-                        ) {
+                        val mismatches = buildList {
+                            if (preview.manifest.id != item.plugin.id) {
+                                add("id: ${preview.manifest.id} != ${item.plugin.id}")
+                            }
+                            if (preview.manifest.publisher != item.plugin.author) {
+                                add("publisher: ${preview.manifest.publisher} != ${item.plugin.author}")
+                            }
+                            if (normalizeRepositoryUrl(preview.manifest.repository) !=
+                                normalizeRepositoryUrl(item.plugin.repository)
+                            ) {
+                                add("repository: ${preview.manifest.repository} != ${item.plugin.repository}")
+                            }
+                            if (asset.version != manifestVersion) {
+                                add("version: $manifestVersion != ${asset.version}")
+                            }
+                        }
+                        if (mismatches.isNotEmpty()) {
+                            val detail = mismatches.joinToString("; ")
+                            FileLogger.w(TAG, "插件包清单与索引不一致(${item.plugin.id}): $detail")
                             manager.discard(preview.token)
                             _state.update {
                                 it.copy(
                                     installingKey = null,
                                     error = PluginStoreError(
                                         code = PluginStoreErrorCode.PREVIEW_FAILED,
+                                        detail = detail,
                                         pluginId = item.plugin.id
                                     )
                                 )
@@ -392,6 +414,14 @@ class PluginStoreViewModel @Inject constructor(
     fun consumePreview() {
         _state.update { it.copy(preview = null) }
     }
+
+    private fun normalizeRepositoryUrl(url: String?): String =
+        url.orEmpty()
+            .trim()
+            .trimEnd('/')
+            .removeSuffix(".git")
+            .trimEnd('/')
+            .lowercase()
 
     private fun isNewer(candidate: String?, installed: String?): Boolean {
         if (candidate == null || installed == null) return false

@@ -4,6 +4,7 @@ import android.content.Context
 import com.aharou.feature.agent.domain.knowledge.KnowledgeCatalog
 import com.aharou.feature.agent.domain.mcp.McpConfigRepository
 import com.aharou.feature.agent.domain.knowledge.KnowledgeSourceRepository
+import com.aharou.feature.agent.domain.skill.SkillConfigRepository
 import com.aharou.feature.agent.domain.skill.SkillRepository
 import com.aharou.feature.agent.domain.skill.market.SkillInstallRepository
 import com.aharou.feature.connectors.domain.ConnectorLibrary
@@ -22,6 +23,7 @@ import javax.inject.Singleton
 @Singleton
 class InstalledExtensionAggregator @Inject constructor(
     private val skillRepository: SkillRepository,
+    private val skillConfigRepository: SkillConfigRepository,
     private val skillInstalls: SkillInstallRepository,
     private val knowledgeCatalog: KnowledgeCatalog,
     private val knowledgeSources: KnowledgeSourceRepository,
@@ -73,9 +75,11 @@ class InstalledExtensionAggregator @Inject constructor(
     private suspend fun skillEntries(): List<ExtensionEntry> {
         // 版本与来源只有安装记录里有——技能文件本身不带这些，本地手写的技能就查不到记录
         val records = skillInstalls.all()
+        val disabled = skillConfigRepository.disabledNames()
         return skillRepository.listAllSkills().map { entry ->
             val name = entry.skill.name
-            val record = records[name.lowercase()]
+            val lowered = name.lowercase()
+            val record = records[lowered]
             ExtensionEntry(
                 id = "skill:$name",
                 kind = ExtensionKind.SKILL,
@@ -83,7 +87,8 @@ class InstalledExtensionAggregator @Inject constructor(
                 description = entry.skill.description,
                 version = record?.version.orEmpty(),
                 sourceLabel = record?.source.orEmpty(),
-                state = ExtensionState.INSTALLED,
+                // 与插件/MCP 口径一致：启用记为 RUNNING，在禁用名单里的记为 INSTALLED
+                state = if (lowered in disabled) ExtensionState.INSTALLED else ExtensionState.RUNNING,
                 detail = entry.scope.name,
             )
         }

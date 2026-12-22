@@ -58,7 +58,8 @@ class ToolPermissionPolicyEngine @Inject constructor(
         const val BROWSER_TOOL = "browser"
         private val BROWSER_READ_ONLY_ACTIONS = setOf(
             "screenshot", "get_text", "get_readable", "get_backbone", "get_page_info",
-            "find_elements", "list_tabs", "get_cookies", "fetch", "wait_for_dom_stable"
+            "find_elements", "list_tabs", "get_cookies", "fetch", "wait_for_dom_stable",
+            "console", "wait", "extract"
         )
         const val TERMINAL_SHELL_ACTION = "start"
         val NON_REMEMBERABLE_CAPABILITIES = setOf(
@@ -451,7 +452,7 @@ class ToolPermissionPolicyEngine @Inject constructor(
             return action != "read"
         }
         if (toolName == BROWSER_TOOL) {
-            val action = (args["action"] as? JsonPrimitive)?.content?.trim()
+            val action = (args["action"] as? JsonPrimitive)?.content?.trim()?.lowercase()
             return action !in BROWSER_READ_ONLY_ACTIONS
         }
         return false

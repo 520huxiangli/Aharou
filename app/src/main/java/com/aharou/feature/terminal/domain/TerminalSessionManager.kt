@@ -211,16 +211,9 @@ class TerminalSessionManager @Inject constructor(
         val id = nextId()
         val workspace = resolveWorkspace(workspacePath)
         val profile = ensureContainer(workspace)
-        // 用 `ec=$?` 捕获命令真实退出码后再 echo，否则 echo 本身恒为 0 会覆盖进程退出码，导致
-        // onFinished 回调里的 exitStatus 永远是 0、与屏幕上 echo 出来的码对不上。
-        // notify=true：echo 后 `exit $ec` 让 shell 以命令真实退出码结束 → proot 透传 → 回调 exitStatus
-        //   正确，且 shell 自然退出稳定触发 MSG_PROCESS_EXITED；否则脚本末尾是 echo，进程退出码被
-        //   污染成 0，而某些情况下进程不干净退出还会导致回调不触发。
-        // notify=false：echo 后 `exec ${shell}` 保活，标签可复用（dev server 退出后也能继续输入）；
-        //   此时进程不退出、不回调，退出码无意义，符合 dev server 场景设计。
-        val afterCommand = if (notify) "; exit \$ec" else "; exec ${containerEngine.defaultShellFor(profile)}"
+        val resumeShell = if (notify) null else containerEngine.defaultShellFor(profile)
         val shellCommand = "cd ~/workspace 2>/dev/null; export ENV=/etc/profile; " +
-            "$command; ec=\$?; echo \"[command exited: \$ec]\"$afterCommand"
+            terminalCommandScript(command, resumeShell)
         val (session, client) = buildSession(shellCommand, workspace, profile)
         addTab(
             TerminalTab(
@@ -257,7 +250,7 @@ class TerminalSessionManager @Inject constructor(
         val workspace = resolveWorkspace(null)
         val profile = ensureContainer(workspace)
         val shellCommand = "cd ~/workspace 2>/dev/null; export ENV=/etc/profile; " +
-            "$command; ec=\$?; echo \"[command exited: \$ec]\"; exit \$ec"
+            terminalCommandScript(command)
         val (session, client) = buildSession(shellCommand, workspace, profile)
         addTab(
             TerminalTab(

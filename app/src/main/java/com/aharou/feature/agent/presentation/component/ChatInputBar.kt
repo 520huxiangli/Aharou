@@ -71,7 +71,6 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -83,14 +82,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -240,26 +236,17 @@ internal fun ChatInputBar(
         else slashCommands.filter { "/${it.name}".startsWith(value) }
     } else emptyList()
 
-    // 文本是否已经超出输入框高度（超出后框内滚动，展开按钮才有意义）。
-    // 按换行符数硬编码阈值在长行自动折行时会判断错，这里按输入框的实际宽度实测文本高度。
-    val textMeasurer = rememberTextMeasurer()
+    // 文本是否超出输入框高度：复用 BasicTextField 自身排版回调 onTextLayout 的高度结果，
+    // 不再用 textMeasurer 每敲一字全量重排整份草稿。
     val inputDensity = LocalDensity.current
-    var inputFieldWidthPx by remember { mutableStateOf(0) }
+    val maxTextHeightPx = with(inputDensity) {
+        (INPUT_FIELD_MAX_HEIGHT - INPUT_FIELD_CONTENT_PADDING * 2).toPx()
+    }
+    var measuredTextHeightPx by remember { mutableStateOf(0) }
     val inputTextStyle = LocalTextStyle.current.merge(
         MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface)
     )
-    val inputOverflows = remember(value, inputFieldWidthPx, inputDensity, inputTextStyle) {
-        val horizontalPaddingPx = with(inputDensity) { INPUT_FIELD_CONTENT_PADDING.toPx() }
-        val contentWidthPx = inputFieldWidthPx - (horizontalPaddingPx * 2).toInt()
-        val maxTextHeightPx = with(inputDensity) {
-            (INPUT_FIELD_MAX_HEIGHT - INPUT_FIELD_CONTENT_PADDING * 2).toPx()
-        }
-        contentWidthPx > 0 && value.isNotEmpty() && textMeasurer.measure(
-            text = AnnotatedString(value),
-            style = inputTextStyle,
-            constraints = Constraints(maxWidth = contentWidthPx)
-        ).size.height > maxTextHeightPx
-    }
+    val inputOverflows = value.isNotEmpty() && measuredTextHeightPx > maxTextHeightPx
 
     Surface(
         color = Color.Transparent,
@@ -505,11 +492,14 @@ internal fun ChatInputBar(
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = INPUT_FIELD_MIN_HEIGHT, max = INPUT_FIELD_MAX_HEIGHT)
-                            .onSizeChanged { inputFieldWidthPx = it.width }
                             .verticalScroll(chatScrollState)
                             .padding(INPUT_FIELD_CONTENT_PADDING),
                         enabled = true,
                         textStyle = inputTextStyle,
+                        onTextLayout = { layoutResult ->
+                            val height = layoutResult.size.height
+                            if (measuredTextHeightPx != height) measuredTextHeightPx = height
+                        },
                         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                         keyboardOptions = if (enterToSend) {
                             KeyboardOptions(imeAction = ImeAction.Send)

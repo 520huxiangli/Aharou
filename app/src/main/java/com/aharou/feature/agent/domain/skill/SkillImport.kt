@@ -7,7 +7,7 @@ import java.util.zip.ZipInputStream
 
 /** 导入单个技能失败的原因。 */
 enum class SkillImportError {
-    /** 名称为空、过长或含不能做目录名的字符。 */
+    /** 名称不合法。 */
     INVALID_NAME,
 
     /** 同作用域已有同名技能。 */
@@ -24,6 +24,9 @@ enum class SkillImportError {
 
     /** 所选文件类型不支持（如把非 zip 当压缩包导入）。 */
     UNSUPPORTED_FILE,
+
+    /** 目标作用域为项目级，但当前未选择工作区。 */
+    NO_WORKSPACE,
 
     /** 写盘失败。 */
     IO_FAILED

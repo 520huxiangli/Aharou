@@ -10,7 +10,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /** 超过该体积跳过检查（读取 + 编译的开销对手机不值当）。 */
-private const val MAX_FILE_BYTES = 512 * 1024
+internal const val MAX_DIAGNOSTIC_FILE_BYTES = 512 * 1024
 
 /** 单次检查的命令超时。 */
 private const val TIMEOUT_MS = 10_000L
@@ -39,6 +39,10 @@ private val PY_ERROR_MESSAGE = Regex("""^([A-Za-z_]\w*Error)\s*:\s*(.+)$""")
  */
 private val PY_SORRY_LINE = Regex("""^Sorry:\s*([A-Za-z_]\w*Error)\s*:\s*(.+?)\s*\(([^()]*),\s*line\s+(\d+)\)$""")
 private val LUA_LOCATION = Regex(""":(\d+):\s*(.+)$""")
+private val SH_LINE = Regex("""line\s+(\d+):\s*(.+)$""", RegexOption.IGNORE_CASE)
+private val NODE_FILE_LINE = Regex("""^.+:(\d+)$""")
+private val NODE_ERROR_MSG = Regex("""^(SyntaxError|ReferenceError|TypeError):\s*(.+)$""")
+private val JSON_LINE_OFFSET = Regex("""(?:offset|position)\s+(\d+)""", RegexOption.IGNORE_CASE)
 
 /**
  * 语法检查执行器：按文件扩展名选检查命令 → 在容器里跑一次 → 解析输出成 [EditorDiagnostic] 列表。
@@ -56,6 +60,30 @@ class DiagnosticsRunner @Inject constructor(
     private val workspaceRepository: WorkspaceRepository,
 ) {
 
+    /** 该文件路径是否属于当前支持语法检查的扩展名（用于区分「无错误」和「不支持的语言」）。 */
+    fun isSupported(path: String): Boolean = checkerFor(path) != null || isJsonFile(path)
+
+    /** 对内存里的 JSON 文本做零依赖本地语法校验（不需要启动容器）。 */
+    fun checkJsonText(content: String): List<EditorDiagnostic> {
+        if (content.length > MAX_DIAGNOSTIC_FILE_BYTES) return emptyList()
+        if (content.isBlank()) {
+            return listOf(EditorDiagnostic.wholeLine(1, DiagnosticSeverity.ERROR, "JSON 内容为空"))
+        }
+        return try {
+            kotlinx.serialization.json.Json.parseToJsonElement(content)
+            emptyList()
+        } catch (e: Exception) {
+            val msg = (e.message ?: "JSON 语法错误").lineSequence().firstOrNull().orEmpty().take(MAX_MESSAGE_LENGTH)
+            val offset = JSON_LINE_OFFSET.find(msg)?.groupValues?.get(1)?.toIntOrNull()
+            val line = if (offset != null && offset >= 0) {
+                content.take(offset.coerceAtMost(content.length)).count { it == '\n' } + 1
+            } else {
+                1
+            }
+            listOf(EditorDiagnostic.wholeLine(line, DiagnosticSeverity.ERROR, msg.ifBlank { "JSON 语法错误" }))
+        }
+    }
+
     /**
      * 对 [path] 指向的磁盘文件跑一次检查。[contentLength] 为编辑器里的字符数，仅用于体积阈值判断。
      *
@@ -70,7 +98,24 @@ class DiagnosticsRunner @Inject constructor(
         contentLength: Int,
         projectPath: String? = null,
     ): List<EditorDiagnostic> {
-        if (contentLength > MAX_FILE_BYTES) return emptyList()
+        if (contentLength > MAX_DIAGNOSTIC_FILE_BYTES) return emptyList()
+        if (isJsonFile(path)) {
+            val expanded = pathHomeResolver.expandHome(path)
+            val localFile = java.io.File(expanded)
+            if (localFile.isFile && localFile.canRead()) {
+                return runCatching { checkJsonText(localFile.readText()) }.getOrDefault(emptyList())
+            }
+            val quoted = shellQuote(expanded)
+            return runCatching {
+                val res = commandEngine.runCommandSyncIfReady(
+                    command = "python3 -c 'import json,sys; json.load(open(sys.argv[1]))' $quoted",
+                    projectPath = projectPath ?: workspaceRepository.currentPath(),
+                    timeoutMs = TIMEOUT_MS,
+                ) ?: return emptyList()
+                if (res.exitCode == 0 || res.exitCode == COMMAND_NOT_FOUND) emptyList()
+                else parseJsonCli(res.output).take(MAX_DIAGNOSTICS)
+            }.getOrDefault(emptyList())
+        }
         val checker = checkerFor(path) ?: return emptyList()
         val quoted = shellQuote(pathHomeResolver.expandHome(path))
         return try {
@@ -114,6 +159,9 @@ class DiagnosticsRunner @Inject constructor(
         return Checker.entries.firstOrNull { ext in it.extensions }
     }
 
+    private fun isJsonFile(path: String): Boolean =
+        path.substringAfterLast('/').substringAfterLast('.', "").lowercase() == "json"
+
     private companion object {
         const val TAG = "EditorDiagnostics"
     }
@@ -131,6 +179,16 @@ private enum class Checker(val extensions: Set<String>, val binaryName: String) 
         override fun command(quotedFile: String): String = "luac -p $quotedFile"
 
         override fun parse(output: String): List<EditorDiagnostic> = parseLua(output)
+    },
+    SHELL(setOf("sh", "bash"), "sh") {
+        override fun command(quotedFile: String): String = "sh -n $quotedFile"
+
+        override fun parse(output: String): List<EditorDiagnostic> = parseShell(output)
+    },
+    JAVASCRIPT(setOf("js", "mjs", "cjs"), "node") {
+        override fun command(quotedFile: String): String = "node --check $quotedFile"
+
+        override fun parse(output: String): List<EditorDiagnostic> = parseNode(output)
     };
 
     abstract fun command(quotedFile: String): String
@@ -384,4 +442,56 @@ private fun localizeLuaMessage(message: String): String {
 private fun luaToken(raw: String): String {
     val inner = raw.trim().removeSurrounding("'")
     return if (inner == "<eof>") "「文件结尾」" else "「$inner」"
+}
+
+/** 解析 `sh -n` 输出，例如 `script.sh: line 4: syntax error: unexpected end of file`。 */
+private fun parseShell(output: String): List<EditorDiagnostic> {
+    val result = ArrayList<EditorDiagnostic>()
+    for (raw in output.lineSequence()) {
+        val line = raw.trim()
+        if (line.isEmpty()) continue
+        val m = SH_LINE.find(line) ?: LUA_LOCATION.find(line)
+        if (m != null) {
+            val lineNumber = m.groupValues[1].toIntOrNull() ?: continue
+            val msg = m.groupValues[2].trim().take(MAX_MESSAGE_LENGTH)
+            if (msg.isNotEmpty()) {
+                result += EditorDiagnostic.wholeLine(lineNumber, DiagnosticSeverity.ERROR, msg)
+            }
+        }
+    }
+    return result
+}
+
+/** 解析 `node --check` 输出：`file.js:5` + `SyntaxError: ...`。 */
+private fun parseNode(output: String): List<EditorDiagnostic> {
+    val result = ArrayList<EditorDiagnostic>()
+    var pendingLine = 0
+    for (raw in output.lineSequence()) {
+        val line = raw.trim()
+        if (line.isEmpty()) continue
+        if (pendingLine == 0) {
+            NODE_FILE_LINE.find(line)?.groupValues?.get(1)?.toIntOrNull()?.let {
+                pendingLine = it
+                continue
+            }
+        }
+        val err = NODE_ERROR_MSG.find(line)
+        if (err != null) {
+            result += EditorDiagnostic.wholeLine(
+                line = if (pendingLine > 0) pendingLine else 1,
+                severity = DiagnosticSeverity.ERROR,
+                message = "${err.groupValues[1]}: ${err.groupValues[2]}".take(MAX_MESSAGE_LENGTH),
+            )
+            pendingLine = 0
+        }
+    }
+    return result
+}
+
+/** 容器侧 JSON 校验兜底（如远程 SSH 文件）：解析 `JSONDecodeError: ...: line N column M`。 */
+private fun parseJsonCli(output: String): List<EditorDiagnostic> {
+    val match = Regex("""line\s+(\d+)""", RegexOption.IGNORE_CASE).find(output)
+    val line = match?.groupValues?.get(1)?.toIntOrNull() ?: 1
+    val msg = output.lineSequence().lastOrNull { it.isNotBlank() }?.trim()?.take(MAX_MESSAGE_LENGTH) ?: "JSON 语法错误"
+    return listOf(EditorDiagnostic.wholeLine(line, DiagnosticSeverity.ERROR, msg))
 }

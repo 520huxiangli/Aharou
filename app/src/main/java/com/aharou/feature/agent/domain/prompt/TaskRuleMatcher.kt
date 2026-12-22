@@ -46,22 +46,44 @@ internal object TaskRuleMatcher {
 
     const val LOADED_HEADER = "本轮已加载的规则无需重复调用 `loadRule`，其他规则仍可按需读取。"
 
-    fun render(rules: List<RuleEntry>, text: String): String? {
+    /** 静态规则清单（放进 system prompt，不随当轮用户输入变化，保住前缀缓存）。 */
+    fun renderIndexOnly(rules: List<RuleEntry>): String? {
+        val enabled = rules.filter { it.enabled }
+        if (enabled.isEmpty()) return null
+        return buildString {
+            append("按需规则 (rules)（名称: 何时使用）：")
+            for (rule in enabled) append("\n- ${rule.name}: ${rule.description.ifBlank { "（无摘要）" }}")
+            append("\n任务匹配时，先用 `loadRule` 取对应规则正文再遵循。")
+        }
+    }
+
+    /** 仅渲染当轮动态命中的规则正文（挂入当轮末尾 user 消息前缀，不污染 system 前缀缓存）。 */
+    fun renderMatchedBodies(rules: List<RuleEntry>, text: String): String? {
         val enabled = rules.filter { it.enabled }
         if (enabled.isEmpty()) return null
         val names = matches(text)
         val loaded = enabled.filter { !it.userDefined && it.name.lowercase() in names && it.content.isNotBlank() }
+        if (loaded.isEmpty()) return null
+        return buildString {
+            append(LOADED_HEADER)
+            for ((body, entries) in loaded.groupBy { it.content }) {
+                append("\n\n[规则: ").append(entries.joinToString(", ") { it.name }).append("]\n")
+                append(body).append("\n[/规则]")
+            }
+        }
+    }
+
+    fun render(rules: List<RuleEntry>, text: String): String? {
+        val enabled = rules.filter { it.enabled }
+        if (enabled.isEmpty()) return null
+        val matched = renderMatchedBodies(enabled, text)
         return buildString {
             append("按需规则 (rules)（名称: 何时使用）：")
             for (rule in enabled) append("\n- ${rule.name}: ${rule.description.ifBlank { "（无摘要）" }}")
-            if (loaded.isEmpty()) {
+            if (matched == null) {
                 append("\n任务匹配时，先用 `loadRule` 取对应规则正文再遵循。")
             } else {
-                append("\n\n").append(LOADED_HEADER)
-                for ((body, entries) in loaded.groupBy { it.content }) {
-                    append("\n\n[规则: ").append(entries.joinToString(", ") { it.name }).append("]\n")
-                    append(body).append("\n[/规则]")
-                }
+                append("\n\n").append(matched)
             }
         }
     }

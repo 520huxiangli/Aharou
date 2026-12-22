@@ -43,10 +43,18 @@ class GitDiffCalculator @Inject constructor(
     suspend fun commitFileDiff(repository: GitRepository, hash: String, path: String): DiffData =
         computeDiff(path, "${hash}^", hash, repository::showFileContent)
 
-    suspend fun worktreeDiff(repository: GitRepository, path: String): DiffData =
-        computeDiff(path, "HEAD", REF_WORKTREE) { ref, p ->
-            if (ref == REF_WORKTREE) repository.worktreeFileContent(p) else repository.showFileContent(ref, p)
+    suspend fun worktreeDiff(repository: GitRepository, path: String): DiffData {
+        // 与 git diff / revertWorktree 语义对齐：优先以暂存区（index）作为基线，仅无索引记录时回退 HEAD。
+        val hasIndex = repository.hasIndexEntry(path)
+        val oldRef = if (hasIndex) REF_INDEX else "HEAD"
+        return computeDiff(path, oldRef, REF_WORKTREE) { ref, p ->
+            when (ref) {
+                REF_WORKTREE -> repository.worktreeFileContent(p)
+                REF_INDEX -> repository.indexFileContent(p)
+                else -> repository.showFileContent(ref, p)
+            }
         }
+    }
 
     suspend fun stagedDiff(repository: GitRepository, path: String): DiffData =
         computeDiff(path, "HEAD", REF_INDEX) { ref, p ->

@@ -27,6 +27,7 @@ class MaiBotTool @Inject constructor(
     private val installer: Provider<MaiBotInstaller>,
 ) : AgentTool() {
     override val name = "maibot"
+    override val deferredLoading: Boolean = true
     override val description =
         "管理 MaiBot 拟人机器人常驻进程：status 查状态、start 启动、stop 停止、logs 看日志。" +
             "它跑在机器人环境里，通过 NapCat 的 OneBot 正向 WebSocket 收发 QQ 消息，模型与人格在 MaiBot 自己的配置里。"

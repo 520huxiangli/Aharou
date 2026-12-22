@@ -21,14 +21,12 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
-import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermissions
-import java.util.zip.GZIPInputStream
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -578,9 +576,10 @@ class ContainerInstaller @Inject constructor(
                 val uri = android.net.Uri.parse(src.uri)
                 val format = if (src.uri.endsWith(".xz") || src.uri.endsWith(".txz"))
                     CompressedFormat.XZ else CompressedFormat.GZIP
-                context.contentResolver.openInputStream(uri)?.use {
+                ContainerExtractHelper.ensureUsableSpace(dest, ContainerExtractHelper.estimateUriSizeBytes(context, uri))
+                ContainerExtractHelper.openCustomRootfsStream(context, uri, src.uri).use {
                     extractRootfsTo(dest, it, format, onProgress)
-                } ?: FileLogger.w(TAG, "打开导入的 rootfs uri 失败: ${src.uri}")
+                }
             }
             is RootfsSource.RemoteSsh -> { /* 无本地 rootfs，上面已提前 return */ }
         }
@@ -609,12 +608,13 @@ class ContainerInstaller @Inject constructor(
         if (settings.mirror == ContainerMirrorMode.CHINA) {
             // 首次解压动不了容器，只能由 App 侧按镜像实际发行版与架构测速；
             // 显式指定过镜像站的用户继续用其选择。
+            val distro = distroIdOf(rootfs)
             val host = settings.mirrorHost.ifBlank {
                 mirrorSpeedProbe?.fastest(
                     candidates = CHINA_MIRROR_HOSTS,
-                    distro = distroIdOf(rootfs),
-                    arch = ContainerSourceFiles.detectAptArch(rootfs).ifBlank { "arm64" },
-                    codename = codenameOf(rootfs)
+                    distro = distro,
+                    arch = ContainerSourceFiles.detectProbeArch(rootfs, distro),
+                    codename = if (distro == "alpine") ContainerSourceFiles.alpineBranchVersion(rootfs) else codenameOf(rootfs)
                 ).orEmpty()
             }
             if (host.isNotEmpty()) {
@@ -890,28 +890,9 @@ class ContainerInstaller @Inject constructor(
         format: CompressedFormat = CompressedFormat.GZIP,
         onProgress: (ContainerInitState) -> Unit = {}
     ): Int {
-        var processed = 0
-        val startedAt = System.currentTimeMillis()
-        val decompressed = when (format) {
-            CompressedFormat.GZIP -> GZIPInputStream(input)
-            CompressedFormat.XZ -> XZCompressorInputStream(input)
+        return ContainerExtractHelper.extractTarStream(destDir, input, format, onProgress) { d, tarIn, entry ->
+            extractEntry(d, tarIn, entry)
         }
-        decompressed.use { decompIn ->
-            TarArchiveInputStream(decompIn).use { tarIn ->
-                var entry: TarArchiveEntry? = tarIn.nextEntry
-                while (entry != null) {
-                    extractEntry(destDir, tarIn, entry)
-                    processed++
-                    onProgress(ContainerInitState.ExtractingRootfs(processed))
-                    entry = tarIn.nextEntry
-                }
-            }
-        }
-        FileLogger.i(
-            TAG,
-            "解压到 ${destDir.absolutePath} 完成：$processed 个条目，耗时 ${System.currentTimeMillis() - startedAt}ms"
-        )
-        return processed
     }
 
     private fun extractEntry(

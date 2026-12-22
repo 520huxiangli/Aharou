@@ -1,5 +1,6 @@
 package com.aharou.feature.settings.presentation.component
 
+import android.widget.Toast
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -15,6 +16,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -37,9 +39,10 @@ import java.util.Locale
 @Composable
 internal fun ArchivedSkillsRow(
     archived: List<SkillRepository.ArchivedSkill>,
-    onRestore: (SkillRepository.ArchivedSkill) -> Unit
+    onRestore: (SkillRepository.ArchivedSkill, (Boolean, Int?) -> Unit) -> Unit
 ) {
     if (archived.isEmpty()) return
+    val context = LocalContext.current
     var expanded by remember { mutableStateOf(false) }
 
     SettingsGroup {
@@ -77,8 +80,14 @@ internal fun ArchivedSkillsRow(
                         title = item.name,
                         subtitle = stringResource(R.string.skills_archived_row, formatArchivedAt(item.archivedAt)),
                         onClick = {
-                            onRestore(item)
-                            expanded = false
+                            onRestore(item) { ok, reasonRes ->
+                                if (ok) {
+                                    expanded = false
+                                } else {
+                                    val res = reasonRes ?: R.string.skills_editor_error_io
+                                    Toast.makeText(context, context.getString(res), Toast.LENGTH_LONG).show()
+                                }
+                            }
                         }
                     )
                 }

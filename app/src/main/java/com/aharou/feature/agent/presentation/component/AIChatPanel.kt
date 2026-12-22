@@ -113,7 +113,7 @@ import com.aharou.feature.onboarding.domain.OnboardingStep
 import com.aharou.feature.onboarding.presentation.onboardingTarget
 import com.aharou.feature.voice.presentation.ReadAloudViewModel
 import com.aharou.feature.voice.presentation.VoiceSpeaker
-import com.aharou.feature.settings.presentation.SettingsViewModel
+import com.aharou.feature.settings.presentation.ChatSettingsViewModel
 import com.aharou.feature.settings.domain.model.DashboardContext
 import com.aharou.feature.settings.domain.model.ProviderDashboardState
 import com.aharou.feature.settings.domain.model.modelMetadataKey
@@ -127,16 +127,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
-
-/**
- * 流式尾巴的三种状态，用于 [when] 分支分发。
- *
- * 早先用 [androidx.compose.animation.Crossfade] 做淡入，但 Crossfade 按 targetState
- * 缓存 content 子组合——流式期间 targetState 一直不变，文本增长时不会重新调用 content，
- * 导致 [StreamingBubble] 收不到后续文本、停在首句。故改用枚举 + 直接 [when] 分发。
- */
-private enum class TailKind { THINKING, STREAMING, QUEUED, COMPACTING, RETRYING, KEY_SWITCHED, NONE }
 
 /** 悬浮层（横幅/面板/输入框）与最后一条消息的间距。 */
 private val FLOATING_LAYER_GAP_DP = 8.dp
@@ -167,7 +159,7 @@ fun AIChatPanel(
     onNavigateToGit: () -> Unit = {},
     onNavigateToBrowser: () -> Unit = {},
     onNavigateToShared: () -> Unit = {},
-    settingsViewModel: SettingsViewModel? = null,
+    settingsViewModel: ChatSettingsViewModel? = null,
     onOpenDrawer: () -> Unit,
     showMenuButton: Boolean = true,
     /** 大屏右栏当前开的是终端 / Git 时，顶栏对应图标高亮。 */
@@ -187,24 +179,9 @@ fun AIChatPanel(
     val messagesState by viewModel.messagesState.collectAsStateWithLifecycle()
     val messages = messagesState.messages
 
-    // [Aharou] Aharou Computer：点工具行掀开"电脑"详情面板
-    val computerOpenTarget by ToolComputerSignal.target.collectAsStateWithLifecycle()
-    var computerSheetMessageId by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(computerOpenTarget) {
-        val target = computerOpenTarget ?: return@LaunchedEffect
-        computerSheetMessageId = target
-        ToolComputerSignal.consume()
-    }
-    val computerSheetTarget = computerSheetMessageId
-    if (computerSheetTarget != null) {
-        AharouComputerSheet(
-            messages = messages,
-            initialMessageId = computerSheetTarget,
-            browserPool = viewModel.browserTabPool,
-            vdCapture = { viewModel.captureVdFrame(it) },
-            onDismiss = { computerSheetMessageId = null },
-        )
-    }
+    ToolComputerSheetHost(viewModel, messages)
+    val runningTools = rememberRunningToolSummary(viewModel)
+    val runningToolIds = runningTools.messageIds
 
     // [Aharou] 配置通道：写入前的用户确认弹窗（120 秒窗口）
     val pendingConfigChange by com.aharou.core.config.confirm.ConfigConfirmationGate.pending
@@ -233,24 +210,10 @@ fun AIChatPanel(
     val sessionLastInputTokens = currentSession?.lastInputTokens ?: 0
     val contextUsages by viewModel.contextUsages.collectAsStateWithLifecycle()
     val messagesReady = messagesState.loaded && messagesState.sessionId == currentSessionId
-    val runningTool by viewModel.runningTool.collectAsStateWithLifecycle()
-    val isCompacting by viewModel.isCompacting.collectAsStateWithLifecycle()
-    val retryState by viewModel.retryState.collectAsStateWithLifecycle()
-    val requestQueueState by viewModel.requestQueueState.collectAsStateWithLifecycle()
-    val keySwitchState by viewModel.keySwitchState.collectAsStateWithLifecycle()
-    val streamingText by viewModel.streamingText.collectAsStateWithLifecycle()
-    val streamingReasoning by viewModel.streamingReasoning.collectAsStateWithLifecycle()
-    val reasoningTiming by viewModel.reasoningTiming.collectAsStateWithLifecycle()
     val preparingTool by viewModel.preparingTool.collectAsStateWithLifecycle()
-    val preparingToolProgress by viewModel.preparingToolProgress.collectAsStateWithLifecycle()
-    // 等待模型或工具执行时的状态文案：
-    // 1. 若当前有正在执行的工具（runningTool）或模型正在准备的工具（preparingTool，工具名先到参数还在流式），
-    //    直接说清在做什么（「正在读取文件」、「正在写入 342 行」等，见 toolStatusLabel）；
-    // 2. 否则（如等待模型首字吐出、纯思考间隙）兜底显示「正在思考」。
-    val activeToolName = runningTool.lastOrNull()?.toolName?.takeIf { it.isNotBlank() } ?: preparingTool
-    // 轮头说粗粒度，底部呈现细粒度（写到多少了）；两处挂同一句会在同一屏刷两次。
+    val activeToolName = runningTools.activeName ?: preparingTool
+    // 轮头说粗粒度，底部细粒度进度已下沉到 StreamingTailHost，避免流式期间拖累主面板全量重组。
     val turnLiveLabel = activeToolName?.let { stringResource(toolRunningLabelRes(it)) } ?: stringResource(R.string.chat_status_thinking)
-    val thinkingLabel = toolStatusLabel(activeToolName, preparingToolProgress)
     val pendingPermission by viewModel.pendingToolPermission.collectAsStateWithLifecycle()
     val pendingBatch by viewModel.pendingPermissionBatch.collectAsStateWithLifecycle()
     val pendingPermissionSessionTitle by viewModel.pendingToolPermissionSessionTitle.collectAsStateWithLifecycle()
@@ -289,16 +252,10 @@ fun AIChatPanel(
 
     // 朗读：气泡上的喇叭按钮读这一条；开了自动朗读时，每条回复落地就念
     val readAloudViewModel: ReadAloudViewModel = hiltViewModel()
+    StreamingReadAloudHost(viewModel, readAloudViewModel)
     val readingText by readAloudViewModel.currentText.collectAsStateWithLifecycle()
     // 对话模式：聊天页双方消息都以语音条呈现
     val voiceMode by readAloudViewModel.chatVoiceMode.collectAsStateWithLifecycle()
-    // 边回边念：流式文本每帧喂给播报队列（开关关着时 ViewModel 会直接丢）；
-    // 文本清空 = 本轮结束，收尾把最后没成句的尾巴也读掉。
-    LaunchedEffect(streamingText) {
-        val text = streamingText
-        if (!text.isNullOrBlank()) readAloudViewModel.feedStream(text)
-        else readAloudViewModel.finishStream()
-    }
     // 输入草稿只认 ViewModel 这一份：本地 remember 活不过切页，双份必然对不上。
     val inputText by viewModel.inputDraft.collectAsStateWithLifecycle()
     val fileMentionState by viewModel.fileMentionState.collectAsStateWithLifecycle()
@@ -390,8 +347,6 @@ fun AIChatPanel(
         val sid = currentSessionId ?: return@LaunchedEffect
         viewModel.reconcileTurnKeys(sid, messages)
     }
-    // 正在执行的工具 id 集合：只让集合内容参与 remember key，避免实时输出逐字刷新导致整表重建。
-    val runningToolIds by remember { derivedStateOf { runningTool.mapTo(HashSet()) { it.messageId } } }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val keyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
@@ -430,42 +385,21 @@ fun AIChatPanel(
         turnKeys = turnKeys,
         holdBackGroupKeys = toolFoldHoldBack.heldKeys,
     )
-    // 每轮任务的总耗时（用户发送 → 本轮 AI 收工）与 token 合计，都只挂在轮末助手气泡下方
-    val taskDurations = remember(messages, isBusy) {
-        computeTaskDurations(messages, lastTurnFinished = !isBusy)
+    // 每轮任务的总耗时、token 合计与操作行归属合并在单次计算里完成，减少对 messages 的重复遍历。
+    val turnMetadata = remember(messages, isBusy) {
+        computeTurnMessageMetadata(messages, lastTurnFinished = !isBusy)
     }
-    val turnUsages = remember(messages, isBusy) {
-        computeTurnUsage(messages, lastTurnFinished = !isBusy)
-    }
+    val taskDurations = turnMetadata.taskDurations
+    val turnUsages = turnMetadata.turnUsages
+    val actionableMessageIds = turnMetadata.actionableMessageIds
     val reasoningDurations = viewModel.reasoningDurations
     val toolDurations = viewModel.toolDurations
-    // 方案 A：每轮正常收尾的最终回复（包括历史所有轮次的回复）均挂操作行（复制/更多），
-    // 彻底解决依赖内存集合导致重启 App 后历史消息丢失操作按钮的 Bug。
-    // 仅在最新一轮正在生成（isBusy == true）时暂不挂出，避免生成中途按钮乱跳。
-    val actionableMessageIds = remember(messages, isBusy) {
-        val (leading, turns) = splitChatTurns(messages)
-        val ids = mutableSetOf<String>()
-        leading.filter { it.rendersActionRow() }.forEach { ids += it.id }
-        for (i in turns.indices) {
-            val turn = turns[i]
-            val isLastTurn = i == turns.lastIndex
-            val turnFinished = !isLastTurn || !isBusy
-            if (turnFinished) {
-                val resultMsg = turn.messages.lastOrNull { it.isResultCandidate() && it.rendersActionRow() }
-                    ?: turn.messages.lastOrNull { it.rendersActionRow() }
-                if (resultMsg != null) {
-                    ids += resultMsg.id
-                }
-            }
-        }
-        ids
-    }
     val activeModel = activeProvider?.effectiveModel.orEmpty()
     val activeModelMetadata = activeProvider?.let { modelMetadata[modelMetadataKey(it.id, activeModel)] }
     val canUploadFiles = projectRoot.isNotBlank() && activeModelMetadata?.supportsTools == true
     val canUploadImages = projectRoot.isNotBlank()
     val reasoningEffort by viewModel.currentSessionReasoningEffort.collectAsStateWithLifecycle()
-    val fastMode = viewModel.currentSessionState.collectAsStateWithLifecycle().value?.fastMode == true
+    val fastMode = currentSession?.fastMode == true
 
     val providerDashboards by (settingsViewModel?.providerDashboards?.collectAsStateWithLifecycle() ?: remember { mutableStateOf(emptyMap()) })
     val currentDashboardState = activeProvider?.let { providerDashboards[it.id] } ?: ProviderDashboardState.Idle
@@ -499,14 +433,13 @@ fun AIChatPanel(
             is AgentUIState.Result -> "result"
             is AgentUIState.Error -> "error"
         }
-        // 未显式传最近 token（切会话/任务完成/手动刷新等场景）时，从最后一条含 token 的助手消息兜底：
-        // 否则面板的「最近输入/输出/缓存」会显示 0。llm 事件触发的刷新仍用事件带的实时值（更及时）。
+        // 手动刷新从最近回复取值；实时事件中的零命中不能被上一条回复覆盖。
         val lastTokenMsg = messages.asReversed().firstOrNull {
             it.role == MessageRole.ASSISTANT && (it.inputTokens > 0 || it.outputTokens > 0)
         }
         val effLastInput = if (lastInput > 0) lastInput else (lastTokenMsg?.inputTokens ?: 0)
         val effLastOutput = if (lastOutput > 0) lastOutput else (lastTokenMsg?.outputTokens ?: 0)
-        val effLastCached = if (lastCached > 0) lastCached else (lastTokenMsg?.cachedInputTokens ?: 0)
+        val effLastCached = if (lastInput > 0 || lastOutput > 0) lastCached else (lastTokenMsg?.cachedInputTokens ?: 0)
         return DashboardContext(
             model = activeModel,
             // 面板脚本在容器内执行，工作区路径必须是容器视角（~/workspace）；宿主真实路径在容器内不存在
@@ -515,7 +448,7 @@ fun AIChatPanel(
             sessionId = curSessionId,
             lastInputTokens = effLastInput,
             lastOutputTokens = effLastOutput,
-            lastCachedTokens = effLastCached,
+            lastCachedTokens = effLastCached.coerceAtLeast(0),
             totalInputTokens = currentSession?.totalInputTokens ?: 0,
             totalOutputTokens = currentSession?.totalOutputTokens ?: 0,
             modelContextTokens = activeModelMetadata?.contextTokens ?: 0,
@@ -674,84 +607,6 @@ fun AIChatPanel(
     val takePhoto = rememberChatCameraCapture { uri ->
         handlePickedAttachments(listOf(uri), images = true)
     }
-
-    // 缓冲流式文本与思考过程：流式期间跟随 streamingText / streamingReasoning；流式刚结束而数据库尚未完成派发期间（messages 末尾仍是 USER/TOOL 消息），
-    // 持续保留本轮完整文本与思考，撑住底部气泡，彻底杜绝「字快打完了突然整段蒸发消失（空白闪回）」或「思考块突然消失又冒出」；
-    // 一旦 messages 列表末尾正式接纳了本轮助手消息，立即清空让位。
-    var retainedStreamingText by remember { mutableStateOf<String?>(null) }
-    var retainedStreamingReasoning by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(currentSessionId) {
-        retainedStreamingText = null
-        retainedStreamingReasoning = null
-    }
-
-    // 判据不能只认「列表最后一条是助手行」：助手正文落库后常紧跟一条工具行，末尾会变成 TOOL，
-    // 那样判据恒为 false，已落库的正文与尾巴流式气泡同屏各一份（同一段话上下两遍）。
-    val lastAssistantMsg = remember(messages) { messages.lastOrNull { it.role == MessageRole.ASSISTANT } }
-    val isAssistantSettled = lastAssistantMsg != null && run {
-        val currentText = streamingText ?: retainedStreamingText
-        val currentReasoning = streamingReasoning ?: retainedStreamingReasoning
-        // 前缀确认就是本轮那段文字，长度约束挡掉前缀偶然相同的旧消息
-        val textSettled = currentText.isNullOrBlank() ||
-            (lastAssistantMsg.content.trimStart().startsWith(currentText.trimStart().take(20)) &&
-                lastAssistantMsg.content.length >= currentText.length)
-        val reasoningSettled = currentReasoning.isNullOrBlank() ||
-            (lastAssistantMsg.reasoning?.trimStart()?.startsWith(currentReasoning.trimStart().take(20)) == true)
-        textSettled && reasoningSettled
-    }
-
-    LaunchedEffect(streamingText, isAssistantSettled) {
-        val st = streamingText
-        if (st != null && st.hasVisibleContent()) {
-            retainedStreamingText = st
-        } else if (isAssistantSettled) {
-            retainedStreamingText = null
-        }
-    }
-
-    LaunchedEffect(streamingReasoning, isAssistantSettled) {
-        val sr = streamingReasoning
-        if (sr != null && sr.hasVisibleContent()) {
-            retainedStreamingReasoning = sr
-        } else if (isAssistantSettled) {
-            retainedStreamingReasoning = null
-        }
-    }
-
-    // retained 快照只在「流式已结束、落库消息尚未出现」的短窗口里兜底，撑住底部气泡不闪空；
-    // 末尾消息一旦出现或更替（有新消息落库），或整轮结束，兜底使命即结束。
-    // 不能只按 lastMessage.role 判定：多步工具回合里末尾在 TOOL→TOOL 之间来回，role 不变则本 effect
-    // 不重启；而助手消息落库又常与紧随其后的工具消息被合并派发，UI 观察不到「助手消息成为末尾」
-    // 那一帧，isAssistantSettled 的前缀校验恒不成立——两条清除路径同时失效，旧思考/正文就会一直
-    // 挂在尾巴上、新内容反而出现在它上方。改按末尾消息 id 判定，任何新消息落库都会触发清空。
-    val lastMessage = messages.lastOrNull()
-    LaunchedEffect(isBusy, lastMessage?.id) {
-        retainedStreamingText = null
-        retainedStreamingReasoning = null
-    }
-
-    val displayStreamingText = if (isAssistantSettled) null else (streamingText ?: retainedStreamingText)
-    val showStreaming = displayStreamingText?.hasVisibleContent() == true
-
-    val displayStreamingReasoning = if (isAssistantSettled) null else (streamingReasoning ?: retainedStreamingReasoning)
-    val showReasoning = displayStreamingReasoning?.hasVisibleContent() == true
-
-    // 打字机渲染进度：持有在 LazyColumn 之外，尾巴 item 滚出视口被 dispose 后进度不丢。
-    // 这里不读 .text：那是一份每 24ms 变一次的快照，在面板函数体读它会把整个面板拉进 ~42Hz 重组；
-    // 真正消费它的只有尾巴气泡，读取下沉到 item 里的调用点。
-    val typewriter = rememberTypewriterStreamingText(
-        text = displayStreamingText ?: "",
-        active = streamingText != null,
-        sessionKey = currentSessionId
-    )
-    // 思考过程同样走打字机：与回复文本共用同一速率自适应逻辑。
-    // 正文开始输出（streamingText 非空）即视为思考结束：思考打字机立即收尾，
-    // 避免思考还没打完、正文已开始导致两者叠着慢慢打。
-    val typewriterReasoning = rememberTypewriterStreamingText(
-        text = displayStreamingReasoning ?: "",
-        active = streamingReasoning != null && streamingText == null,
-        sessionKey = currentSessionId
-    )
 
     // 自动滚动跟随
     // 两个状态都必须 saveable：窄窗打开编辑器 / 终端 / Git / 设置都是全屏路由，聊天页整棵组合
@@ -942,37 +797,36 @@ fun AIChatPanel(
         }
     }
 
-    // 不跟随时停止逐帧校准。
+    // 事件驱动贴底校准：不再在 isBusy 期间 60/120Hz 空转 withFrameNanos，改为监听列表最后可见项的
+    // (index, bottomEdge, totalItemsCount) 实际变化时才校准；收工后保留 1.2s 尾段监听，接住 md 异步重排。
     LaunchedEffect(listState, messagesReady) {
         if (!messagesReady) return@LaunchedEffect
         snapshotFlow { followBottom && !selectionPause.paused && (busyState.value || listState.isScrollInProgress) }
+            .distinctUntilChanged()
             .collectLatest { active ->
+                val layoutSignal = snapshotFlow {
+                    val layout = listState.layoutInfo
+                    val last = layout.visibleItemsInfo.lastOrNull()
+                    Triple(last?.index ?: -1, (last?.offset ?: 0) + (last?.size ?: 0), layout.totalItemsCount)
+                }.distinctUntilChanged()
                 if (active) {
-                    while (true) {
-                        withFrameNanos { }
-                        calibrateToAnchor()
-                    }
+                    layoutSignal.collect { calibrateToAnchor() }
                 } else {
-                    // 收工那一刻内容未必已稳定（md 异步解析往往落在后面），再兜一小段再收手。
-                    val deadline = System.nanoTime() + CALIBRATE_TAIL_MS * 1_000_000L
-                    while (System.nanoTime() < deadline) {
-                        withFrameNanos { }
-                        calibrateToAnchor()
+                    // 收工那一刻内容未必已稳定（md 异步解析往往落在后面），继续监听一小段布局变化再收手。
+                    withTimeoutOrNull(CALIBRATE_TAIL_MS) {
+                        layoutSignal.collect { calibrateToAnchor() }
                     }
                 }
             }
     }
 
-    // 内容变化信号旁路：文本/思考/消息条数变化时立即校准一次，不等下一帧——
-    // 与常驻校准循环互为补充，覆盖「无动画帧」的间隙，杜绝跟丢窗口。
-    // 条数经 rememberUpdatedState 间接读：messages 是组合期捕获的普通 List，直接读 .size 的
-    // snapshotFlow 只会记住 effect 启动那一刻的条数，之后条数变化永远不触发校准。
+    // 内容变化信号旁路：消息条数变化时立即校准一次（流式尾巴变化由 StreamingTailHost 回调触发）。
     val latestMessageCount = rememberUpdatedState(messages.size)
     LaunchedEffect(listState, messagesReady) {
         if (!messagesReady) return@LaunchedEffect
-        snapshotFlow {
-            Triple(streamingText?.length, streamingReasoning?.length, latestMessageCount.value)
-        }.collect { calibrateToAnchor() }
+        snapshotFlow { latestMessageCount.value }
+            .distinctUntilChanged()
+            .collect { calibrateToAnchor() }
     }
 
     // 要发送的文本显式传入：语音回调里先写草稿再发，而草稿经 StateFlow 回灌到组合要等下一帧，
@@ -1139,7 +993,7 @@ fun AIChatPanel(
             }
             else -> {
                 val message = item.message
-                val live = runningTool.firstOrNull { it.messageId == message.id }?.text
+                val live = if (message.id in runningToolIds) liveToolOutput(viewModel, message.id) else null
                 val variantGroup = message.variantGroupId
                 val onVariantSelect: ((Int) -> Unit)? = variantGroup?.let { group ->
                     { position -> viewModel.selectMessageVariant(group, position) }
@@ -1306,76 +1160,21 @@ fun AIChatPanel(
                         itemsIndexed(chatItems, key = { _, it -> it.key }, contentType = { _, it -> it.contentType }) { _, item ->
                             RenderChatItem(item)
                         }
-                        // 忙碌状态指示器：没有正文流式、未在压缩、未被权限弹窗或询问挂起时展示。
-                        // 工具正在执行或模型正在准备工具时，文案由 thinkingLabel 呈现为对应场景（如「正在读取文件」）；
-                        // 既无流式又无具体工具时兜底显示「正在思考」。
-                        // 正在准备工具参数时即使思考卡还在（还没落库），也要把这一条状态行补出来：参数可能流好几秒，
-                        // 只有一行思考卡时用户看不出模型在准备哪个工具。
-                        val showThinking = !showStreaming && !isCompacting && isBusy && pendingPermission == null &&
-                            pendingQuestion == null && (!showReasoning || preparingTool != null)
-                        val showRetrying = retryState != null && isBusy && !isCompacting && !showStreaming && !showReasoning
-                        // 排队中还没拿到并发名额：优先于重试/思考文案，因为这时请求根本没发出去。
-                        val showQueued = requestQueueState != null && isBusy && !isCompacting && !showStreaming && !showReasoning
-                        val showKeySwitched = keySwitchState != null && isBusy && !isCompacting && !showStreaming && !showReasoning
-                        val tailKind = when {
-                            showStreaming -> TailKind.STREAMING
-                            isCompacting -> TailKind.COMPACTING
-                            showQueued -> TailKind.QUEUED
-                            showKeySwitched -> TailKind.KEY_SWITCHED
-                            showRetrying -> TailKind.RETRYING
-                            showThinking -> TailKind.THINKING
-                            else -> TailKind.NONE
-                        }
-                        // 尾巴 item：思考气泡与状态尾巴合并进同一个永久挂载的 item，二者都不按状态增删。
-                        // 思考开始/结束或流式开始/结束若让 totalItemsCount 突增突减，LazyColumn 会把
-                        // firstVisibleItemIndex 向下 clamp → 视口上跳（旧症状2根因）。item 数量恒为 1，
-                        // anchor 不会被 clamp：showReasoning 时渲染思考气泡（内部自带折叠），否则为空；
-                        // tailKind 为 NONE 时尾巴为空 Box（0 高度）。流结束落库后跟随 effect 会把新消息贴底。
-                        // key 必须带 tailKind：固定 key + 固定 contentType 时 Compose 会把这一个 item
-                        // 当成没变而复用旧测量。上下文超限触发自动压缩时流式思考项的 messageId 会换新
-                        //（StreamingAssistantStore 单槽位覆盖），旧项消失、新项在原位插入，此时沿用旧
-                        // 测量会把状态提示永久卡在列表底部，后续工具与思考都排到它上方直到页面重建。
-                        item(key = "__active__:$tailKind", contentType = "tail:$tailKind") {
-                            Column {
-                                if (showReasoning) {
-                                    // 流式实时：默认收起，折叠行跟着正在写的那一行滚动；点开看全文
-                                    val reasoningLive = reasoningTiming != null && reasoningTiming?.second == null &&
-                                        !showStreaming && preparingTool == null
-                                    ReasoningBubble(
-                                        text = typewriterReasoning.text,
-                                        cache = markdownCache,
-                                        showTimer = reasoningLive,
-                                        durationMs = reasoningTiming?.let { (start, end) -> end?.minus(start) },
-                                        timerStartMs = reasoningTiming?.first,
-                                        preRendered = true,
-                                        sessionKey = currentSessionId,
-                                        live = reasoningLive,
-                                        // 流式思考尚未落库：展开态先挂会话级临时 key，落库时迁到真实消息 id（见 ViewModel）。
-                                        expandedOverride = reasoningOverrideSnapshot[streamingReasoningKey],
-                                        onExpandedChange = { viewModel.setReasoningExpanded(streamingReasoningKey, it) },
-                                    )
-                                }
-                                when (tailKind) {
-                                    TailKind.THINKING -> ThinkingBubble(label = thinkingLabel)
-                                    TailKind.STREAMING -> StreamingBubble(text = typewriter.text, cache = markdownCache)
-                                    TailKind.QUEUED -> ThinkingBubble(
-                                        label = stringResource(
-                                            R.string.chat_status_request_queued,
-                                            requestQueueState?.requestsAhead ?: 1
-                                        )
-                                    )
-                                    TailKind.COMPACTING -> CompactionProgressBubble()
-                                    TailKind.RETRYING -> {
-                                        val rs = retryState
-                                        if (rs != null) RetryingBubble(rs.attempt, rs.maxRetries, rs.error) else Box(Modifier)
-                                    }
-                                    TailKind.KEY_SWITCHED -> {
-                                        val ks = keySwitchState
-                                        if (ks != null) KeySwitchedBubble(ks.newIndex, ks.total) else Box(Modifier)
-                                    }
-                                    TailKind.NONE -> Box(Modifier)
-                                }
-                            }
+                        // 尾巴 item 下沉到 StreamingTailHost：高频流式 StateFlow 只重组该 item 内部，不波及整个 AIChatPanel。
+                        item(key = "__active__", contentType = "tail") {
+                            StreamingTailHost(
+                                viewModel = viewModel,
+                                activeToolName = activeToolName,
+                                currentSessionId = currentSessionId,
+                                messages = messages,
+                                isBusy = isBusy,
+                                pendingPermissionActive = pendingPermission != null,
+                                pendingQuestionActive = pendingQuestion != null,
+                                markdownCache = markdownCache,
+                                reasoningExpandedOverride = reasoningOverrideSnapshot[streamingReasoningKey],
+                                onReasoningExpandedChange = { viewModel.setReasoningExpanded(streamingReasoningKey, it) },
+                                onStreamingContentChanged = { scope.launch { calibrateToAnchor() } },
+                            )
                         }
                     }
                 }
@@ -1453,25 +1252,17 @@ fun AIChatPanel(
                 }
             }
 
-            // [Aharou] 小屏幕：底部浮动工具条（最近工具 + 实时迷你终端缩略图）
-            val toolMessagesForScreen = remember(messages) {
-                messages.asReversed().asSequence().filter { it.role == MessageRole.TOOL }.take(8).toList().asReversed()
-            }
-            val anyToolRunning = runningTool.isNotEmpty()
-            val lastMessageIsTool = messages.lastOrNull()?.role == MessageRole.TOOL
-            if (toolMessagesForScreen.isNotEmpty() && (anyToolRunning || lastMessageIsTool)) {
-                FloatingToolStatusBar(
-                    toolMessages = toolMessagesForScreen,
-                    liveOutputFor = { id -> runningTool.firstOrNull { it.messageId == id }?.text },
-                    onOpenDetail = { id -> ToolComputerSignal.request(id) },
-                    onStop = { viewModel.stopAgent() },
-                    browserPool = viewModel.browserTabPool,
-                    vdCapture = { viewModel.captureVdFrame(it) },
-                    modifier = Modifier
-                        .padding(horizontal = 12.dp)
-                        .padding(bottom = 6.dp),
-                )
-            }
+            // [Aharou] 小屏幕：底部浮动工具条（本轮有工具调用时保留可见并支持一键收起）
+            FloatingToolScreenHost(
+                viewModel = viewModel,
+                currentSessionId = currentSessionId,
+                messages = if (messagesReady) messages else emptyList(),
+                onOpenDetail = { id -> ToolComputerSignal.request(id) },
+                onStop = { viewModel.stopAgent() },
+                modifier = Modifier
+                    .padding(horizontal = 12.dp)
+                    .padding(bottom = 6.dp),
+            )
 
             FileMentionMenu(
                 state = fileMentionState, busy = isBusy,

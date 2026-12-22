@@ -3,12 +3,11 @@ package com.aharou.feature.terminal.presentation.component
 import android.content.Context
 import android.graphics.Typeface
 import android.view.inputmethod.InputMethodManager
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -56,23 +55,20 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInParent
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -83,6 +79,7 @@ import com.aharou.core.theme.semanticColors
 import com.aharou.core.ui.rememberImeBottomInset
 import com.aharou.feature.agent.domain.container.ContainerInitState
 import com.aharou.feature.terminal.data.repository.TerminalSettings
+import com.aharou.feature.terminal.domain.RemoteTerminalSessionManager
 import com.aharou.feature.terminal.domain.RunState
 import com.aharou.feature.terminal.domain.TerminalTab
 import com.aharou.feature.terminal.domain.font.TerminalFontManager
@@ -91,8 +88,8 @@ import com.termux.terminal.TerminalColors
 import com.termux.terminal.TextStyle
 import com.termux.view.TerminalView
 import compose.icons.FeatherIcons
-import compose.icons.feathericons.ArrowLeft
 import compose.icons.feathericons.Plus
+import compose.icons.feathericons.Search
 import compose.icons.feathericons.Settings
 import compose.icons.feathericons.X
 import kotlinx.coroutines.delay
@@ -128,7 +125,16 @@ fun TerminalScreen(
     val tabError by viewModel.tabError.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val terminalSettings by viewModel.terminalSettings.collectAsStateWithLifecycle()
+    val tabs by viewModel.tabs.collectAsStateWithLifecycle()
+    val activeTabId by viewModel.activeTabId.collectAsStateWithLifecycle()
+    val currentWorkspacePath by viewModel.currentWorkspacePath.collectAsStateWithLifecycle()
+    val currentWorkspaceName by viewModel.currentWorkspaceName.collectAsStateWithLifecycle()
     var showToolsSheet by remember { mutableStateOf(false) }
+    var showSearchBar by remember { mutableStateOf(false) }
+
+    val activeTab = tabs.firstOrNull { it.id == activeTabId }
+    val activeWorkspaceLabel = workspaceDisplayName(activeTab?.workspacePath)
+        .ifBlank { currentWorkspaceName.ifBlank { workspaceDisplayName(currentWorkspacePath) } }
 
     // [Aharou] 从聊天工具消息「在终端中运行」进入时：命令预填到提示符（不自动回车，供过目）。
     LaunchedEffect(initCommand, prepareState) {
@@ -149,6 +155,7 @@ fun TerminalScreen(
     val density = LocalDensity.current
     val configuration = LocalConfiguration.current
     val imeHeightDp = with(density) { WindowInsets.ime.getBottom(density).toDp() }
+    val imeVisible = imeHeightDp.value > 0f
     val compactForIme = shouldCollapseTerminalChrome(configuration.screenHeightDp, imeHeightDp.value)
 
     Scaffold(
@@ -159,7 +166,10 @@ fun TerminalScreen(
             if (!compactForIme) {
                 TerminalTopBar(
                     embedded = embedded,
+                    workspaceName = activeWorkspaceLabel,
+                    searchActive = showSearchBar,
                     onClose = onNavigateBack,
+                    onToggleSearch = { showSearchBar = !showSearchBar },
                     onClear = { viewModel.writeBytes(0x0C) },
                     onTools = { showToolsSheet = true },
                 )
@@ -188,7 +198,12 @@ fun TerminalScreen(
                 is TerminalViewModel.PrepareState.Ready -> TerminalReadyContent(
                     viewModel = viewModel,
                     compactForIme = compactForIme,
+                    imeVisible = imeVisible,
                     terminalSettings = terminalSettings,
+                    currentWorkspacePath = currentWorkspacePath,
+                    currentWorkspaceName = currentWorkspaceName,
+                    showSearchBar = showSearchBar,
+                    onCloseSearch = { showSearchBar = false },
                 )
             }
         }
@@ -217,7 +232,12 @@ fun TerminalScreen(
 private fun ColumnScope.TerminalReadyContent(
     viewModel: TerminalViewModel,
     compactForIme: Boolean,
+    imeVisible: Boolean,
     terminalSettings: TerminalSettings,
+    currentWorkspacePath: String,
+    currentWorkspaceName: String,
+    showSearchBar: Boolean,
+    onCloseSearch: () -> Unit,
 ) {
     val tabs by viewModel.tabs.collectAsStateWithLifecycle()
     val activeTabId by viewModel.activeTabId.collectAsStateWithLifecycle()
@@ -225,19 +245,113 @@ private fun ColumnScope.TerminalReadyContent(
     val creatingTab by viewModel.creatingTab.collectAsStateWithLifecycle()
     @Suppress("UNUSED_EXPRESSION") revision
 
+    var renamingTab by remember { mutableStateOf<TerminalTab?>(null) }
+    var closingRunningTab by remember { mutableStateOf<TerminalTab?>(null) }
+    var searchQuery by remember { mutableStateOf("") }
+    var searchMatchIndex by remember { mutableIntStateOf(0) }
+
+    val active = tabs.firstOrNull { it.id == activeTabId }
+    val normalizedCurrentWs = currentWorkspacePath.trimEnd('/')
+    val normalizedActiveWs = active?.workspacePath?.trimEnd('/').orEmpty()
+    val workspaceMismatch = active != null &&
+        normalizedActiveWs.isNotEmpty() &&
+        normalizedCurrentWs.isNotEmpty() &&
+        normalizedActiveWs != normalizedCurrentWs
+
+    // 日志搜索结果：按活动标签 + 查询词 + 输出版本计算命中行号与文本。
+    val searchMatches = remember(showSearchBar, searchQuery, active?.id, revision) {
+        if (!showSearchBar || searchQuery.isBlank() || active == null) {
+            emptyList()
+        } else {
+            val output = viewModel.readTabOutput(active.id)
+            val lines = output.lines()
+            lines.mapIndexedNotNull { index, line ->
+                if (line.contains(searchQuery, ignoreCase = true)) {
+                    SearchMatch(lineIndex = index, totalLines = lines.size, lineText = line)
+                } else {
+                    null
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(searchMatches.size, active?.id, searchQuery) {
+        searchMatchIndex = if (searchMatches.isEmpty()) 0 else (searchMatches.size - 1)
+    }
+
+    fun jumpToMatch(index: Int) {
+        val match = searchMatches.getOrNull(index) ?: return
+        val view = active?.view ?: return
+        val emulator = active.session.emulator ?: return
+        match.showIn(view, emulator.mRows, emulator.screen.activeTranscriptRows)
+    }
+
+    LaunchedEffect(searchMatchIndex, searchMatches) {
+        if (showSearchBar && searchMatches.isNotEmpty()) {
+            jumpToMatch(searchMatchIndex)
+        }
+    }
+
     if (!compactForIme) {
         TabBar(
             tabs = tabs,
             activeTabId = activeTabId,
+            currentWorkspacePath = normalizedCurrentWs,
             creating = creatingTab,
             onSelect = { viewModel.activate(it) },
-            onClose = { viewModel.closeTab(it) },
+            onLongPress = { renamingTab = it },
+            onClose = { tab ->
+                if (tab.runState is RunState.Running) {
+                    closingRunningTab = tab
+                } else {
+                    viewModel.closeTab(tab.id)
+                }
+            },
             onNew = { viewModel.newTab() }
         )
     }
 
+    if (!compactForIme && workspaceMismatch) {
+        WorkspaceMismatchBanner(
+            tabWorkspaceName = workspaceDisplayName(normalizedActiveWs),
+            currentWorkspaceName = currentWorkspaceName.ifBlank { workspaceDisplayName(normalizedCurrentWs) },
+            creating = creatingTab,
+            onOpenInCurrentWorkspace = { viewModel.newTab() },
+            accentColor = AccentBlue,
+            fgColor = TerminalFg,
+            bgColor = AccessoryBg,
+            monoFont = TerminalMono
+        )
+    }
+
+    if (showSearchBar && active != null) {
+        TerminalLogSearchBar(
+            query = searchQuery,
+            onQueryChange = { searchQuery = it },
+            matchLines = searchMatches.map { it.lineText },
+            currentIndex = searchMatchIndex.coerceIn(0, (searchMatches.size - 1).coerceAtLeast(0)),
+            onPrev = {
+                if (searchMatches.isNotEmpty()) {
+                    searchMatchIndex = (searchMatchIndex - 1 + searchMatches.size) % searchMatches.size
+                }
+            },
+            onNext = {
+                if (searchMatches.isNotEmpty()) {
+                    searchMatchIndex = (searchMatchIndex + 1) % searchMatches.size
+                }
+            },
+            onClose = {
+                searchQuery = ""
+                onCloseSearch()
+            },
+            fgColor = TerminalFg,
+            accentColor = AccentBlue,
+            bgColor = AccessoryBg,
+            monoFont = TerminalMono
+        )
+    }
+
     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-        val active = tabs.firstOrNull { it.id == activeTabId }
         if (active == null) {
             StatusView(
                 loading = creatingTab,
@@ -261,18 +375,61 @@ private fun ColumnScope.TerminalReadyContent(
             viewModel = viewModel,
             tabs = tabs,
             activeTabId = activeTabId,
+            imeVisible = imeVisible,
+            accessoryBg = AccessoryBg,
+            accButtonBg = AccButtonBg,
+            accentBlue = AccentBlue,
+            terminalGreen = TerminalGreen,
+            monoFont = TerminalMono,
+        )
+    }
+
+    renamingTab?.let { target ->
+        RenameTabDialog(
+            initialTitle = target.title,
+            onDismiss = { renamingTab = null },
+            onConfirm = { newTitle ->
+                viewModel.renameTab(target.id, newTitle)
+                renamingTab = null
+            }
+        )
+    }
+
+    closingRunningTab?.let { target ->
+        CloseRunningTabDialog(
+            tabTitle = target.title,
+            onDismiss = { closingRunningTab = null },
+            onConfirm = {
+                viewModel.closeTab(target.id)
+                closingRunningTab = null
+            }
         )
     }
 }
 
-/** 可横滑的标签栏：每个标签显示状态点 + 标题 + 关闭；末尾「+」新建。激活标签变化时自动滚动，让当前标签可见。 */
+internal data class SearchMatch(
+    val lineIndex: Int,
+    val totalLines: Int,
+    val lineText: String
+) {
+    fun showIn(view: TerminalView, visibleRows: Int, historyRows: Int) {
+        val linesFromBottom = (totalLines - 1 - lineIndex).coerceAtLeast(0)
+        view.topRow = -(linesFromBottom - visibleRows / 2).coerceIn(0, historyRows)
+        // onScreenUpdated 会把未选中文本的视口拉回底部，搜索只需要重绘。
+        view.invalidate()
+    }
+}
+
+/** 可横滑的标签栏：每个标签显示状态点 + 标题 + 工作区标签 + 关闭；长按重命名；末尾「+」新建。 */
 @Composable
 private fun TabBar(
     tabs: List<TerminalTab>,
     activeTabId: String?,
+    currentWorkspacePath: String,
     creating: Boolean,
     onSelect: (String) -> Unit,
-    onClose: (String) -> Unit,
+    onLongPress: (TerminalTab) -> Unit,
+    onClose: (TerminalTab) -> Unit,
     onNew: () -> Unit
 ) {
     val scrollState = rememberScrollState()
@@ -310,11 +467,16 @@ private fun TabBar(
             verticalAlignment = Alignment.CenterVertically
         ) {
             tabs.forEach { tab ->
+                val tabWs = tab.workspacePath?.trimEnd('/').orEmpty()
+                val wsMismatch = tabWs.isNotEmpty() && currentWorkspacePath.isNotEmpty() && tabWs != currentWorkspacePath
                 TabChip(
                     tab = tab,
                     selected = tab.id == activeTabId,
+                    workspaceName = workspaceDisplayName(tab.workspacePath),
+                    workspaceMismatch = wsMismatch,
                     onClick = { onSelect(tab.id) },
-                    onClose = { onClose(tab.id) },
+                    onLongPress = { onLongPress(tab) },
+                    onClose = { onClose(tab) },
                     modifier = Modifier.onGloballyPositioned { tabBounds[tab.id] = it.boundsInParent() }
                 )
             }
@@ -339,11 +501,15 @@ private fun TabBar(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TabChip(
     tab: TerminalTab,
     selected: Boolean,
+    workspaceName: String,
+    workspaceMismatch: Boolean,
     onClick: () -> Unit,
+    onLongPress: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -358,6 +524,8 @@ private fun TabChip(
     val bg = if (selected) AccentBlue.copy(alpha = 0.22f) else AccButtonBg.copy(alpha = 0.5f)
     val borderColor = if (selected) AccentBlue else Color.Transparent
     val fg = if (selected) Color.White else TerminalFg
+    // 运行中标签仅在选中态显示关闭键，防止滑屏或切换标签时误杀后台任务。
+    val showCloseButton = selected || !running
 
     Row(
         modifier = modifier
@@ -369,8 +537,8 @@ private fun TabChip(
                 color = borderColor,
                 shape = RoundedCornerShape(8.dp)
             )
-            .clickable(onClick = onClick)
-            .padding(start = Spacing.md, end = 6.dp),
+            .combinedClickable(onClick = onClick, onLongClick = onLongPress)
+            .padding(start = Spacing.md, end = if (showCloseButton) 6.dp else Spacing.md),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
     ) {
@@ -392,22 +560,41 @@ private fun TabChip(
             fontSize = 13.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
         )
-        Box(
-            modifier = Modifier
-                .size(28.dp)
-                .clip(CircleShape)
-                .clickable(onClick = onClose),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                FeatherIcons.X,
-                contentDescription = stringResource(R.string.terminal_close_tab),
-                tint = if (selected) AccentBlue else TerminalFg.copy(alpha = 0.5f),
-                modifier = Modifier.size(13.dp)
+        if (workspaceName.isNotEmpty()) {
+            Text(
+                text = workspaceName,
+                color = if (workspaceMismatch) MaterialTheme.semanticColors.warning else fg.copy(alpha = 0.6f),
+                fontFamily = TerminalMono,
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
+        }
+        if (showCloseButton) {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onClose),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    FeatherIcons.X,
+                    contentDescription = stringResource(R.string.terminal_close_tab),
+                    tint = if (selected) AccentBlue else TerminalFg.copy(alpha = 0.5f),
+                    modifier = Modifier.size(13.dp)
+                )
+            }
         }
     }
 }
+
+private data class TerminalViewStyleKey(
+    val textSizePx: Int,
+    val fontPath: String,
+    val themeId: String,
+    val cursorStyle: Int
+)
 
 private fun applyTerminalColors(
     view: TerminalView,
@@ -431,7 +618,10 @@ private fun applyTerminalColors(
         }
     }
 
-    (tab.client as? AppTerminalSessionClient)?.cursorStyle = settings.cursorStyle
+    when (val client = tab.client) {
+        is AppTerminalSessionClient -> client.cursorStyle = settings.cursorStyle
+        is RemoteTerminalSessionManager.AppRemoteSessionClient -> client.cursorStyle = settings.cursorStyle
+    }
     tab.session.emulator?.setCursorStyle()
 
     view.onScreenUpdated()
@@ -459,9 +649,10 @@ private fun TerminalSurface(
             val view = TerminalView(ctx, null)
             view.setBackgroundColor(preset.background)
             val density = ctx.resources.displayMetrics.density
-            view.setTextSize((liveFontSizeSp * density).toInt())
+            val textSizePx = (liveFontSizeSp * density).toInt()
+            view.setTextSize(textSizePx)
             view.setTypeface(TerminalFontManager.loadTypeface(ctx, settings.fontPath) ?: Typeface.MONOSPACE)
-            view.tag = (liveFontSizeSp * density).toInt() to settings.fontPath
+            view.tag = TerminalViewStyleKey(textSizePx, settings.fontPath, settings.themeId, settings.cursorStyle)
             view.setTerminalViewClient(
                 AppTerminalViewClient(
                     context = ctx,
@@ -492,17 +683,20 @@ private fun TerminalSurface(
             view
         },
         update = { view ->
-            view.setBackgroundColor(preset.background)
             val density = view.context.resources.displayMetrics.density
             val targetTextSize = (liveFontSizeSp * density).toInt()
-            val targetFontKey = targetTextSize to settings.fontPath
-            if (view.tag != targetFontKey) {
+            val prevKey = view.tag as? TerminalViewStyleKey
+            val nextKey = TerminalViewStyleKey(targetTextSize, settings.fontPath, settings.themeId, settings.cursorStyle)
+            if (prevKey == null || prevKey.textSizePx != nextKey.textSizePx || prevKey.fontPath != nextKey.fontPath) {
                 view.setTextSize(targetTextSize)
                 view.setTypeface(TerminalFontManager.loadTypeface(view.context, settings.fontPath) ?: Typeface.MONOSPACE)
-                view.tag = targetFontKey
             }
-
-            applyTerminalColors(view, tab, settings)
+            // 仅在 (themeId, cursorStyle) 真正变化时才重写色表与光标，避免 revision 重组反复覆写全局配色。
+            if (prevKey == null || prevKey.themeId != nextKey.themeId || prevKey.cursorStyle != nextKey.cursorStyle) {
+                view.setBackgroundColor(preset.background)
+                applyTerminalColors(view, tab, settings)
+            }
+            if (prevKey != nextKey) view.tag = nextKey
         },
         onRelease = { view ->
             if (tab.view === view) tab.view = null
@@ -570,11 +764,14 @@ internal const val TERMINAL_COMPACT_HEIGHT_THRESHOLD_DP = 320f
 internal fun shouldCollapseTerminalChrome(screenHeightDp: Int, imeHeightDp: Float): Boolean =
     imeHeightDp > 0f && screenHeightDp - imeHeightDp < TERMINAL_COMPACT_HEIGHT_THRESHOLD_DP
 
-/** 原版 风格终端顶栏：圆形按钮 + 居中 Mono 标题（Aharou 移植）。 */
+/** 原版 风格终端顶栏：圆形按钮 + 居中 Mono 标题与工作区副标（Aharou 移植）。 */
 @Composable
 private fun TerminalTopBar(
     embedded: Boolean,
+    workspaceName: String,
+    searchActive: Boolean,
     onClose: () -> Unit,
+    onToggleSearch: () -> Unit,
     onClear: () -> Unit,
     onTools: () -> Unit,
 ) {
@@ -594,14 +791,38 @@ private fun TerminalTopBar(
             tint = TerminalFg,
             onClick = onClose,
         )
-        Spacer(modifier = Modifier.weight(1f))
-        Text(
-            stringResource(R.string.terminal_title),
-            color = TerminalFg,
-            fontFamily = TerminalMono,
-            fontSize = 16.sp,
+        Spacer(modifier = Modifier.width(8.dp))
+        Column(
+            modifier = Modifier.weight(1f),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                stringResource(R.string.terminal_title),
+                color = TerminalFg,
+                fontFamily = TerminalMono,
+                fontSize = 15.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (workspaceName.isNotEmpty()) {
+                Text(
+                    text = workspaceName,
+                    color = TerminalFg.copy(alpha = 0.6f),
+                    fontFamily = TerminalMono,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        CircleIconButton(
+            icon = FeatherIcons.Search,
+            contentDescription = stringResource(R.string.terminal_search_logs),
+            tint = if (searchActive) AccentBlue else TerminalFg,
+            onClick = onToggleSearch,
         )
-        Spacer(modifier = Modifier.weight(1f))
+        Spacer(modifier = Modifier.width(8.dp))
         CircleIconButton(
             icon = Icons.Default.Brush,
             contentDescription = stringResource(R.string.terminal_clear_screen),
@@ -642,142 +863,3 @@ private fun CircleIconButton(
         )
     }
 }
-
-/**
- * 原版 风格触控键栏（移植版）：深色胶囊 + 可横滑按键。
- * 在 AiCode 原有键集上补齐 原版 的「⏎ / 键盘开关」，其余机制
- * （CTRL/ALT 走 Termux modifiers、方向键长按连发）沿用。
- */
-@OptIn(ExperimentalComposeUiApi::class)
-@Composable
-private fun KeyboardAccessoryBar(
-    viewModel: TerminalViewModel,
-    tabs: List<TerminalTab>,
-    activeTabId: String?,
-) {
-    val scrollState = rememberScrollState()
-    val keyboard = LocalSoftwareKeyboardController.current
-
-    fun toggleKeyboard() {
-        val v = tabs.firstOrNull { it.id == activeTabId }?.view ?: return
-        if (v.hasFocus()) {
-            v.clearFocus()
-            keyboard?.hide()
-        } else {
-            v.requestFocus()
-            keyboard?.show()
-        }
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(AccessoryBg),
-    ) {
-        Row(
-            modifier = Modifier
-                .horizontalScroll(scrollState)
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            AccChip("⌨") { toggleKeyboard() }
-            AccChip("ESC") { viewModel.write("\u001b") }
-            AccChip("TAB") { viewModel.write("\t") }
-            AccChip("⏎") { viewModel.writeBytes(0x0D) }
-            AccChip("CTRL", active = viewModel.modifiers.ctrl) {
-                viewModel.modifiers.ctrl = !viewModel.modifiers.ctrl
-            }
-            AccChip("ALT", active = viewModel.modifiers.alt) {
-                viewModel.modifiers.alt = !viewModel.modifiers.alt
-            }
-            AccChip("↑", repeatOnHold = true) { viewModel.write("\u001b[A") }
-            AccChip("↓", repeatOnHold = true) { viewModel.write("\u001b[B") }
-            AccChip("←", repeatOnHold = true) { viewModel.write("\u001b[D") }
-            AccChip("→", repeatOnHold = true) { viewModel.write("\u001b[C") }
-            AccChip("C-c") { viewModel.writeBytes(0x03) }
-            AccChip("C-d") { viewModel.writeBytes(0x04) }
-            AccChip("C-z") { viewModel.writeBytes(0x1A) }
-            AccChip("C-l") { viewModel.writeBytes(0x0C) }
-            AccChip("|") { viewModel.write("|") }
-            AccChip("~") { viewModel.write("~") }
-            AccChip("/") { viewModel.write("/") }
-            AccChip("-") { viewModel.write("-") }
-            AccChip("_") { viewModel.write("_") }
-            AccChip(">") { viewModel.write(">") }
-            AccChip(":") { viewModel.write(":") }
-            AccChip("$") { viewModel.write("$") }
-            AccChip("\"") { viewModel.write("\"") }
-            AccChip("'") { viewModel.write("'") }
-        }
-    }
-}
-
-/** 方向键长按重复节奏：按下后延迟多久开始连续发送，以及每次发送的间隔。 */
-private const val KEY_REPEAT_INITIAL_DELAY_MS = 350L
-private const val KEY_REPEAT_INTERVAL_MS = 50L
-
-/** 原版 风格按键胶囊。 */
-@Composable
-private fun AccChip(
-    label: String,
-    active: Boolean = false,
-    repeatOnHold: Boolean = false,
-    onClick: () -> Unit,
-) {
-    val bg = if (active) AccentBlue else AccButtonBg
-    val fg = if (active) Color.White else TerminalGreen
-
-    var pressed by remember { mutableStateOf(false) }
-    var sentRepeated by remember { mutableStateOf(false) }
-
-    LaunchedEffect(pressed) {
-        if (!pressed) return@LaunchedEffect
-        sentRepeated = false
-        delay(KEY_REPEAT_INITIAL_DELAY_MS)
-        while (pressed) {
-            onClick()
-            sentRepeated = true
-            delay(KEY_REPEAT_INTERVAL_MS)
-        }
-    }
-
-    Box(
-        modifier = Modifier
-            .height(28.dp)
-            .widthChip(label)
-            .clip(RoundedCornerShape(6.dp))
-            .background(bg)
-            .then(
-                if (repeatOnHold) {
-                    Modifier.pointerInput(onClick) {
-                        awaitEachGesture {
-                            awaitFirstDown(requireUnconsumed = false)
-                            pressed = true
-                            waitForUpOrCancellation()
-                            pressed = false
-                            if (!sentRepeated) onClick()
-                        }
-                    }
-                } else {
-                    Modifier.clickable(onClick = onClick)
-                }
-            ),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            color = fg,
-            fontFamily = TerminalMono,
-            fontSize = 12.sp,
-            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-            modifier = Modifier.padding(horizontal = 10.dp),
-        )
-    }
-}
-
-/** 单字符按键给固定宽度，多字符按键自适应。 */
-private fun Modifier.widthChip(label: String): Modifier =
-    if (label.length <= 1) this.width(36.dp) else this

@@ -17,7 +17,6 @@ import com.aharou.feature.workspace.domain.sha256Fingerprint
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import io.github.rosemoe.sora.lang.Language
-import io.github.rosemoe.sora.langs.textmate.TextMateLanguage
 import io.github.rosemoe.sora.widget.CodeEditor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -238,7 +237,6 @@ class CodeEditorViewModel @Inject constructor(
         if (looksBinary(bytes)) return EditorUiState.Binary
         TextMateSetup.ensureInitialized(context)
         val scope = TextMateSetup.scopeNameFor(path)
-        if (scope != null) runCatching { TextMateLanguage.create(scope, false).destroy() }
         return EditorUiState.Success(bytes.toString(Charsets.UTF_8), scope, path, sha256Fingerprint(bytes))
     }
 

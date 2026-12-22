@@ -1,13 +1,14 @@
 package com.aharou.feature.agent.presentation
 
 import com.aharou.feature.agent.domain.container.ContainerOsDetector
-import com.aharou.feature.agent.domain.container.ContainerProfile
-import com.aharou.feature.settings.data.repository.ContainerSettingsRepository
+import com.aharou.feature.agent.domain.container.ContainerProfileResolver
+import com.aharou.feature.workspace.data.repository.WorkspaceRepository
 import com.aharou.feature.settings.data.repository.ExecutionMode
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 
 /**
  * 「当前容器」根节点的显示名与图标来源：名称取当前选中的 profile，系统类型取已检测缓存，
@@ -17,14 +18,13 @@ import kotlinx.coroutines.flow.combine
  */
 @Singleton
 class ContainerTreeRootProvider @Inject constructor(
-    private val containerSettingsRepository: ContainerSettingsRepository,
+    profileResolver: ContainerProfileResolver,
+    workspaceRepository: WorkspaceRepository,
     private val containerOsDetector: ContainerOsDetector
 ) {
     val containerRoot: Flow<FileTreeRoot.Container> = combine(
-        combine(
-            containerSettingsRepository.activeProfileIdFlow,
-            containerSettingsRepository.customProfilesFlow
-        ) { activeId, profiles -> resolveActiveProfile(activeId, profiles) },
+        // 即使标签和展开集合相同，换工作区或换挂载源也必须重建目录监听。
+        profileResolver.observeWorkspace(workspaceRepository.current.map { workspaceRepository.currentPath() }),
         containerOsDetector.osMap
     ) { profile, osMap ->
         FileTreeRoot.Container(
@@ -33,14 +33,4 @@ class ContainerTreeRootProvider @Inject constructor(
             remote = profile.mode == ExecutionMode.REMOTE_SSH
         )
     }
-
-    /**
-     * 当前选中的 profile：id 已不在列表里（被删除）时回退列表首项，列表空回退内置 Alpine，
-     * 保证调用方总能拿到一个可用 profile。
-     */
-    private fun resolveActiveProfile(activeId: String, profiles: List<ContainerProfile>): ContainerProfile =
-        profiles.firstOrNull { it.id == activeId }
-            ?: ContainerProfile.BUILTIN_ALPINE.takeIf { it.id == activeId }
-            ?: profiles.firstOrNull()
-            ?: ContainerProfile.BUILTIN_ALPINE
 }

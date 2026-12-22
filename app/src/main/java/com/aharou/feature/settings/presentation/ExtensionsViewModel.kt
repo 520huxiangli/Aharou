@@ -9,6 +9,7 @@ import com.aharou.feature.extension.domain.ExtensionEntry
 import com.aharou.feature.extension.domain.ExtensionKind
 import com.aharou.feature.extension.domain.ExtensionState
 import com.aharou.feature.extension.domain.InstalledExtensionAggregator
+import com.aharou.feature.plugin.domain.PluginLifecycleCoordinator
 import com.aharou.feature.plugin.domain.PluginManager
 import com.aharou.feature.plugin.export.ExportedFile
 import com.aharou.feature.plugin.export.McpServerExporter
@@ -37,6 +38,7 @@ import kotlinx.coroutines.withContext
 class ExtensionsViewModel @Inject constructor(
     private val aggregator: InstalledExtensionAggregator,
     private val pluginManager: PluginManager,
+    private val pluginLifecycleCoordinator: PluginLifecycleCoordinator,
     private val skillRepository: SkillRepository,
     private val skillInstalls: SkillInstallRepository,
     private val mcpConfigRepository: McpConfigRepository,
@@ -71,6 +73,10 @@ class ExtensionsViewModel @Inject constructor(
     /** 导出失败：只提示，不影响列表里其它操作。 */
     private val _exportFailed = MutableStateFlow(false)
     val exportFailed: StateFlow<Boolean> = _exportFailed.asStateFlow()
+
+    /** 正在执行启停/卸载操作的条目 id；一次只处理一条，防止重复点击。 */
+    private val _busyEntryId = MutableStateFlow<String?>(null)
+    val busyEntryId: StateFlow<String?> = _busyEntryId.asStateFlow()
 
     /** 有本地内容可导的条目 id：没装的、没有磁盘目录的技能不给导出按钮，点了也只会失败。 */
     private val _exportableIds = MutableStateFlow<Set<String>>(emptySet())
@@ -149,21 +155,37 @@ class ExtensionsViewModel @Inject constructor(
      */
     fun setPluginEnabled(entryId: String, enabled: Boolean) {
         val pluginId = pluginIdOf(entryId) ?: return
+        if (_busyEntryId.value != null) return
         viewModelScope.launch {
-            runCatching { pluginManager.setEnabled(pluginId, enabled) }
-                .onFailure { _error.value = it.message ?: it::class.java.simpleName }
-            _entries.value = runCatching { withContext(Dispatchers.IO) { aggregator.installed() } }
-                .getOrElse { _entries.value }
+            _busyEntryId.value = entryId
+            try {
+                withContext(Dispatchers.IO) {
+                    runCatching { pluginLifecycleCoordinator.setEnabled(pluginId, enabled) }
+                        .onFailure { _error.value = it.message ?: it::class.java.simpleName }
+                    val refreshed = runCatching { aggregator.installed() }.getOrNull()
+                    if (refreshed != null) _entries.value = refreshed
+                }
+            } finally {
+                _busyEntryId.value = null
+            }
         }
     }
 
     fun uninstallPlugin(entryId: String) {
         val pluginId = pluginIdOf(entryId) ?: return
+        if (_busyEntryId.value != null) return
         viewModelScope.launch {
-            runCatching { pluginManager.uninstall(pluginId) }
-                .onFailure { _error.value = it.message ?: it::class.java.simpleName }
-            _entries.value = runCatching { withContext(Dispatchers.IO) { aggregator.installed() } }
-                .getOrElse { _entries.value }
+            _busyEntryId.value = entryId
+            try {
+                withContext(Dispatchers.IO) {
+                    runCatching { pluginLifecycleCoordinator.uninstall(pluginId) }
+                        .onFailure { _error.value = it.message ?: it::class.java.simpleName }
+                    val refreshed = runCatching { aggregator.installed() }.getOrNull()
+                    if (refreshed != null) _entries.value = refreshed
+                }
+            } finally {
+                _busyEntryId.value = null
+            }
         }
     }
 

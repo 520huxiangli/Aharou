@@ -27,6 +27,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -182,7 +183,11 @@ internal fun OperitMarketPage(
                             contentType = { _, _ -> "operit-row" }
                         ) { index, item ->
                             LazyGroupItem(index = index, count = state.filtered.size) {
-                                OperitMarketRow(item = item, onClick = { onOpenDetail(item) })
+                                OperitMarketRow(
+                                    item = item,
+                                    installed = item.isInstalledIn(state.installedPluginIds),
+                                    onClick = { onOpenDetail(item) }
+                                )
                             }
                         }
                     }
@@ -299,7 +304,11 @@ private fun OperitCategoryChips(
 }
 
 @Composable
-private fun OperitMarketRow(item: OperitMarketListing, onClick: () -> Unit) {
+private fun OperitMarketRow(
+    item: OperitMarketListing,
+    installed: Boolean,
+    onClick: () -> Unit
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -338,6 +347,10 @@ private fun OperitMarketRow(item: OperitMarketListing, onClick: () -> Unit) {
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 OperitTypePill(item.type)
+                if (installed) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    OperitInstalledPill()
+                }
             }
             Spacer(modifier = Modifier.height(6.dp))
             Text(
@@ -383,6 +396,7 @@ internal fun OperitMarketDetailSection(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val latest = state.items.firstOrNull { it.id == item.id } ?: item
     val installing = state.installingId == latest.id
+    val installed = latest.isInstalledIn(state.installedPluginIds)
 
     LaunchedEffect(state.preview) {
         // 预览是全局单槽状态；只弹出当前条目的预览，避免 A 的结果出现在 B 的详情页
@@ -398,7 +412,7 @@ internal fun OperitMarketDetailSection(
             .padding(horizontal = Spacing.lg)
             .padding(top = Spacing.md, bottom = Spacing.xl)
     ) {
-        OperitHeaderCard(item = latest)
+        OperitHeaderCard(item = latest, installed = installed)
 
         SettingsGroupHeader(text = stringResource(R.string.plugins_section_info))
         SettingsGroup {
@@ -476,9 +490,38 @@ internal fun OperitMarketDetailSection(
             )
         }
 
+        if (installing) {
+            val progress = state.downloadProgress
+            Column(modifier = Modifier.fillMaxWidth().padding(top = Spacing.lg)) {
+                if (progress != null) {
+                    LinearProgressIndicator(
+                        progress = { progress },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = Spacing.xs),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = progress?.let { "${(it * 100).toInt()}%" }
+                            ?: stringResource(R.string.operit_market_downloading),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    TextButton(onClick = { viewModel.cancelInstall() }) {
+                        Text(stringResource(R.string.common_cancel))
+                    }
+                }
+            }
+        }
+
         Button(
             onClick = { viewModel.install(latest) },
-            enabled = latest.installable && !installing,
+            enabled = latest.installable && state.installingId == null,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(top = Spacing.lg)
@@ -494,8 +537,11 @@ internal fun OperitMarketDetailSection(
             } else {
                 Text(
                     stringResource(
-                        if (latest.installable) R.string.plugins_install
-                        else R.string.operit_market_not_installable
+                        when {
+                            !latest.installable -> R.string.operit_market_not_installable
+                            installed -> R.string.plugins_store_installed
+                            else -> R.string.plugins_install
+                        }
                     )
                 )
             }
@@ -520,7 +566,7 @@ internal fun OperitMarketDetailSection(
 }
 
 @Composable
-private fun OperitHeaderCard(item: OperitMarketListing) {
+private fun OperitHeaderCard(item: OperitMarketListing, installed: Boolean) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
@@ -562,6 +608,10 @@ private fun OperitHeaderCard(item: OperitMarketListing) {
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     OperitTypePill(item.type)
+                    if (installed) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        OperitInstalledPill()
+                    }
                 }
                 Text(
                     text = operitMetaLine(item),
@@ -591,6 +641,15 @@ private fun OperitTypePill(type: OperitMarketType) {
         text = operitTypeLabel(type),
         textColor = MaterialTheme.colorScheme.onSecondaryContainer,
         backgroundColor = MaterialTheme.colorScheme.secondaryContainer
+    )
+}
+
+@Composable
+private fun OperitInstalledPill() {
+    McpPill(
+        text = stringResource(R.string.plugins_store_installed),
+        textColor = MaterialTheme.colorScheme.primary,
+        backgroundColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
     )
 }
 

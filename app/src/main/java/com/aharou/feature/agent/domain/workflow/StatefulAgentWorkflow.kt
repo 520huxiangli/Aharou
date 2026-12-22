@@ -41,9 +41,11 @@ import com.aharou.feature.agent.domain.permission.ToolPermissionPolicyEngine
 import com.aharou.feature.agent.domain.receipt.ToolCallReceiptRepository
 import com.aharou.feature.agent.domain.prompt.SessionMemoryMode
 import com.aharou.feature.agent.domain.prompt.SystemPromptProvider
+import com.aharou.feature.agent.domain.prompt.TurnPrompt
 import com.aharou.feature.agent.domain.provider.AIProvider
 import com.aharou.feature.agent.domain.provider.AIResponse
 import com.aharou.feature.agent.domain.provider.AIStreamChunk
+import com.aharou.feature.agent.domain.provider.messageCachedInputTokens
 import com.aharou.feature.agent.domain.provider.ProviderFailoverCoordinator
 import com.aharou.feature.agent.domain.tool.AgentTool
 import com.aharou.feature.agent.domain.tool.PendingPermissionBatch
@@ -332,7 +334,7 @@ class StatefulAgentWorkflow @Inject constructor(
             val reuseMainPrefix = compactionProvider.providerId == provider.providerId && compactionProvider.model == provider.model
             return contextCompactor.compactIfNeeded(history, compactionProvider, sessionId, force = true, windowProvider = provider,
                 systemPrompt = if (reuseMainPrefix) appendMiddlewarePrompt(provider.providerId, withContext(Dispatchers.IO) { promptProvider.build(context, consumeInbox = false) }) else "",
-                tools = if (reuseMainPrefix) requestTools(tools, context.projectRoot) else emptyList(), onEvent = onEvent).compacted
+                tools = if (reuseMainPrefix) toolRegistry.requestTools(tools, context) else emptyList(), onEvent = onEvent).compacted
         } finally {
             closeProvidersSafely(listOf(provider, compactionProvider))
         }
@@ -366,7 +368,7 @@ class StatefulAgentWorkflow @Inject constructor(
         tools: List<AgentTool>,
         trigger: AgentTurnTrigger
     ): Flow<AgentEvent> = channelFlow {
-        runAgentLoop(userRequest, context, tools) { send(it) }
+        toolRegistry.withTurn(context) { runAgentLoop(userRequest, context, tools) { send(it) } }
     }.attributedToTurn(context.sessionId, trigger)
 
     /**
@@ -394,19 +396,17 @@ class StatefulAgentWorkflow @Inject constructor(
         val actionQueue = ArrayDeque<AgentAction>()
         val modeReminder = takeModeReminderIfChanged(currentContext.sessionId, currentContext.mode)
         val input = AgentMessage.UserMessage(
-            id = context.inputMessageId,
-            content = if (modeReminder == null) userRequest else "$userRequest\n\n$modeReminder",
-            images = context.inputImages
+            id = context.inputMessageId, images = context.inputImages,
+            content = if (modeReminder == null) userRequest else "$userRequest\n\n$modeReminder"
         )
         actionQueue.addLast(AgentAction.InitRequest(context.history + input))
         val ownedProviders = java.util.Collections.synchronizedSet(LinkedHashSet<AIProvider>())
         try {
             val promptStartedNs = System.nanoTime()
             FileLogger.memoryCheckpoint(TAG, "prompt.start", details = "operation=$promptStartedNs")
-            val initialMode = withContext(Dispatchers.IO) { promptProvider.memoryMode(currentContext.sessionId) }
-            val systemPrompt = withContext(Dispatchers.IO) { promptProvider.build(currentContext) }
+            val turnPrompt = withContext(Dispatchers.IO) { TurnPrompt(promptProvider, currentContext) }
             FileLogger.memoryCheckpoint(TAG, "prompt.ready", elapsedMs = (System.nanoTime() - promptStartedNs) / 1_000_000,
-                details = "operation=$promptStartedNs promptChars=${systemPrompt.length}")
+                details = "operation=$promptStartedNs promptChars=${turnPrompt.system.length}")
             val aiProvider = getEffectiveProvider(currentContext.sessionId).also { ownedProviders.add(it) }
             val metadata = modelMetadataService.resolve(aiProvider.providerId, when (aiProvider) {
                 is AnthropicAdapter -> ProviderType.ANTHROPIC
@@ -420,7 +420,7 @@ class StatefulAgentWorkflow @Inject constructor(
             val historyStartedNs = System.nanoTime()
             FileLogger.memoryCheckpoint(TAG, "history.start", details = "operation=$historyStartedNs")
             val llmBudget = LlmCallBudgetState(usageCheckpoints)
-            telemetry.historyReady(systemPrompt.length, currentTools.size, currentContext.history.size)
+            telemetry.historyReady(turnPrompt.system.length, currentTools.size, currentContext.history.size)
             FileLogger.memoryCheckpoint(TAG, "history.ready", elapsedMs = (System.nanoTime() - historyStartedNs) / 1_000_000,
                 details = "operation=$historyStartedNs messages=${currentContext.history.size} tools=${currentTools.size}")
 
@@ -450,8 +450,7 @@ class StatefulAgentWorkflow @Inject constructor(
                                 initialState = state,
                                 currentContext = currentContext,
                                 currentTools = currentTools,
-                                systemPrompt = if (initialMode == promptProvider.memoryMode(currentContext.sessionId)) systemPrompt
-                                    else withContext(Dispatchers.IO) { promptProvider.build(currentContext, consumeInbox = false) },
+                                turnPrompt = turnPrompt,
                                 aiProvider = aiProvider,
                                 ownedProviders = ownedProviders,
                                 inputBudget = inputBudget,
@@ -508,14 +507,6 @@ class StatefulAgentWorkflow @Inject constructor(
     }
 
     /** 会话是否收到了「用户打断」：peek 到就打勾并 ack 掉（一次性消费），主循环与收流两处共用。 */
-    /** 随请求发送的工具（延迟加载的 MCP 工具要 tool_search 展开过）；压缩与预算估算共用此口径。 */
-    private suspend fun requestTools(tools: List<AgentTool>, workspacePath: String? = null): List<AgentTool> {
-        val loaded = tools.filter { !it.deferredLoading || toolRegistry.isActivated(it.name, workspacePath) }
-        // 先筛延迟加载再问可用性：后者要读设置，只对真正会发出去的工具求值。
-        // 求值失败按可用处理——读不到设置不等于这个工具没配好，不能因此让它凭空消失。
-        return loaded.filter { runCatching { it.isAvailable() }.getOrDefault(true) }
-    }
-
     private fun consumeUserInterrupt(sessionId: String?): Boolean {
         if (sessionId == null) return false
         val hits = agentNotificationCenter.peek(sessionId)
@@ -529,7 +520,7 @@ class StatefulAgentWorkflow @Inject constructor(
         initialState: AgentSessionState,
         currentContext: AgentContext,
         currentTools: List<AgentTool>,
-        systemPrompt: String,
+        turnPrompt: TurnPrompt,
         aiProvider: AIProvider,
         ownedProviders: MutableSet<AIProvider>,
         inputBudget: Int,
@@ -541,60 +532,64 @@ class StatefulAgentWorkflow @Inject constructor(
     ): AgentSessionState {
         var state = initialState
         val providerInUse = aiProvider
-        val requestSystemPrompt = appendMiddlewarePrompt(providerInUse.providerId, systemPrompt)
-        val promptTools = requestTools(currentTools, currentContext.projectRoot)
+        val promptTools = toolRegistry.requestTools(currentTools, currentContext)
         val compactionProvider = resolveCompactionFallbackProvider(currentContext.sessionId)
             ?.also { ownedProviders.add(it) } ?: providerInUse
         val reuseMainPrefix = compactionProvider.providerId == providerInUse.providerId && compactionProvider.model == providerInUse.model
         val supportsVision = activeModelSupportsVision(currentContext.sessionId)
         val ocrEnabled = !supportsVision && generalSettingsRepository.ocrForTextOnlyModels()
-        val projector = RequestProjector(
-            requestSystemPrompt, promptTools, supportsVision, ocrEnabled, ocrEngine, generalSettingsRepository.contextTrimRounds()
-        )
-        val memory = withContext(Dispatchers.IO) { promptProvider.requestMemory(currentContext) }
         val masked = generalSettingsRepository.privacyMaskingEnabled()
         val scope = TurnScope.forSession(currentContext.sessionId, providerInUse.providerId, providerInUse.model)
-        budget.initialize(currentContext, projector, memory, scope, state.messages, masked)
-        var projection = projector.project(state.messages, memory)
-        val beforeTrim = projection.breakdown.total
-        val calibratedBeforeTrim = budget.baselineUsage > 0
-        if (!budget.compactionAttemptFailed) {
-            telemetry.compactionStart()
-            val compaction = contextCompactor.compactIfNeeded(state.messages, compactionProvider, currentContext.sessionId,
-                windowProvider = aiProvider, systemPrompt = if (reuseMainPrefix) requestSystemPrompt else "", tools = if (reuseMainPrefix) promptTools else emptyList(),
-                currentInputTokens = ContextTokenEstimator.forCompactionTrigger(beforeTrim, budget.baselineEstimate, budget.baselineUsage)) { event ->
-                if (event is AgentEvent.CompactionFailed) budget.compactionAttemptFailed = true
-                emit(event)
+        var history = state.messages
+        var compact = !budget.compactionAttemptFailed
+        while (true) {
+            val prefix = withContext(Dispatchers.IO) { turnPrompt.refresh(currentContext) }
+            val requestSystemPrompt = appendMiddlewarePrompt(providerInUse.providerId, turnPrompt.system)
+            val projector = RequestProjector(requestSystemPrompt, promptTools, supportsVision, ocrEnabled, ocrEngine,
+                generalSettingsRepository.contextTrimRounds(), prefix)
+            val memory = withContext(Dispatchers.IO) { promptProvider.requestMemory(currentContext) }
+            budget.initialize(currentContext, projector, memory, scope, history, masked)
+            var projection = projector.project(history, memory)
+            val beforeTrim = projection.breakdown.total
+            val calibratedBeforeTrim = budget.baselineUsage > 0
+            if (!turnPrompt.current(currentContext)) continue
+            if (compact) {
+                compact = false
+                telemetry.compactionStart()
+                val compaction = contextCompactor.compactIfNeeded(history, compactionProvider, currentContext.sessionId,
+                    windowProvider = aiProvider, systemPrompt = if (reuseMainPrefix) requestSystemPrompt else "", tools = if (reuseMainPrefix) promptTools else emptyList(),
+                    currentInputTokens = ContextTokenEstimator.forCompactionTrigger(beforeTrim, budget.baselineEstimate, budget.baselineUsage)) { event ->
+                    if (event is AgentEvent.CompactionFailed) budget.compactionAttemptFailed = true
+                    emit(event)
+                }
+                telemetry.compactionEnd(compaction.compacted, compaction.messages.size)
+                if (compaction.compacted) {
+                    state = state.copy(messages = compaction.messages)
+                    budget.resetBaseline()
+                }
+                val changed = compaction.messages !== history
+                history = compaction.messages
+                if (!turnPrompt.current(currentContext)) continue
+                if (changed) projection = projector.project(history, withContext(Dispatchers.IO) { promptProvider.requestMemory(currentContext) })
             }
-            telemetry.compactionEnd(compaction.compacted, compaction.messages.size)
-            if (compaction.messages !== state.messages) {
-                val latestMemory = withContext(Dispatchers.IO) { promptProvider.requestMemory(currentContext) }
-                projection = projector.project(compaction.messages, latestMemory)
+            if (consumeUserInterrupt(currentContext.sessionId)) {
+                actionQueue.clear()
+                return state
             }
-            if (compaction.compacted) {
-                state = state.copy(messages = compaction.messages)
-                budget.resetBaseline()
+            val predictedInput = ContextTokenEstimator.calibrated(projection.breakdown.total, budget.baselineEstimate, budget.baselineUsage)
+            emit(AgentEvent.ContextUsage(predictedInput, inputBudget, true, projection.breakdown))
+            if (!turnPrompt.current(currentContext)) continue
+            if (predictedInput >= inputBudget) {
+                actionQueue.addLast(AgentAction.LlmError("", "input_budget_exceeded"))
+                return state
             }
+            return LlmAttempt(
+                state, currentContext, currentTools, turnPrompt, providerInUse, ownedProviders,
+                inputBudget, modelMetadata, budget, actionQueue, emit, telemetry,
+                requestSystemPrompt, promptTools, compactionProvider, reuseMainPrefix, projector, projection,
+                masked, predictedInput, beforeTrim, calibratedBeforeTrim
+            ).run()
         }
-        if (consumeUserInterrupt(currentContext.sessionId)) {
-            actionQueue.clear()
-            return state
-        }
-        val requestBreakdown = projection.breakdown
-        val requestEstimate = requestBreakdown.total
-        val predictedInput = ContextTokenEstimator.calibrated(requestEstimate, budget.baselineEstimate, budget.baselineUsage)
-        emit(AgentEvent.ContextUsage(predictedInput, inputBudget, true, requestBreakdown))
-        if (predictedInput >= inputBudget) {
-            actionQueue.addLast(AgentAction.LlmError("", "input_budget_exceeded"))
-            return state
-        }
-
-        return LlmAttempt(
-            state, currentContext, currentTools, systemPrompt, providerInUse, ownedProviders,
-            inputBudget, modelMetadata, budget, actionQueue, emit, telemetry,
-            requestSystemPrompt, promptTools, compactionProvider, reuseMainPrefix, projector, projection,
-            masked, predictedInput, beforeTrim, calibratedBeforeTrim
-        ).run()
     }
 
     // 每次回退重建一份流状态。挂起点只需保留本次调用对象，避免 D8 展开庞大的局部变量状态机。
@@ -602,7 +597,7 @@ class StatefulAgentWorkflow @Inject constructor(
         private var state: AgentSessionState,
         private val currentContext: AgentContext,
         private val currentTools: List<AgentTool>,
-        private val systemPrompt: String,
+        private val turnPrompt: TurnPrompt,
         private val providerInUse: AIProvider,
         private val ownedProviders: MutableSet<AIProvider>,
         private val inputBudget: Int,
@@ -645,7 +640,7 @@ class StatefulAgentWorkflow @Inject constructor(
             persistedImages = images
             return AgentEvent.AssistantText(response.content, response.toolCalls,
                 response.reasoning.orEmpty().ifEmpty { reasoningAcc.toString() }, response.signature.orEmpty(), response.inputTokens,
-                response.outputTokens, response.cachedInputTokens, response.thinkingBlocksJson.orEmpty(),
+                response.outputTokens, response.messageCachedInputTokens(), response.thinkingBlocksJson.orEmpty(),
                 attachments, responseMessageId, kotlinx.coroutines.CompletableDeferred()).also { assistantSnapshot = it }
         }
         private suspend fun publishSnapshot() {
@@ -795,7 +790,7 @@ class StatefulAgentWorkflow @Inject constructor(
         private suspend fun completeResponse() {
             val aiResponse = finalResponse ?: AIResponse(content = acc.toString())
             val snapshot = captureSnapshot()
-            telemetry.llmStreamEnd(callId, acc.length, reasoningAcc.length, snapshot.toolCalls.size, aiResponse.stopReason, aiResponse.inputTokens, aiResponse.outputTokens, retryAttempts, aiResponse.cachedInputTokens)
+            telemetry.llmStreamEnd(callId, acc.length, reasoningAcc.length, snapshot.toolCalls.size, aiResponse.stopReason, aiResponse.inputTokens, aiResponse.outputTokens, retryAttempts, aiResponse.cachedInputTokens, aiResponse.cacheCreationTokens)
             callCompleted = true
             if (userInterruptCut) actionQueue.clear()
             if (!userInterruptCut && aiResponse.stopReason == "model_context_window_exceeded" && recoverOverflow()) return
@@ -817,9 +812,10 @@ class StatefulAgentWorkflow @Inject constructor(
         private suspend fun recoverOverflow(): Boolean {
             if (budget.overflowRecoveryAttempted) return false
             budget.overflowRecoveryAttempted = true
+            val reuse = reuseMainPrefix && turnPrompt.current(currentContext)
             val recovery = contextCompactor.compactIfNeeded(state.messages, compactionProvider,
                 currentContext.sessionId, overflowRecovery = true, windowProvider = providerInUse,
-                systemPrompt = if (reuseMainPrefix) requestSystemPrompt else "", tools = if (reuseMainPrefix) promptTools else emptyList(), currentInputTokens = predictedInput) { emit(it) }
+                systemPrompt = if (reuse) requestSystemPrompt else "", tools = if (reuse) promptTools else emptyList(), currentInputTokens = predictedInput) { emit(it) }
             if (!recovery.compacted) return false
             state = state.copy(messages = recovery.messages)
             budget.resetBaseline()
@@ -845,7 +841,7 @@ class StatefulAgentWorkflow @Inject constructor(
                     if (target != null) {
                         emit(switchedFallbackEvent(origin, target, e))
                         val fb = createStandaloneProvider(target, currentContext.sessionId).also { ownedProviders.add(it) }
-                        return executeLlmEffect(state, currentContext, currentTools, systemPrompt, fb,
+                        return executeLlmEffect(state, currentContext, currentTools, turnPrompt, fb,
                             ownedProviders, inputBudget, modelMetadata, budget, actionQueue, emit, telemetry)
                     }
                 }
@@ -975,8 +971,11 @@ class StatefulAgentWorkflow @Inject constructor(
             if (!seenSignatures.add(toolCallSignature(toolCall))) duplicateCall[index] = true
         }
 
-        val pathLocks = java.util.concurrent.ConcurrentHashMap<String, Mutex>() // 同批内写同一文件的调用按 path 取锁串行化，避免并行互相干扰
-        val ordering = BatchToolOrder.plan(toolCalls, runCatching { fileAccess.forWorkspace(initialContext.projectRoot)::toDisplayPath }.getOrNull() ?: { _: String -> null })
+        val normalizePath: (String) -> String? =
+            runCatching { fileAccess.forWorkspace(initialContext.projectRoot)::toDisplayPath }.getOrNull() ?: { _: String -> null }
+        // 仅对写类工具按归一化路径互斥加锁，同文件并发只读（readFile/diagnostics/git_blame）不误串行。
+        val pathLocks = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
+        val ordering = BatchToolOrder.plan(toolCalls, normalizePath)
         val runResults = if (toolCalls.isEmpty()) {
             emptyList()
         } else {
@@ -998,7 +997,12 @@ class StatefulAgentWorkflow @Inject constructor(
                                     tool is StreamingAgentTool -> runToolStream(tool, toolCall, currentContext) { emit(it) }
                                     else -> runToolSync(tool, toolCall, currentContext)
                                 } }
-                                val lock = (toolCall.arguments["path"] as? JsonPrimitive)?.contentOrNull?.let { pathLocks.computeIfAbsent(it) { Mutex() } }
+                                val isWriteCall = toolCall.name == "editFile" || toolCall.name == "writeFile"
+                                val lock = if (isWriteCall) {
+                                    (toolCall.arguments["path"] as? JsonPrimitive)?.contentOrNull
+                                        ?.let { raw -> normalizePath(raw) ?: raw }
+                                        ?.let { key -> pathLocks.computeIfAbsent(key) { Mutex() } }
+                                } else null
                                 runIdempotentToolCall(idempotencyStore, currentContext.sessionId, toolCall,
                                     computeSignature = { toolCallSignature(toolCall) },
                                     conflict = { ToolRunResult(toolError(toolCall, "同一工具调用 id 的参数与上次不同，已拒绝重跑。", TOOL_CALL_ARGUMENT_MISMATCH_CODE), true) }
@@ -1084,12 +1088,15 @@ class StatefulAgentWorkflow @Inject constructor(
             batchResults[batchResults.lastIndex] = last.copy(result = injected)
         }
 
-        // 逐个推送完成事件（保持与 batchToolCalls 一致顺序），并进入收尾。
-        batchResults.forEach { br ->
+        // 按原顺序推送完成事件，然后并发等待所有持久化完成信号，避免 N 条结果串行等落库。
+        val persistWaiters = batchResults.map { br ->
             val persisted = kotlinx.coroutines.CompletableDeferred<Unit>()
             emit(AgentEvent.ToolCallFinished(br.id, br.toolName, br.result, br.isError,
                 attachments = br.attachments, persisted = persisted))
-            withTimeoutOrNull(PERSIST_WAIT_MS) { persisted.await() }
+            persisted
+        }
+        if (persistWaiters.isNotEmpty()) {
+            withTimeoutOrNull(PERSIST_WAIT_MS) { persistWaiters.awaitAll() }
         }
         if (notifySessionId != null && notifications.isNotEmpty()) {
             agentNotificationCenter.ack(notifySessionId, notifications.map { it.seq })
@@ -1099,9 +1106,9 @@ class StatefulAgentWorkflow @Inject constructor(
         return currentContext
     }
 
-    /** 工具调用的去重签名：同名且参数完全相同才算重复。 */
+    /** 工具调用的去重签名：去掉人话标题后按工具名与规范参数比对，防止仅改 tool_title 绕过去重。 */
     private fun toolCallSignature(toolCall: ToolCall): String =
-        toolCall.name + "\u0000" + JsonObject(toolCall.arguments).toString()
+        toolCall.name + "\u0000" + JsonObject(com.aharou.feature.agent.domain.tool.stripToolTitle(toolCall.arguments)).toString()
 
     private fun toolError(call: ToolCall, message: String, code: String): String = try {
         toolOutputStore.process(call.name, call.id, ToolResult.Error(message, code).redactWith(vault)).toTransportString()

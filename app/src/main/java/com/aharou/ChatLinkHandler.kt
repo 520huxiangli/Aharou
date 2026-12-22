@@ -14,7 +14,7 @@ import androidx.compose.ui.platform.UriHandler
 internal class FileAwareUriHandler(
     private val delegate: UriHandler,
     private val onOpenUrl: (String) -> Unit,
-    private val toFileUrl: (path: String) -> String?,
+    private val onOpenHtmlFile: (path: String, fallback: () -> Unit) -> Unit,
     private val onOpenFile: (path: String, line: Int) -> Unit
 ) : UriHandler {
     override fun openUri(uri: String) {
@@ -29,12 +29,10 @@ internal class FileAwareUriHandler(
             return
         }
         val (path, line) = splitPathAndLine(filePath)
-        // 本地 HTML 文件 → 内置浏览器渲染预览；解析不到真实文件时退回编辑器。
+        // 本地/远程 HTML 文件走异步解析：远程 SSH 下 copyToLocal 涉及 SFTP 网络 IO，禁止在主线程同步阻塞。
         if (isHtmlPath(path)) {
-            toFileUrl(path)?.let { url ->
-                onOpenUrl(url)
-                return
-            }
+            onOpenHtmlFile(path) { onOpenFile(path, line) }
+            return
         }
         onOpenFile(path, line)
     }

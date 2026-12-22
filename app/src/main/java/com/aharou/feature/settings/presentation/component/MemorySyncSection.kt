@@ -48,15 +48,13 @@ internal fun MemorySyncSection(viewModel: MemorySyncViewModel = hiltViewModel())
     val context = LocalContext.current
     val syncing by viewModel.syncing.collectAsStateWithLifecycle()
     val outcome by viewModel.outcome.collectAsStateWithLifecycle()
+    val hasToken by viewModel.hasToken.collectAsStateWithLifecycle()
 
     var repoUrl by remember { mutableStateOf(viewModel.repoUrl()) }
     var lastResult by remember { mutableStateOf(viewModel.lastResult()) }
     var autoSync by remember { mutableStateOf(viewModel.autoSyncEnabled()) }
     var editingRepo by remember { mutableStateOf(false) }
     var editingToken by remember { mutableStateOf(false) }
-    var hasToken by remember { mutableStateOf(false) }
-    // 凭据查询是挂起的，取值不能写在 remember 初始化里（那会在组合期同步等）。
-    LaunchedEffect(Unit) { hasToken = viewModel.hasToken() }
     var lastCounts by remember { mutableStateOf<SyncCounts?>(null) }
     var pendingDeletions by remember { mutableStateOf(viewModel.pendingDeletions()) }
 
@@ -217,9 +215,9 @@ internal fun MemorySyncSection(viewModel: MemorySyncViewModel = hiltViewModel())
             },
             confirmButton = {
                 TextButton(onClick = {
-                    viewModel.saveToken(draft)
-                    hasToken = draft.isNotBlank()
-                    editingToken = false
+                    if (viewModel.saveToken(draft)) {
+                        editingToken = false
+                    }
                 }) {
                     Text(stringResource(R.string.memory_edit_save))
                 }

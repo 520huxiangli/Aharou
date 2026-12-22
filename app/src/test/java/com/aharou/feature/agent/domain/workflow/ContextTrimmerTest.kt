@@ -44,6 +44,26 @@ class ContextTrimmerTest {
     }
 
     @Test
+    fun appendingRoundsMovesThePrefixOnlyAtBatchBoundaries() {
+        val history = rounds(21)
+        val expectedStarts = listOf(0, 4, 4, 4, 4, 8, 8, 8, 8, 12)
+        expectedStarts.forEachIndexed { offset, start ->
+            val end = 12 + offset
+            val projection = history.take(end * 4).trimToRecentRounds(12)
+            assertEquals(history.subList(start * 4, end * 4), projection)
+            assertTrue(projection.size <= 12 * 4)
+        }
+    }
+
+    @Test
+    fun smallWindowsAlwaysKeepTheCurrentTurnAndRespectTheLimit() {
+        for (limit in 1..5) {
+            val messages = rounds(limit + 1)
+            assertEquals(messages.drop(4), messages.trimToRecentRounds(limit))
+        }
+    }
+
+    @Test
     fun neverSplitsToolCallFromItsResult() {
         val messages = rounds(3)
         val trimmed = messages.trimToRecentRounds(1)

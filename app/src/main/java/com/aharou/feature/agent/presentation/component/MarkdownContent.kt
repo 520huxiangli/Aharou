@@ -116,7 +116,18 @@ internal class WeightedLruCache<K, V>(
     }
 
     @Synchronized
-    fun snapshot(): List<Pair<K, V>> = entries.map { it.key to it.value }
+    fun findBest(predicate: (K, V) -> Int): V? {
+        var bestMatch: V? = null
+        var bestScore = 0
+        for ((key, value) in entries) {
+            val score = predicate(key, value)
+            if (score > bestScore) {
+                bestScore = score
+                bestMatch = value
+            }
+        }
+        return bestMatch
+    }
 
     @Synchronized
     fun size(): Int = entries.size
@@ -221,15 +232,9 @@ internal class MarkdownRenderCache(
     fun getBestPrefix(text: String): MarkdownParseState.Success? {
         val exact = get(text)
         if (exact != null) return exact
-        var bestMatch: MarkdownParseState.Success? = null
-        var bestLength = 0
-        for ((key, value) in parsedStates.snapshot()) {
-            if (key.length in (bestLength + 1)..text.length && text.startsWith(key)) {
-                bestMatch = value
-                bestLength = key.length
-            }
+        return parsedStates.findBest { key, _ ->
+            if (key.length in 1..text.length && text.startsWith(key)) key.length else 0
         }
-        return bestMatch
     }
 
     fun put(state: MarkdownParseState.Success) {
@@ -379,19 +384,20 @@ internal fun MarkdownContent(
             rememberMarkdownState(content = processed, retainState = retainState)
         }
         val parseState by mdState.state.collectAsState()
-        val cachedState = if (cacheEnabled) cache?.get(processed) else null
-        val prefixFallback = if (cacheEnabled) cache?.getBestPrefix(processed) else null
         // 委托属性不能智能转换，先取局部快照再判断
         val currentState = parseState
+        val exactMatched = currentState is MarkdownParseState.Success && currentState.content == processed
+        val cachedState = if (!exactMatched && cacheEnabled) cache?.get(processed) else null
         val parsedState: MarkdownParseState? = when {
-            currentState is MarkdownParseState.Success && currentState.content == processed -> currentState
+            exactMatched -> currentState
             cachedState != null -> cachedState
             currentState is MarkdownParseState.Success -> null
             else -> currentState
         }
 
+        // 只在需要前缀兜底（未命中精确解析且当前无已记住的成功态）时才查一次前缀，避免每次重组扫整表。
         var lastSuccessState by remember(cacheEnabled, retainState) {
-            mutableStateOf<MarkdownParseState.Success?>(if (retainState) prefixFallback else null)
+            mutableStateOf<MarkdownParseState.Success?>(null)
         }
         if (parsedState is MarkdownParseState.Success) {
             if (retainState) lastSuccessState = parsedState
@@ -400,9 +406,10 @@ internal fun MarkdownContent(
 
         val candidate: MarkdownParseState.Success? = when (parsedState) {
             is MarkdownParseState.Success -> parsedState
-            is MarkdownParseState.Loading -> if (retainState) lastSuccessState ?: prefixFallback else null
+            is MarkdownParseState.Loading, null -> if (retainState) {
+                lastSuccessState ?: if (cacheEnabled) cache?.getBestPrefix(processed) else null
+            } else null
             is MarkdownParseState.Error -> null
-            null -> if (retainState) lastSuccessState ?: prefixFallback else null
         }
 
         // 选字时沿用上一帧实际显示的节点（包括纯文本占位），避免异步解析替换掉选区锚点。
@@ -451,19 +458,23 @@ internal fun MarkdownContent(
                 // 外层 SelectionContainer（MessageBubbles）统一负责选区；超长助手消息已由
                 // AIChatPanel 拆成多条有界 item，不存在超长单 item 的选区树/交互失效问题。
                 codeFence = {
+                    // 流式期间（cacheEnabled = false）前序已闭合代码块内容不再增长，复用高亮缓存；
+                    // 仅末尾还在生长的未闭合围栏跳过缓存，避免每帧往 LRU 里塞残缺前缀。
+                    val useHighlightCache = cacheEnabled || it.node.endOffset < it.content.length
                     MarkdownCodeFence(
                         content = it.content,
                         node = it.node,
                     ) { code, language, style ->
-                        ArtifactAwareCodeBlock(code, language, style, highlightsBuilder, showHeader = true, cacheEnabled = cacheEnabled)
+                        ArtifactAwareCodeBlock(code, language, style, highlightsBuilder, showHeader = true, cacheEnabled = useHighlightCache)
                     }
                 },
                 codeBlock = {
+                    val useHighlightCache = cacheEnabled || it.node.endOffset < it.content.length
                     MarkdownCodeBlock(
                         content = it.content,
                         node = it.node,
                     ) { code, language, style ->
-                        ArtifactAwareCodeBlock(code, language, style, highlightsBuilder, showHeader = true, cacheEnabled = cacheEnabled)
+                        ArtifactAwareCodeBlock(code, language, style, highlightsBuilder, showHeader = true, cacheEnabled = useHighlightCache)
                     }
                 },
                 // 库自带的表格按固定单元宽算总宽，列多时每列被压成竖排；改用带最小列宽的实现。

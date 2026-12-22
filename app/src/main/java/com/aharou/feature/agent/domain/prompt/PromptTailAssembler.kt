@@ -77,24 +77,25 @@ internal object PromptTailAssembler {
             }
         }
 
-        // 人格与核心档案是用户外置文件，不属于「内置提示词片段」，也不受占位符控制。
-        add(tail.soul)
-        add(tail.archive)
+        // 严格按稳定性梯度从最稳到最易变排列，最大化多轮 KV Cache 前缀命中：
+        // 静态基线 → projectRules → projectIndex → workspaceType → skills → subAgents → teams
+        // → memories(纪律) → soul → archive(稳定核心) → workspace → rules(仅静态清单)
+        // → remoteMode → modelIdentity → time → workspaceChange（inbox 移至当轮 user 前缀；保留兼容字段末尾兜底）。
+        if (PromptVars.PROJECT_RULES_VAR !in rawText) add(tail.projectRules)
+        add(tail.projectIndex)
+        add(tail.workspaceType)
         if (PromptVars.SKILLS_VAR !in rawText) add(tail.skills)
         if (PromptVars.SUBAGENTS_VAR !in rawText) add(tail.subAgents)
         add(tail.teams)
         if (PromptVars.MEMORY_VAR !in rawText) add(tail.memories)
-        if (PromptVars.PROJECT_RULES_VAR !in rawText) add(tail.projectRules)
+        add(tail.soul)
+        add(tail.archive)
         if (PromptVars.WORKSPACE_VAR !in rawText) add(tail.workspace)
         if (PromptVars.RULES_VAR !in rawText) add(tail.rules)
-        // 远程模式说明压在 workspaceType 之前：先讲清「命令落在服务器上」，再讲工程规约，与阅读顺序一致。
         add(tail.remoteMode)
-        add(tail.workspaceType)
-        add(tail.projectIndex)
-        // 模型身份在会话内稳定，但切模型会变，压在变化区靠后。
         add(tail.modelIdentity)
-        add(tail.inbox)
         if (PromptVars.DATE_VAR !in rawText) add(tail.time)
         add(tail.workspaceChange)
+        add(tail.inbox)
     }
 }

@@ -43,6 +43,11 @@ fun boundedJsonForParse(raw: String, maxChars: Int = MAX_PARSED_JSON_CHARS): Str
 /**
  * 把较早且已完整落盘的工具结果换成一句引用，减少长会话里反复重发的体积。
  *
+ * 采用批次水位折叠：当 `keepRecent > 0` 时，按每满 `keepRecent` 条步进一次
+ * （`foldCount = ((toolIndexes.size - keepRecent) / keepRecent) * keepRecent`），
+ * 避免每新增 1 条工具结果就改写第 `N - keepRecent` 条历史消息从而打碎中段前缀缓存；
+ * `keepRecent <= 0`（如压缩尾部强制折叠）时全部折叠。
+ *
  * 只动带 `output_path` 的条目（[com.aharou.feature.agent.domain.tool.ToolOutputStore] 超长时落盘并打标），
  * 模型需要内容时能自己 readFile 取回来，语义不丢；没落盘（本来就不长）的保持原样。
  * 结果里已无 `output_path` 的条目不会被重复折叠，所以每轮调用是幂等的。
@@ -50,7 +55,13 @@ fun boundedJsonForParse(raw: String, maxChars: Int = MAX_PARSED_JSON_CHARS): Str
 fun foldStoredToolResults(messages: List<AgentMessage>, keepRecent: Int = KEEP_RECENT_TOOL_RESULTS): List<AgentMessage> {
     val toolIndexes = messages.indices.filter { messages[it] is AgentMessage.ToolResultMessage }
     if (toolIndexes.size <= keepRecent) return messages
-    val foldable = toolIndexes.dropLast(keepRecent).toHashSet()
+    val foldCount = if (keepRecent <= 0) {
+        toolIndexes.size
+    } else {
+        ((toolIndexes.size - keepRecent) / keepRecent) * keepRecent
+    }
+    if (foldCount <= 0) return messages
+    val foldable = toolIndexes.take(foldCount).toHashSet()
     var changed = false
     val folded = messages.mapIndexed { index, message ->
         if (index !in foldable) return@mapIndexed message

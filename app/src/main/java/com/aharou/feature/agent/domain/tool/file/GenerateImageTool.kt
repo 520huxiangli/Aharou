@@ -69,6 +69,7 @@ class GenerateImageTool @Inject constructor(
 ) : AbstractContextualTool() {
 
     override val name = "generateImage"
+    override val deferredLoading: Boolean = true
     override val description = "根据文本描述生成图片并在聊天区展示给用户。支持指定尺寸与张数，可选通过 output_path 同时保存为工作区文件。"
     override val permissionPolicy = ToolPermissionPolicy.ASK
     override val capabilities = setOf(ToolCapability.NETWORK_WRITE, ToolCapability.WRITE_WORKSPACE)

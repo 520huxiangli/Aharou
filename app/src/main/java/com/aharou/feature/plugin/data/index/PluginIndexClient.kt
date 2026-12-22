@@ -201,7 +201,7 @@ class PluginIndexClient @Inject constructor(
         onProgress: (Float) -> Unit = {},
         registerCall: (okhttp3.Call) -> Unit = {}
     ): DownloadedPluginPackage = withContext(Dispatchers.IO) {
-        if (asset.size <= 0 || asset.size > MAX_ARCHIVE_BYTES) {
+        if (asset.size > MAX_ARCHIVE_BYTES) {
             throw PluginIndexException("资产大小非法: ${asset.size}")
         }
         val request = Request.Builder().url(accelerated(asset.url)).build()
@@ -213,7 +213,11 @@ class PluginIndexClient @Inject constructor(
             call.await().use { response ->
                 if (!response.isSuccessful) throw PluginIndexException("插件包下载失败: HTTP ${response.code}")
                 val body = response.body ?: throw PluginIndexException("插件包响应为空")
-                val total = body.contentLength().takeIf { it > 0 } ?: asset.size
+                val declared = body.contentLength()
+                if (declared > MAX_ARCHIVE_BYTES) {
+                    throw PluginIndexException("资产大小非法: $declared")
+                }
+                val total = declared.takeIf { it > 0 } ?: asset.size.takeIf { it > 0 }
                 var received = 0L
                 body.byteStream().use { input ->
                     file.outputStream().buffered().use { output ->
@@ -221,13 +225,21 @@ class PluginIndexClient @Inject constructor(
                         while (true) {
                             val read = input.read(buffer)
                             if (read < 0) break
-                            output.write(buffer, 0, read)
                             received += read
-                            onProgress((received.toFloat() / total).coerceIn(0f, 1f))
+                            if (received > MAX_ARCHIVE_BYTES) {
+                                throw PluginIndexException("插件包超过大小限制: $received/$MAX_ARCHIVE_BYTES")
+                            }
+                            output.write(buffer, 0, read)
+                            if (total != null) {
+                                onProgress((received.toFloat() / total).coerceIn(0f, 1f))
+                            }
                         }
                     }
                 }
-                if (received != asset.size) {
+                if (received == 0L) {
+                    throw PluginIndexException("插件包响应为空")
+                }
+                if (asset.size > 0 && received != asset.size) {
                     throw PluginIndexException("插件包大小不符: $received/${asset.size}")
                 }
                 onProgress(1f)
@@ -241,13 +253,14 @@ class PluginIndexClient @Inject constructor(
         DownloadedPluginPackage(file, asset)
     }
 
-    /** 仓库内托管的包没有大小字段，用 HEAD 取一次 Content-Length。 */
-    private fun headContentLength(url: String): Long {
-        val request = Request.Builder().url(url).head().build()
-        http.newCall(request).execute().use { response ->
+    /** 仓库内托管的包没有大小字段，用 HEAD 取一次 Content-Length；服务端不返回时返回 -1 交由流式下载按上限校验。 */
+    private suspend fun headContentLength(url: String): Long {
+        val request = Request.Builder().url(accelerated(url)).head().build()
+        http.newCall(request).await().use { response ->
             if (!response.isSuccessful) throw NoMatchingReleaseException("插件包不可用: HTTP ${response.code}")
-            return response.header("Content-Length")?.toLongOrNull()
-                ?: throw NoMatchingReleaseException("插件包大小未知")
+            val length = response.header("Content-Length")?.toLongOrNull() ?: return -1L
+            if (length > MAX_ARCHIVE_BYTES) throw PluginIndexException("资产大小非法: $length")
+            return length
         }
     }
 

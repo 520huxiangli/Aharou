@@ -428,8 +428,12 @@ private fun DownloadImageRow(
                         modifier = Modifier.fillMaxWidth()
                     )
                     Text(
-                        text = "${formatBytes(d.bytesRead)} / " +
-                            (if (d.totalBytes > 0) formatBytes(d.totalBytes) else "?"),
+                        text = buildString {
+                            append(formatBytes(d.bytesRead))
+                            append(" / ")
+                            append(if (d.totalBytes > 0) formatBytes(d.totalBytes) else "?")
+                            if (d.bytesPerSec > 0) append(" · ${formatBytes(d.bytesPerSec)}/s")
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 2.dp)
@@ -589,8 +593,12 @@ private fun ImageDetailSheet(
                     Column {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                text = "${formatBytes(d.bytesRead)} / " +
-                                    (if (d.totalBytes > 0) formatBytes(d.totalBytes) else "?"),
+                                text = buildString {
+                                    append(formatBytes(d.bytesRead))
+                                    append(" / ")
+                                    append(if (d.totalBytes > 0) formatBytes(d.totalBytes) else "?")
+                                    if (d.bytesPerSec > 0) append(" · ${formatBytes(d.bytesPerSec)}/s")
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.weight(1f)

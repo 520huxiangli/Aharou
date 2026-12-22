@@ -34,7 +34,7 @@ class RequestProjectionTest {
         val user = AgentMessage.UserMessage(content = "request")
         val old = AgentMessage.ToolResultMessage(toolName = "sample",
             result = """{"output_path":"/stored.log","data":"${"x".repeat(12000)}"}""")
-        val history = listOf(user, old) + List(8) { old.copy(id = "recent-$it") }
+        val history = listOf(user, old) + List(15) { old.copy(id = "recent-$it") }
         val request = projector.project(history, memory)
         assertTrue((request.messages.first() as AgentMessage.UserMessage).content.contains(memory.content))
         val folded = request.messages[1] as AgentMessage.ToolResultMessage

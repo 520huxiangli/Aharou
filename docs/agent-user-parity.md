@@ -6,7 +6,7 @@
 
 - 内置工具的唯一注册点是 `app/src/main/java/com/aharou/di/AgentModule.kt:472-517`，共 **42 个**：`readFile` `sendFile` `sendToChat` `send_im_message` `viewImage` `writeFile` `editFile` `generateImage` `Bash` `Shizuku` `terminal` `list` `search` `loadSkill` `loadRule` `knowledge_search` `askUserQuestion` `manageMcp` `tool_search` `websearch` `webfetch` `planMode` `todo` `memory` `task` `messageParent` `browser` `napcat` `maibot` `config` `vscreen` `a11y` `open_app` `check_dependencies` `sessions` `device` `phone_call` `personal_context` `diagnostics` `git_blame` `mcp_app` `app_knowledge`。
 - MCP 工具在连接时动态注册（`feature/agent/domain/mcp/McpManager.kt:266`，卸载见 `:272` / `:354`）。
-- 每轮注入：`StatefulAgentWorkflow.kt:315` 取全部工具，`:566` 只过滤 `deferredLoading`（当前只有 MCP 工具延迟）；所以**内置的 42 个工具都在第一轮索引里**，MCP 工具要靠 `tool_search` 展开（`ToolSearchTool.kt:48`）。
+- 工具注册不等于首轮可见。`ToolRegistry.requestTools` 选择常驻工具和已展开的按需工具。除了 MCP，`napcat`、`maibot`、`personal_context`、`phone_call`、`generateImage`、`mcp_app` 也需通过 `tool_search` 按需展开。
 - `config`（`di/AgentModule.kt:501`，实现 `feature/agent/domain/tool/config/ConfigTool.kt`）是一层**通用配置接口**：agent 能改什么，取决于 `ConfigRegistry` 里注册了哪些字段，注册入口集中在 `AIEditorApp.kt:334-360`（26 个 `Config*Fields`）。下文写“config `path`”即指这条路径。
 - `config get providers.<id>.credential_status` 返回本机静态认证方式、填写状态与正权重候选数，不执行网络验证，也不授予远端服务使用权。读取 `api_key`、`api_keys`、`proxy_password` 可从 `configured` 判断是否填写，原 `value` 仍为掩码。授权读取明文及审计机制不变。
 - 关于页的 `app.auto_check_update`、`app.auto_download_update`、`app.auto_install_update`、`app.update_channel` 由 `ConfigAppFields` 和界面共同写入 `UpdateCheckSettingsRepository`。`AppUpdateController` 监听同一份状态，下载不依赖弹窗，自动安装等待主会话、斜杠命令、子代理与后台终端空闲。
@@ -50,6 +50,10 @@
 | 使用统计/冷记忆清单 | 未找到独立界面（只在 `memory` 工具的 `stats` 里） | 有 | `memory` `action=stats` | 反向：agent 有、用户没有 |
 
 ## 3. 工作区 / 文件
+
+本地容器额外挂载：侧栏「文件」和 Agent 的 `list`、`readFile` 通过 `LocalFileAccess` 使用工作区镜像的挂载映射。挂载目标即使在镜像中没有占位目录，也能从父目录展开；嵌套挂载按最深路径匹配。侧栏删除、改名或覆盖挂载入口不等于操作宿主源目录，解除绑定请在容器设置中进行。已启动的终端需新开标签才能使用新绑定。
+
+`diagnostics` 与编辑器共享轻量语法检查，支持 Python、Lua、Shell、JavaScript、JSON。类型不支持返回 `supported=false`，支持类型但文件超过 512 KiB 返回 `skipped=true`。不是语言服务器的完整语义检查。
 
 侧栏文件搜索按原文匹配，切换工作区会用原关键词重新查找，旧结果不能再打开。对应 `FileSearchViewModel.kt:46`、`ChatDrawer.kt:388` 和 `WorkspaceSearchEngine.kt:148`。Agent 的 `search` 工具仍使用 ripgrep 参数，按原文查找可传 `-F`。
 

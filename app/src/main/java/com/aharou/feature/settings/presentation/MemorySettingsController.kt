@@ -17,6 +17,8 @@ import javax.inject.Singleton
 import com.aharou.feature.agent.domain.memory.MemoryWriteResult
 import com.aharou.feature.agent.domain.memory.MemoryConflictSide
 import com.aharou.feature.agent.domain.memory.MemorySource
+import com.aharou.feature.agent.domain.memory.isLocalSideConflict
+import com.aharou.feature.agent.domain.memory.MemoryFileStorage
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,6 +35,13 @@ enum class DistillOutcome { WRITTEN, NOTHING }
  * 给枚举而不是文案：界面文案在 strings.xml，这一层不硬编码中文。
  */
 enum class MemoryActionError { NO_WORKSPACE, SAVE_FAILED, DELETE_FAILED, RESTORE_FAILED, STALE }
+
+/** 跨设备冲突时从同目录 `archive/remote-<name>.md` 读出的远端版本预览。 */
+internal class RemoteConflictPreview(val memory: Memory) {
+    val archiveFileName = requireNotNull(memory.file).name
+    val description = memory.description
+    val content = memory.content
+}
 
 internal enum class MemoryFilter { ALL, PENDING, CONFLICT }
 
@@ -192,6 +201,10 @@ class MemorySettingsController @Inject constructor(
                 expectedVersion = if (original == null) MemorySource.VERSION_NEW else original.version.ifBlank { null },
             )
         }
+        return finishSave(result)
+    }
+
+    private suspend fun finishSave(result: MemoryWriteResult): Boolean {
         _actionError.value = when (result) {
             MemoryWriteResult.Success -> null
             is MemoryWriteResult.VersionConflict -> MemoryActionError.STALE
@@ -219,6 +232,41 @@ class MemorySettingsController @Inject constructor(
         _actionError.value = if (restored) null else MemoryActionError.RESTORE_FAILED
         if (restored) refresh()
         return restored
+    }
+
+    /** 读取单条归档的原文供界面预览；只读不改状态。 */
+    internal suspend fun readArchive(page: MemoryPage, fileName: String): String? {
+        if (page.scope == MemoryScope.PROJECT && page.root == null) return null
+        return withContext(Dispatchers.IO) {
+            runCatching { memoryRepository.readArchive(fileName, page.scope, page.root) }.getOrNull()
+        }
+    }
+
+    internal suspend fun readRemoteConflict(page: MemoryPage, memory: Memory): RemoteConflictPreview? {
+        val local = page.resolve(memory) ?: return null
+        if (page.scope == MemoryScope.PROJECT && page.root == null) return null
+        return withContext(Dispatchers.IO) {
+            runCatching { MemoryFileStorage.readRemoteConflict(local)?.let(::RemoteConflictPreview) }.getOrNull()
+        }
+    }
+
+    internal suspend fun resolveRemoteConflict(
+        page: MemoryPage,
+        memory: Memory,
+        remote: RemoteConflictPreview?,
+        useRemote: Boolean,
+    ): Boolean {
+        if (!current(page)) return false
+        val local = page.resolve(memory)
+        if (local == null || local.file != memory.file || !isLocalSideConflict(local)) {
+            _actionError.value = MemoryActionError.STALE
+            return false
+        }
+        val result = withContext(Dispatchers.IO) {
+            runCatching { MemoryFileStorage.resolveRemoteConflict(local, remote?.memory, useRemote) }
+                .getOrElse { MemoryWriteResult.Failure("SAVE_FAILED", it.message.orEmpty()) }
+        }
+        return finishSave(result)
     }
 
     /**

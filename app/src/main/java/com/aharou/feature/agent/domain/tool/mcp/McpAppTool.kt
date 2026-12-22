@@ -3,11 +3,14 @@ package com.aharou.feature.agent.domain.tool.mcp
 import android.content.Context
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.mcp.McpAppGateway
+import com.aharou.feature.agent.domain.mcp.McpManager
+import com.aharou.feature.agent.domain.mcp.McpServerStatus
 import com.aharou.feature.agent.domain.tool.AgentTool
 import com.aharou.feature.agent.domain.tool.ParameterType
 import com.aharou.feature.agent.domain.tool.ToolParameter
 import com.aharou.feature.agent.domain.tool.ToolResult
 import com.aharou.feature.agent.presentation.mcpapp.McpAppActivity
+import dagger.Lazy
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -30,6 +33,7 @@ import kotlinx.serialization.json.put
 class McpAppTool @Inject constructor(
     @param:ApplicationContext private val context: Context,
     private val gateway: McpAppGateway,
+    private val mcpManagerLazy: Lazy<McpManager>,
 ) : AgentTool() {
 
     private companion object {
@@ -38,6 +42,13 @@ class McpAppTool @Inject constructor(
     }
 
     override val name = "mcp_app"
+
+    override val deferredLoading: Boolean = true
+
+    override suspend fun isAvailable(): Boolean =
+        runCatching {
+            mcpManagerLazy.get().statuses.value.any { it.state == McpServerStatus.State.CONNECTED }
+        }.getOrDefault(false)
 
     override val description =
         "打开 MCP server 提供的界面（server 用 resources 暴露 HTML 页面时才有）。action 取值：" +

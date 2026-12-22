@@ -32,6 +32,8 @@ class LocalFileAccessTest {
         every { pathMapper.toHostFile(any(), any()) } answers { File(tmp.root, firstArg<String>()) }
         every { pathMapper.resolveFile(any(), any(), any()) } answers { File(tmp.root, firstArg<String>()) }
         every { pathMapper.toContainerPath(any(), any()) } answers { firstArg<String>() }
+        every { pathMapper.mountChildren(any(), any()) } returns emptyMap()
+        every { pathMapper.resolveMutationTarget(any(), any()) } answers { File(tmp.root, firstArg<String>()) }
         return LocalFileAccess(pathMapper)
     }
 

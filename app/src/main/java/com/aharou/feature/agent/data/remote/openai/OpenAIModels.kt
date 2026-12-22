@@ -95,13 +95,11 @@ data class Usage(
     val prompt_tokens: Int,
     val completion_tokens: Int,
     val total_tokens: Int,
-    val prompt_tokens_details: PromptTokensDetails? = null
+    val prompt_tokens_details: PromptTokensDetails? = null,
+    val prompt_cache_hit_tokens: Int? = null
 )
 
-/**
- * Chat Completions 的输入 token 明细：cached_tokens 为命中缓存的部分，
- * cache_write_tokens 为写入缓存的部分（GPT-5.6 起才有、按高于输入价计费）。
- */
+/** 两项都是 prompt_tokens 的明细，不能重复加进总量。 */
 data class PromptTokensDetails(
     val cached_tokens: Int? = null,
     val cache_write_tokens: Int? = null

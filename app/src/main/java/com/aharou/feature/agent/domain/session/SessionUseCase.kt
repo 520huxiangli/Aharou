@@ -10,6 +10,7 @@ import com.aharou.feature.agent.data.local.entity.ChatSessionEntity
 import com.aharou.feature.agent.domain.checkpoint.CheckpointManager
 import com.aharou.feature.agent.domain.model.AgentMode
 import com.aharou.feature.agent.domain.model.ReasoningEffort
+import com.aharou.feature.agent.domain.tool.ToolRegistry
 import com.aharou.feature.agent.presentation.MessageRole
 import dagger.Lazy
 import java.util.ArrayDeque
@@ -29,7 +30,8 @@ class SessionUseCase private constructor(
     private val todoItemDao: TodoItemDao?,
     private val agentTaskDao: AgentTaskDao?,
     private val toolCallReceiptDao: ToolCallReceiptDao?,
-    private val checkpointManagerProvider: (() -> CheckpointManager)?
+    private val checkpointManagerProvider: (() -> CheckpointManager)?,
+    private val toolRegistry: Lazy<ToolRegistry>? = null
 ) {
     /**
      * Hilt 注入入口：用 [Lazy] 延迟取 [CheckpointManager]，切断
@@ -43,7 +45,8 @@ class SessionUseCase private constructor(
         todoItemDao: TodoItemDao,
         agentTaskDao: AgentTaskDao,
         toolCallReceiptDao: ToolCallReceiptDao,
-        checkpointManager: Lazy<CheckpointManager>
+        checkpointManager: Lazy<CheckpointManager>,
+        toolRegistry: Lazy<ToolRegistry>
     ) : this(
         chatSessionDao = chatSessionDao,
         agentMessageDao = agentMessageDao,
@@ -51,7 +54,8 @@ class SessionUseCase private constructor(
         todoItemDao = todoItemDao,
         agentTaskDao = agentTaskDao,
         toolCallReceiptDao = toolCallReceiptDao,
-        checkpointManagerProvider = { checkpointManager.get() }
+        checkpointManagerProvider = { checkpointManager.get() },
+        toolRegistry = toolRegistry
     )
 
     /** 兼容既有三参单测构造。 */
@@ -183,7 +187,7 @@ class SessionUseCase private constructor(
         targetIds.chunked(SQL_ID_CHUNK).forEach { chunk ->
             if (chunk.size == 1) chatSessionDao.delete(chunk[0]) else chatSessionDao.deleteByIds(chunk)
         }
-        createdSessionIds.removeAll(targetIds.toSet())
+        forgetSessions(targetIds)
         return targetIds
     }
 
@@ -199,8 +203,14 @@ class SessionUseCase private constructor(
         extraDescendantIds.chunked(SQL_ID_CHUNK).forEach { chunk ->
             chatSessionDao.deleteByIds(chunk)
         }
-        createdSessionIds.removeAll(allSessionIds.toSet())
+        forgetSessions(allSessionIds)
         return allSessionIds.size
+    }
+
+    private fun forgetSessions(ids: List<String>) {
+        val removed = ids.toSet()
+        createdSessionIds.removeAll(removed)
+        toolRegistry?.get()?.releaseSessions(removed)
     }
 
     /** BFS 收集根与全部多层后代子会话 ID，通过 visited 集合防止异常脏数据成环。 */

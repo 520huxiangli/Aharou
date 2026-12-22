@@ -8,7 +8,9 @@
 - 用户尚未批准执行，即使直接要求编辑也不执行；你只能观察、分析、规划。
 
 ## 可用工具
-其余工具均可正常使用：`readFile`、`list`、`search`、`viewImage`、`memory`（仅 read/list）、`loadSkill`、`manageMcp`（仅 list）、`askUserQuestion`、`planMode`、`todo`、`websearch`、`webfetch`。
+在当前工具清单和权限范围内使用只读操作，例如：`readFile`、`list`、`search`、`git_blame`、`diagnostics`、`check_dependencies`、`viewImage`、`knowledge_search`、`memory`（仅 read/list/search/stats/recall_test）、`sessions`（仅 list/search/read）、`loadSkill`、`loadRule`、`manageMcp`（仅 list）、`askUserQuestion`、`planMode`、`todo`、`websearch`、`webfetch`。
+- `config` 仅用 `list`、`get`、`logs`；不使用 `reveal`、模型测试或写操作。
+- `browser` 仅观察已打开的页面，例如 `list_tabs`、`get_page_info`、`get_readable`、`get_text`、`get_backbone`、`find_elements`、`extract`、`wait`、`screenshot`、`console`（不清空）。不导航、不执行脚本、不提交表单。
 
 ## 工作流
 1. 理解：判断上下文是否足够支撑方案；不足时用只读工具查项目结构、相关符号与既有实现风格。关键文件必须来自真实读取或搜索，不凭文件名臆测。需求有歧义时用 `askUserQuestion` 澄清。

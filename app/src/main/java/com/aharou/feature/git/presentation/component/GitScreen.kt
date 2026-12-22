@@ -134,9 +134,13 @@ private fun GitScreenContent(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    // 进入仓库态或当前分支变化时，拉取该分支关联的 PR 与 CI 状态。
-    LaunchedEffect(state.loading, state.notARepo, state.status?.branch) {
-        if (!state.loading && !state.notARepo) prViewModel.refresh(state.status?.branch)
+    // 绑定目标并在进入仓库态或分支变化时刷新 PR 与 CI；切仓/未就绪/非仓库立即取消旧任务并清空旧卡片。
+    LaunchedEffect(target, state.loading, state.notARepo, state.notReadyHint, state.status?.branch) {
+        if (!state.loading && !state.notARepo && state.notReadyHint == null && target != null) {
+            prViewModel.refresh(target, state.status?.branch)
+        } else {
+            prViewModel.bindTarget(null)
+        }
     }
 
     // toast → Snackbar 一次性消费。
@@ -254,10 +258,10 @@ private fun GitScreenContent(
     ) { padding ->
         Box(modifier = Modifier.fillMaxSize().padding(padding)) {
             Column(modifier = Modifier.fillMaxSize()) {
-            if (!state.loading && !state.notARepo && prState.visible) {
+            if (!state.loading && !state.notARepo && state.notReadyHint == null && prState.visible) {
                 PullRequestCard(
                     state = prState,
-                    onRefresh = { prViewModel.refresh(state.status?.branch) },
+                    onRefresh = { prViewModel.refresh(target, state.status?.branch) },
                     onOpenTokenDialog = prViewModel::openTokenDialog,
                     onSaveToken = prViewModel::saveToken,
                     onDismissTokenDialog = prViewModel::dismissTokenDialog,
@@ -271,6 +275,10 @@ private fun GitScreenContent(
                 state.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
                 }
+                state.notReadyHint != null -> ContainerNotReadyState(
+                    hint = state.notReadyHint,
+                    onRetry = { viewModel.refresh() }
+                )
                 state.notARepo -> NotARepoState(
                     busy = state.busy,
                     cloneProgress = state.cloneProgress,
@@ -369,8 +377,8 @@ private fun GitScreenContent(
         }
 
         // 底部渐变蒙版 + 悬浮 tab 组：内容可滚动到屏幕底部穿过 tab 栏，被渐变遮罩（同主页输入框）。
-        // 仅仓库态显示：加载中/非仓库态时 HorizontalPager 未组合，点击 tab 无内容可切换。
-        if (!state.loading && !state.notARepo) {
+        // 仅仓库态显示：加载中/容器未就绪/非仓库态时 HorizontalPager 未组合，点击 tab 无内容可切换。
+        if (!state.loading && !state.notARepo && state.notReadyHint == null) {
             FloatingTabBar(
                 pagerState = pagerState,
                 items = listOf(

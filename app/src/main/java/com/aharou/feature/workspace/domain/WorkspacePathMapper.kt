@@ -2,13 +2,10 @@ package com.aharou.feature.workspace.domain
 
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.container.ContainerInstaller
-import com.aharou.feature.agent.domain.container.ContainerProfile
-import com.aharou.feature.settings.data.repository.ContainerSettingsRepository
+import com.aharou.feature.agent.domain.container.ContainerMount
+import com.aharou.feature.agent.domain.container.ContainerMountWriteGuard
+import com.aharou.feature.agent.domain.container.ContainerProfileResolver
 import com.aharou.feature.workspace.data.repository.WorkspaceRepository
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 import java.io.File
 import java.nio.file.FileSystemLoopException
 import java.nio.file.Files
@@ -28,7 +25,7 @@ import javax.inject.Singleton
  * 这样文件类工具（read/write/edit）无需进 PRoot 即可读写整个容器文件系统，与 `execute_command` 看到的一致。
  *
  * **profile 感知**：rootfs 目录随当前选中 profile 变化（内置 Alpine 用 filesDir/rootfs，自定义用 filesDir/rootfs_<id>）。
- * [currentProfile] 缓存自 [ContainerSettingsRepository]，避免同步读 DataStore；启动首帧为内置 Alpine，等同改动前。
+ * 与命令执行共用 [ContainerProfileResolver]，一次解析中始终使用同一工作区和同一镜像。
  *
  * 用本映射器统一：
  * - 工具入参（AI 给的路径）经 [toHostFile] 落到宿主真实文件；
@@ -38,7 +35,7 @@ import javax.inject.Singleton
 class WorkspacePathMapper @Inject constructor(
     private val workspaceRepository: WorkspaceRepository,
     private val containerInstaller: ContainerInstaller,
-    private val containerSettingsRepository: ContainerSettingsRepository,
+    private val profileResolver: ContainerProfileResolver,
     private val pathHomeResolver: PathHomeResolver
 ) {
     /**
@@ -63,44 +60,36 @@ class WorkspacePathMapper @Inject constructor(
         private const val TAG = "WorkspacePathMapper"
     }
 
-    /**
-     * 当前选中的 profile（缓存，避免同步读 DataStore）。启动首帧为内置 Alpine，等同改动前。
-     * profile 切换后由 flow collector 更新；切换瞬间与引擎缓存可能短暂不一致，但 ensureInstalled 与文件工具
-     * 调用之间有自然顺序，实际不影响。
-     */
-    @Volatile
-    private var currentProfile: ContainerProfile = ContainerProfile.BUILTIN_ALPINE
+    private class Mapping(val root: File, val rootfs: File, home: String, val mounts: List<ContainerMount>) {
+        val wsRoot = "$home/workspace"
+        private val reserved = ContainerMountWriteGuard.defaultWritableRoots(home)
 
-    init {
-        CoroutineScope(Dispatchers.IO).launch {
-            containerSettingsRepository.activeProfileIdFlow.collect { id ->
-                currentProfile = resolveProfile(id)
-            }
+        fun mount(path: String): ContainerMount? {
+            val match = mounts.firstOrNull {
+                it.guestPath == "/" || path == it.guestPath || path.startsWith(it.guestPath + "/")
+            } ?: return null
+            return match.takeUnless { reserved.any { root ->
+                root.length >= match.guestPath.length && (path == root || path.startsWith("$root/"))
+            } }
         }
     }
 
-    private suspend fun resolveProfile(id: String): ContainerProfile {
-        val profiles = containerSettingsRepository.customProfilesFlow.first()
-        return profiles.firstOrNull { it.id == id }
-            ?: profiles.firstOrNull()
-            ?: ContainerProfile.BUILTIN_ALPINE
+    private fun mapping(workspacePath: String?): Mapping {
+        val workspace = workspacePath?.takeIf { it.isNotBlank() } ?: workspaceRepository.currentPath()
+        val profile = profileResolver.forWorkspace(workspace)
+        val home = pathHomeResolver.home().trimEnd('/')
+        val mounts = ContainerMountWriteGuard.mountsOf(profile, home)
+            .map { it.copy(guestPath = File(it.guestPath).toPath().normalize().toString()) }
+            .distinctBy { it.guestPath }
+            .sortedByDescending { it.guestPath.length }
+        return Mapping(File(workspace), containerInstaller.rootfsDirFor(profile), home, mounts)
     }
 
-    /**
-     * 工作区在宿主上的根目录。[workspacePath] 为空时用全局当前工作区。
-     *
-     * 会话绑定的调用方（文件工具）必须显式传会话自己的工作区：本类是无状态的单例，
-     * 不能拿字段存「当前会话工作区」，两个会话并行时会互相覆盖。
-     */
-    private fun hostRoot(workspacePath: String? = null): File =
-        File(workspacePath?.takeIf { it.isNotBlank() } ?: workspaceRepository.currentPath())
-
-    /** [CONTAINER_ROOT] 展开后的绝对路径（`$HOME/workspace`），供路径匹配使用。home 未就绪时回退 `/root`。 */
-    private fun resolvedContainerRoot(): String =
-        pathHomeResolver.home().trimEnd('/') + "/workspace"
-
-    /** 容器 rootfs 在宿主上的根目录（容器内 `/` 即此目录，随当前 profile 变化）。 */
-    private fun rootfsRoot(): File = containerInstaller.rootfsDirFor(currentProfile)
+    private fun guestPath(path: String, mapping: Mapping): String {
+        val expanded = pathHomeResolver.expandHome(path.trim())
+        val absolute = if (expanded.startsWith('/')) expanded else "${mapping.wsRoot}/$expanded"
+        return File(absolute).path
+    }
 
     /** AI 配置目录在宿主上的根（容器内 `/root/.aharou` 与旧 `/root/.aicode` 即此目录，独立于 rootfs）。 */
     private fun aicodeRoot(): File = containerInstaller.aharouDir
@@ -121,9 +110,24 @@ class WorkspacePathMapper @Inject constructor(
      * `/root/.aicode` 必须先于通用 `/`→rootfs 规则匹配，否则会落到 rootfs 内的临时副本（升级即丢）。
      */
     fun toHostFile(path: String, workspacePath: String? = null): File {
-        val root = hostRoot(workspacePath)
-        val wsRoot = resolvedContainerRoot()
-        val p = pathHomeResolver.expandHome(path.trim())
+        val mapping = mapping(workspacePath)
+        return hostFile(guestPath(path, mapping), mapping)
+    }
+
+    private fun hostFile(p: String, mapping: Mapping, followFinalLink: Boolean = true): File {
+        val root = mapping.root
+        val wsRoot = mapping.wsRoot
+        mapping.mount(p)?.let { mount ->
+            val source = File(mount.hostPath)
+            val suffix = p.removePrefix(mount.guestPath).trimStart('/')
+            if (suffix.isEmpty()) return source
+            val child = File(source, suffix)
+            val checked = if (followFinalLink || child.name == ".." || child.name == ".") child else requireNotNull(child.parentFile)
+            require(allowEscape || checked.canonicalFile.toPath().startsWith(source.canonicalFile.toPath())) {
+                "路径越界，拒绝访问：$p"
+            }
+            return child
+        }
         val file = when {
             p == wsRoot || p == "$wsRoot/" || p == CONTAINER_ROOT || p == "$CONTAINER_ROOT/" -> root
             p.startsWith("$wsRoot/") -> File(root, p.removePrefix("$wsRoot/"))
@@ -135,16 +139,15 @@ class WorkspacePathMapper @Inject constructor(
             p.startsWith("$AICODE_ROOT/") -> File(aicodeRoot(), p.removePrefix("$AICODE_ROOT/"))
             p == SHARED_ROOT || p == "$SHARED_ROOT/" -> sharedRoot()
             p.startsWith("$SHARED_ROOT/") -> File(sharedRoot(), p.removePrefix("$SHARED_ROOT/"))
-            else -> mountedHostFile(p)?.let { return it }   // 用户显式配置的挂载点，信任其宿主路径
-                ?: if (p.startsWith("/")) File(rootfsRoot(), p.removePrefix("/")) else File(root, p)
+            else -> File(mapping.rootfs, p.removePrefix("/"))
         }
         // 防穿越：上面的分支全是字符串前缀匹配，`..` 能逃出各根目录——
         // 例如 `/../../shared_prefs/x.xml` 会落到 App 私有数据区（DataStore / 凭据 / settings）。
         // 所以解析成真实路径后，必须确认它仍落在允许的根之内（工作区 / rootfs / AI 配置 / 记忆）。
         val resolved = runCatching { file.canonicalFile }.getOrElse { file }
-        val allowed = listOf(root, rootfsRoot(), aicodeRoot(), aharouMemoryRoot(), sharedRoot())
+        val allowed = listOf(root, mapping.rootfs, aicodeRoot(), aharouMemoryRoot(), sharedRoot())
         if (!allowEscape && allowed.none { resolved.isUnder(it) }) {
-            throw IllegalArgumentException("路径越界，拒绝访问：$path")
+            throw IllegalArgumentException("路径越界，拒绝访问：$p")
         }
         return file
     }
@@ -158,16 +161,33 @@ class WorkspacePathMapper @Inject constructor(
      * （`ln -s /usr/bin x`），必须按容器语义重新映射进 rootfs；当成宿主路径找会落到完全无关的位置。
      *
      * 解析有界：跳数超过 [MAX_LINK_HOPS] 即认定环或病态链接。
-     * **fail-closed**：解析阶段任何失败都退回 [toHostFile] 的原结果，不抛异常——一个坏链接不该
-     * 打断整次工具调用。越界校验仍在 [toHostFile] 内且先于解析执行，不会被这条兜底绕过。
+     * 坏链接可退回原始映射，越界检查失败不能按未解析的别名继续操作。
      *
      * @param followFinalLink 末级是链接时是否跟随。删除 / 重命名必须传 false：要动的是链接本身。
      */
-    fun resolveFile(path: String, workspacePath: String? = null, followFinalLink: Boolean = true): File {
-        // 先做常规映射：路径越界在这里就抛，不能进下面的兜底分支被吞掉。
-        val mapped = toHostFile(path, workspacePath)
+    fun resolveFile(path: String, workspacePath: String? = null, followFinalLink: Boolean = true): File =
+        resolve(path, mapping(workspacePath), followFinalLink)
+
+    internal fun resolveMutationTarget(path: String, workspacePath: String?): File {
+        val mapping = mapping(workspacePath)
+        val file = resolve(path, mapping, followFinalLink = false)
+        // 挂载点是容器目录项，不能把对入口的删除、改名或覆盖转成对手机源目录的操作。
+        if (mapping.mounts.isNotEmpty() && file.isDirectory) {
+            val target = file.absoluteFile.toPath().normalize()
+            if (mapping.mounts.any { File(it.hostPath).absoluteFile.toPath().normalize() == target }) {
+                throw java.nio.file.FileSystemException(path, null, "Mount point is busy")
+            }
+        }
+        return file
+    }
+
+    private fun resolve(path: String, mapping: Mapping, followFinalLink: Boolean): File {
+        val absolute = guestPath(path, mapping)
+        val mapped = hostFile(absolute, mapping, followFinalLink)
         return try {
-            walkLinks(path, workspacePath, followFinalLink)
+            walkLinks(absolute, mapping, followFinalLink)
+        } catch (e: IllegalArgumentException) {
+            throw e
         } catch (e: Exception) {
             FileLogger.w(TAG, "软链解析失败，按未解析路径处理: $path", e)
             mapped
@@ -178,11 +198,8 @@ class WorkspacePathMapper @Inject constructor(
      * 在容器路径空间逐段前进：每段映射成宿主文件判断是否为软链，命中就把链接目标插到待处理队列头部
      * （绝对目标回到容器根，相对目标相对链接所在目录）。`..` 在容器根之上饱和，走不出容器。
      */
-    private fun walkLinks(path: String, workspacePath: String?, followFinalLink: Boolean): File {
-        val expanded = pathHomeResolver.expandHome(path.trim())
-        // 相对路径按 [toHostFile] 的语义挂到容器工作区根下，先补成容器绝对路径才能逐段判断。
-        val absolute = if (expanded.startsWith("/")) expanded else "${resolvedContainerRoot()}/$expanded"
-        val pending = ArrayDeque(absolute.split('/').filter { it.isNotEmpty() })
+    private fun walkLinks(path: String, mapping: Mapping, followFinalLink: Boolean): File {
+        val pending = ArrayDeque(path.split('/').filter { it.isNotEmpty() })
         var current = ""
         var hops = 0
         while (pending.isNotEmpty()) {
@@ -193,10 +210,12 @@ class WorkspacePathMapper @Inject constructor(
                 continue
             }
             val candidate = "$current/$part"
-            val mapped = toHostFile(candidate, workspacePath)
-            // 额外挂载点（ContainerProfile.extraBindings）挂的是宿主路径，那里的绝对软链目标是宿主路径，
-            // 不能当容器路径重映射——整棵挂载子树放弃解析、退回原映射。
-            if (mountedHostFile(candidate) != null) return mapped
+            // 挂载内的软链由宿主处理，但剩余路径仍要走完，才能命中更深的绑定。
+            if (mapping.mount(candidate) != null) {
+                current = candidate
+                continue
+            }
+            val mapped = hostFile(candidate, mapping)
             // 末级是否跟随由调用方决定：删除 / 重命名要动链接本身，只解析中间段。
             if ((followFinalLink || pending.isNotEmpty()) && Files.isSymbolicLink(mapped.toPath())) {
                 if (++hops > MAX_LINK_HOPS) throw FileSystemLoopException(path)
@@ -208,7 +227,7 @@ class WorkspacePathMapper @Inject constructor(
                 current = candidate
             }
         }
-        return toHostFile(current.ifEmpty { "/" }, workspacePath)
+        return hostFile(current.ifEmpty { "/" }, mapping, followFinalLink)
     }
 
     /**
@@ -241,14 +260,15 @@ class WorkspacePathMapper @Inject constructor(
      * 判断顺序无歧义。
      */
     fun toContainerPath(hostPath: String, workspacePath: String? = null): String {
-        val rootPath = hostRoot(workspacePath).absolutePath.replace('\\', '/')
+        val mapping = mapping(workspacePath)
+        val rootPath = mapping.root.absolutePath.replace('\\', '/')
         val aicodePath = aicodeRoot().absolutePath.replace('\\', '/')
         val memoryPath = aharouMemoryRoot().absolutePath.replace('\\', '/')
         val sharedPath = sharedRoot().absolutePath.replace('\\', '/')
-        val rootfsPath = rootfsRoot().absolutePath.replace('\\', '/')
+        val rootfsPath = mapping.rootfs.absolutePath.replace('\\', '/')
         val abs = File(hostPath).absolutePath.replace('\\', '/')
         val raw = hostPath.trim().replace('\\', '/')
-        val resolvedWs = resolvedContainerRoot().replace('\\', '/')
+        val resolvedWs = mapping.wsRoot.replace('\\', '/')
         return when {
             abs == rootPath -> CONTAINER_ROOT
             abs.startsWith("$rootPath/") -> CONTAINER_ROOT + "/" + abs.removePrefix("$rootPath/")
@@ -264,44 +284,33 @@ class WorkspacePathMapper @Inject constructor(
             abs.startsWith("$sharedPath/") -> SHARED_ROOT + "/" + abs.removePrefix("$sharedPath/")
             abs == rootfsPath -> "/"
             abs.startsWith("$rootfsPath/") -> "/" + abs.removePrefix("$rootfsPath/")
-            else -> mountedContainerPath(abs) ?: hostPath
+            else -> mountedContainerPath(abs, mapping) ?: hostPath
         }
     }
 
-    /**
-     * 当前 profile 的额外挂载（[ContainerProfile.extraBindings]，格式 `本地源:容器目标`）解析为
-     * (宿主源, 展开并去尾斜杠的容器目标)，按容器目标长度降序（最长前缀优先，避免嵌套挂载歧义）。
-     * 文件工具不进 PRoot，若不在此映射，挂载路径会被兜底落到 rootfs 内部，
-     * 与容器内 shell（proot `-b` bind mount）看到的不一致。
-     */
-    private fun extraMounts(): List<Pair<String, String>> =
-        currentProfile.extraBindings.mapNotNull { binding ->
-            val idx = binding.indexOf(':')
-            val src = (if (idx >= 0) binding.substring(0, idx) else binding).trim()
-            val dstRaw = if (idx >= 0) binding.substring(idx + 1) else binding
-            val dst = pathHomeResolver.expandHome(dstRaw.trim()).trimEnd('/')
-            if (src.isEmpty() || dst.isEmpty()) null else src to dst
-        }.sortedByDescending { it.second.length }
-
-    /** [p]（已展开的容器路径）落在某额外挂载目标下时，映射到宿主源真实文件；否则 null。 */
-    private fun mountedHostFile(p: String): File? {
-        for ((src, dst) in extraMounts()) {
-            when {
-                p == dst || p == "$dst/" -> return File(src)
-                p.startsWith("$dst/") -> return File(src, p.removePrefix("$dst/"))
-            }
+    /** PRoot 不一定在 rootfs 中创建挂载占位目录。null 表示只有更深层的挂载。 */
+    internal fun mountChildren(path: String, workspacePath: String?): Map<String, File?> {
+        val mapping = mapping(workspacePath)
+        if (mapping.mounts.isEmpty()) return emptyMap()
+        val prefix = File(guestPath(path, mapping)).toPath().normalize().toString().trimEnd('/') + "/"
+        val result = linkedMapOf<String, File?>()
+        for (mount in mapping.mounts) {
+            if (!mount.guestPath.startsWith(prefix) || mount.guestPath == prefix || mapping.mount(mount.guestPath) != mount) continue
+            val suffix = mount.guestPath.removePrefix(prefix)
+            val name = suffix.substringBefore('/')
+            if (name == suffix) result[name] = File(mount.hostPath)
+            else if (name !in result) result[name] = null
         }
-        return null
+        return result
     }
 
     /** 宿主 [abs] 落在某额外挂载源下时，还原为容器目标路径；否则 null。 */
-    private fun mountedContainerPath(abs: String): String? {
-        for ((src, dst) in extraMounts()) {
-            val srcAbs = File(src).absolutePath
-            when {
-                abs == srcAbs -> return dst
-                abs.startsWith("$srcAbs/") -> return "$dst/" + abs.removePrefix("$srcAbs/")
-            }
+    private fun mountedContainerPath(abs: String, mapping: Mapping): String? {
+        for ((src, dst) in mapping.mounts.sortedByDescending { it.hostPath.length }) {
+            val srcAbs = File(src).absolutePath.trimEnd('/')
+            if (abs != srcAbs && !abs.startsWith("$srcAbs/")) continue
+            val guest = (dst.trimEnd('/') + abs.removePrefix(srcAbs)).ifEmpty { "/" }
+            if (mapping.mount(guest)?.guestPath == dst) return guest
         }
         return null
     }

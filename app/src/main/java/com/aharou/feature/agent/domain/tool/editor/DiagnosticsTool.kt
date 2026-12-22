@@ -8,7 +8,9 @@ import com.aharou.feature.agent.domain.tool.ToolCapability
 import com.aharou.feature.agent.domain.tool.ToolParameter
 import com.aharou.feature.agent.domain.tool.ToolResult
 import com.aharou.feature.editor.domain.diagnostics.DiagnosticsRunner
+import com.aharou.feature.editor.domain.diagnostics.MAX_DIAGNOSTIC_FILE_BYTES
 import com.aharou.feature.workspace.domain.FileAccessProvider
+import com.aharou.feature.workspace.domain.FileReadTooLargeException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -23,11 +25,7 @@ import javax.inject.Inject
 /**
  * 语法检查工具：把编辑器里那套波浪线（[DiagnosticsRunner]）暴露给 AI。
  *
- * 与编辑器共享同一份检查器实现，好处是模型改完代码能自己确认「还报不报错」，不必再拼一条
- * `python3 -m py_compile` 的 Bash 命令去解析输出；代价是覆盖范围与编辑器完全一致——
- * 当前只有 Python / Lua，其它语言返回空列表而不是报错。
- *
- * 只读：[DiagnosticsRunner] 内部跑的是固定的检查命令（`py_compile` / `luac -p`），
+ * 只读：[DiagnosticsRunner] 内部只解析文本或跑固定的检查命令，
  * 不执行用户或模型提供的任意命令，因此按 [ToolCapability.READ_WORKSPACE] 免授权。
  */
 class DiagnosticsTool @Inject constructor(
@@ -38,8 +36,8 @@ class DiagnosticsTool @Inject constructor(
     override val name = "diagnostics"
 
     override val description =
-        "对工作区文件跑一次语法检查，返回行号、级别与提示，等价于编辑器里的波浪线。当前只覆盖 " +
-            "Python 与 Lua，其它扩展名返回空列表。容器未就绪时静默返回空（不会为检查拉起容器）。"
+        "对工作区文件跑一次语法检查，返回行号、级别与提示，等价于编辑器里的波浪线。覆盖 " +
+            "Python / Lua / Shell / JavaScript / JSON。不支持返回 supported=false，超过 512 KiB 返回 skipped=true。容器或检查器不可用也可能返回空列表，不能据此判定无错。"
 
     override val capabilities = setOf(ToolCapability.READ_WORKSPACE)
 
@@ -73,16 +71,29 @@ class DiagnosticsTool @Inject constructor(
                 if (access.exists(path)) access.fileSize(path) else -1L
             }
             if (size < 0L) return ToolResult.Error("文件不存在: $path", "FILE_NOT_FOUND")
-            // fileSize 是 Long，check 的阈值按 Int 比；超过 Int 上限的文件必然也已越过 512KB 阈值，
-            // 直接饱和到 MAX_VALUE 让它照常被跳过，不做窄化截断（那会把大文件误判成小文件）。
-            val contentLength = size.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-            val all = diagnosticsRunner.check(path, contentLength, context.projectRoot)
+            val supported = diagnosticsRunner.isSupported(path)
+            if (supported && size > MAX_DIAGNOSTIC_FILE_BYTES) return tooLarge(path)
+            val all = if (!supported) {
+                emptyList()
+            } else if (path.substringAfterLast('/').substringAfterLast('.', "").equals("json", ignoreCase = true)) {
+                // 文件在 stat 后仍可增长，读取时再限一次，远程文件也不会被整份拉回。
+                val bytes = withContext(Dispatchers.IO) {
+                    access.readBytes(path, MAX_DIAGNOSTIC_FILE_BYTES.toLong())
+                }
+                withContext(Dispatchers.Default) { diagnosticsRunner.checkJsonText(bytes.decodeToString()) }
+            } else {
+                diagnosticsRunner.check(path, size.toInt(), context.projectRoot)
+            }
             val only = args["severity"]?.jsonPrimitive?.contentOrNull?.uppercase()
             val kept = if (only.isNullOrEmpty()) all else all.filter { it.severity.name == only }
 
             ToolResult.Success(
                 buildJsonObject {
                     put("file", JsonPrimitive(path))
+                    put("supported", JsonPrimitive(supported))
+                    if (!supported) {
+                        put("note", JsonPrimitive("当前文件类型暂不支持内置语法检查，diagnostics 为空不代表无语法错误。"))
+                    }
                     put("count", JsonPrimitive(kept.size))
                     put("diagnostics", buildJsonArray {
                         kept.forEach { d ->
@@ -99,6 +110,8 @@ class DiagnosticsTool @Inject constructor(
                     })
                 }
             )
+        } catch (_: FileReadTooLargeException) {
+            tooLarge(path)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -106,6 +119,17 @@ class DiagnosticsTool @Inject constructor(
             ToolResult.Error(e.message ?: "语法检查失败", "DIAGNOSTICS_FAILED")
         }
     }
+
+    private fun tooLarge(path: String) = ToolResult.Success(buildJsonObject {
+        put("file", JsonPrimitive(path))
+        put("supported", JsonPrimitive(true))
+        put("skipped", JsonPrimitive(true))
+        put("reason", JsonPrimitive("FILE_TOO_LARGE"))
+        put("max_bytes", JsonPrimitive(MAX_DIAGNOSTIC_FILE_BYTES))
+        put("note", JsonPrimitive("文件超过诊断大小上限，未检查，不能据此判定语法正确。"))
+        put("count", JsonPrimitive(0))
+        put("diagnostics", buildJsonArray {})
+    })
 
     private companion object {
         const val TAG = "DiagnosticsTool"

@@ -246,7 +246,7 @@ class AnthropicAdapter @Inject constructor(
             }
         }
 
-        return sanitizeTruncatedToolCalls(AIResponse(content = contentText, toolCalls = toolCalls, stopReason = response.stop_reason, stopDetail = response.stop_details?.explanation, reasoning = thinkingText.ifEmpty { null }, signature = signature, thinkingBlocksJson = encodeThinkingBlocks(thinkingBlocks), inputTokens = totalInputTokens(response.usage.input_tokens, response.usage.cache_read_input_tokens, response.usage.cache_creation_input_tokens), outputTokens = response.usage.output_tokens, cachedInputTokens = response.usage.cache_read_input_tokens ?: 0, cacheCreationTokens = response.usage.cache_creation_input_tokens ?: 0))
+        return sanitizeTruncatedToolCalls(AIResponse(content = contentText, toolCalls = toolCalls, stopReason = response.stop_reason, stopDetail = response.stop_details?.explanation, reasoning = thinkingText.ifEmpty { null }, signature = signature, thinkingBlocksJson = encodeThinkingBlocks(thinkingBlocks), inputTokens = anthropicTotalInputTokens(response.usage.input_tokens, response.usage.cache_read_input_tokens, response.usage.cache_creation_input_tokens), outputTokens = response.usage.output_tokens, cachedInputTokens = response.usage.cache_read_input_tokens ?: 0, cacheCreationTokens = response.usage.cache_creation_input_tokens ?: 0))
     }
 
     override fun completeStream(
@@ -503,7 +503,7 @@ class AnthropicAdapter @Inject constructor(
             val toolCalls = toolBlocks.values.map { acc ->
                 ToolCall(id = acc.id, name = acc.name, arguments = parseToolArguments(acc.args.toString()))
             }
-            send(AIStreamChunk.Final(sanitizeTruncatedToolCalls(AIResponse(content = textBuilder.toString(), toolCalls = toolCalls, stopReason = stopReason, stopDetail = stopDetail, signature = signature, thinkingBlocksJson = encodeThinkingBlocks(thinkingBlocks.values.map { it.toBlock() }), inputTokens = totalInputTokens(streamInputTokens, streamCachedInputTokens, streamCacheCreationTokens), outputTokens = streamOutputTokens, cachedInputTokens = streamCachedInputTokens, cacheCreationTokens = streamCacheCreationTokens))))
+            send(AIStreamChunk.Final(sanitizeTruncatedToolCalls(AIResponse(content = textBuilder.toString(), toolCalls = toolCalls, stopReason = stopReason, stopDetail = stopDetail, signature = signature, thinkingBlocksJson = encodeThinkingBlocks(thinkingBlocks.values.map { it.toBlock() }), inputTokens = anthropicTotalInputTokens(streamInputTokens, streamCachedInputTokens, streamCacheCreationTokens), outputTokens = streamOutputTokens, cachedInputTokens = streamCachedInputTokens, cacheCreationTokens = streamCacheCreationTokens))))
                     }
                 },
                 onRetry = { attempt, max, error -> send(AIStreamChunk.Retrying(attempt, max, error)) }
@@ -599,14 +599,14 @@ class AnthropicAdapter @Inject constructor(
         val result = mutableListOf<AnthropicMessage>()
         // 防御性跟踪：上一个 assistant 消息是否包含 tool_use
         var lastAssistantHadToolUse = false
-        // 最后一条普通 user 消息（非 tool_result）在 result 中的索引，供 messages 断点打点。
-        var lastPlainUserIndex: Int? = null
+        // 最后一条 user 角色消息（含 tool_result 块）在 result 中的索引，供滚动 messages 断点打点。
+        var lastUserIndex: Int? = null
 
         for (message in messages) {
             when (message) {
                 is AgentMessage.UserMessage -> {
                     result.add(AnthropicMessage(role = "user", content = message.toAnthropicUserContent()))
-                    lastPlainUserIndex = result.lastIndex
+                    lastUserIndex = result.lastIndex
                     lastAssistantHadToolUse = false
                 }
                 is AgentMessage.AssistantMessage -> {
@@ -687,14 +687,16 @@ class AnthropicAdapter @Inject constructor(
                     } else {
                         result.add(AnthropicMessage(role = "user", content = listOf(resultBlock)))
                     }
+                    lastUserIndex = result.lastIndex
                 }
             }
         }
 
-        // messages 断点：打在最后一条普通 user 消息的 text 块上（Anthropic 不允许打在 tool_result/thinking/image 块）。
-        // 工具循环中最后一条 user 是 tool_result 时不打点，保持 system+tools 两个断点即可。
+        // 滚动 messages 断点：打在最后一条 user 消息（含 tool_result 块）的最后一个内容块上，
+        // 让多步工具循环的中间 tool_result 也能持续命中 KV Cache；
+        // 总断点数严格保持在 3 个（tools 末尾 1 + system 稳定前缀 1 + 最新 user 1 <= Anthropic 4 个上限）。
         if (addMessageBreakpoint) {
-            val idx = lastPlainUserIndex
+            val idx = lastUserIndex
             if (idx != null) {
                 val msg = result[idx]
                 val newContent = when (val c = msg.content) {
@@ -703,10 +705,9 @@ class AnthropicAdapter @Inject constructor(
                     )
                     is List<*> -> {
                         val blocks = c.map { it as AnthropicContentBlock }
-                        val lastText = blocks.indexOfLast { it.type == "text" }
-                        if (lastText >= 0) {
+                        if (blocks.isNotEmpty()) {
                             blocks.mapIndexed { i, b ->
-                                if (i == lastText) b.copy(cache_control = CACHE_BREAKPOINT) else b
+                                if (i == blocks.lastIndex) b.copy(cache_control = CACHE_BREAKPOINT) else b
                             }
                         } else {
                             blocks
@@ -721,10 +722,30 @@ class AnthropicAdapter @Inject constructor(
         return result
     }
 
-    /** 显式缓存断点值：Anthropic ephemeral prompt caching。 */
+    /**
+     * 显式缓存断点值：Anthropic ephemeral prompt caching。
+     * 若 systemPrompt 尾部包含易变的本地时间标记，按 `\n\n[System] 当前本地时间:` 拆成两块，
+     * 仅对前方稳定前缀块打 cache_control，避免跨天或尾部提醒变化使整段 system 缓存失效。
+     */
     private fun buildSystemPayload(systemPrompt: String): Any? {
         if (systemPrompt.isBlank()) return null
         if (!cacheBreakpointsEnabled) return systemPrompt
+        val splitIdx = systemPrompt.indexOf(SYSTEM_VOLATILE_TIME_MARKER)
+        if (splitIdx > 0) {
+            val stable = systemPrompt.substring(0, splitIdx)
+            val volatileTail = systemPrompt.substring(splitIdx)
+            return listOf(
+                mapOf(
+                    "type" to "text",
+                    "text" to stable,
+                    "cache_control" to CACHE_BREAKPOINT
+                ),
+                mapOf(
+                    "type" to "text",
+                    "text" to volatileTail
+                )
+            )
+        }
         return listOf(
             mapOf(
                 "type" to "text",
@@ -789,13 +810,8 @@ class AnthropicAdapter @Inject constructor(
         /** 显式缓存断点：Anthropic ephemeral prompt caching。 */
         val CACHE_BREAKPOINT = mapOf("type" to "ephemeral")
 
-        /**
-         * Anthropic 的 `input_tokens` 只算未命中缓存的部分，总输入还要加上 cache_read / cache_creation——
-         * 与 OpenAI（`prompt_tokens` 含 `cached_tokens`）、Gemini（`promptTokenCount`）口径对齐。
-         * 上下文占用、压缩触发、费用与缓存命中率都按总输入算。
-         */
-        fun totalInputTokens(input: Int, cacheRead: Int?, cacheCreation: Int?): Int =
-            input + (cacheRead ?: 0) + (cacheCreation ?: 0)
+        /** system prompt 易变尾部时间标记：用于把稳定前缀与易变尾拆成两块，只给稳定块打缓存断点。 */
+        const val SYSTEM_VOLATILE_TIME_MARKER = "\n\n[System] 当前本地时间:"
 
         /** 模型元数据缺输出上限时的兜底最大输出 token。 */
         const val DEFAULT_MAX_TOKENS = 16384

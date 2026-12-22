@@ -13,7 +13,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import javax.inject.Inject
 
@@ -30,6 +32,13 @@ class BrowserTool @Inject constructor(
 
     private companion object {
         const val TAG = "BrowserTool"
+
+        /** 不改变页面状态与会话配置的只读动作；与策略引擎的只读列表保持一致。 */
+        val READ_ONLY_ACTIONS = setOf(
+            "screenshot", "get_text", "get_readable", "get_backbone", "get_page_info",
+            "find_elements", "list_tabs", "get_cookies", "fetch", "wait_for_dom_stable",
+            "console", "wait", "extract",
+        )
     }
 
     override val name = "browser"
@@ -48,6 +57,15 @@ class BrowserTool @Inject constructor(
             "多标签操作可带 tab_id（缺省作用于当前激活标签）。"
 
     override val capabilities = setOf(ToolCapability.NETWORK_READ, ToolCapability.NETWORK_WRITE)
+
+    override fun effectiveCapabilities(args: Map<String, JsonElement>): Set<ToolCapability> {
+        val action = (args["action"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()
+        return if (action in READ_ONLY_ACTIONS) {
+            setOf(ToolCapability.NETWORK_READ)
+        } else {
+            capabilities
+        }
+    }
 
     override val parameters: Map<String, ToolParameter> = mapOf(
         "action" to ToolParameter("action", ParameterType.STRING, "浏览器动作", true,

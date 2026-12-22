@@ -17,10 +17,22 @@ class MemoryAutoCompactSettings @Inject constructor(
 ) {
     private val prefs = context.getSharedPreferences("aharou_memory_auto_compact", Context.MODE_PRIVATE)
 
-    /** 上次自动整理跑完的时间（epoch millis）；从未跑过为 0。 */
+    /** 上次自动整理跑完的时间（epoch millis）；按作用域 key 独立记录，未记录时兼容旧全局键。 */
     var lastAutoCompactAt: Long
         get() = prefs.getLong(KEY_LAST_AUTO_COMPACT_AT, 0L)
         set(value) = prefs.edit().putLong(KEY_LAST_AUTO_COMPACT_AT, value).apply()
+
+    fun lastAutoCompactAt(scopeKey: String): Long =
+        prefs.getLong(scopedCompactKey(scopeKey), 0L)
+
+    fun setLastAutoCompactAt(scopeKey: String, timestamp: Long) {
+        prefs.edit()
+            .putLong(scopedCompactKey(scopeKey), timestamp)
+            .putLong(KEY_LAST_AUTO_COMPACT_AT, timestamp)
+            .apply()
+    }
+
+    private fun scopedCompactKey(scopeKey: String): String = "${KEY_LAST_AUTO_COMPACT_AT}_$scopeKey"
 
     /** 深度整理（按主题归拢 + 重写摘要）开关；每次都要花模型调用，所以默认关。 */
     var autoOrganize: Boolean

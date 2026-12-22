@@ -16,11 +16,17 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import com.aharou.feature.terminal.data.repository.TerminalSettings
 import com.aharou.feature.terminal.data.repository.TerminalSettingsRepository
+import com.aharou.feature.terminal.domain.TerminalTab
+import com.aharou.feature.workspace.data.repository.WorkspaceRepository
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -31,6 +37,7 @@ import javax.inject.Inject
  * **不持有也不销毁任何会话**——这正是「常驻后台」的关键：离开终端页导致本 VM onCleared 时，
  * 会话仍由管理器持有、继续在后台运行，下次回到终端页直接复用。
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class TerminalViewModel @Inject constructor(
     @param:ApplicationContext private val context: Context,
@@ -38,7 +45,8 @@ class TerminalViewModel @Inject constructor(
     private val remoteManager: RemoteTerminalSessionManager,
     private val modeHolder: ExecutionModeHolder,
     private val containerEngine: LinuxContainerEngine,
-    private val terminalSettingsRepository: TerminalSettingsRepository
+    private val terminalSettingsRepository: TerminalSettingsRepository,
+    private val workspaceRepository: WorkspaceRepository
 ) : ViewModel() {
 
     private companion object { const val TAG = "TerminalViewModel" }
@@ -47,6 +55,16 @@ class TerminalViewModel @Inject constructor(
 
     /** 当前是否远程 SSH 模式（UI 据此隐藏本地容器专属入口，如环境工具）。 */
     val isRemoteMode: Boolean get() = isRemote()
+
+    /** 当前活动工作区绝对路径（随用户切工作区动态变化，用于与终端标签绑定的工作区比对）。 */
+    val currentWorkspacePath: StateFlow<String> = workspaceRepository.current
+        .map { it?.path.orEmpty() }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), workspaceRepository.currentPath())
+
+    /** 当前活动工作区显示名。 */
+    val currentWorkspaceName: StateFlow<String> = workspaceRepository.current
+        .map { it?.name.orEmpty() }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), workspaceRepository.current.value?.name.orEmpty())
 
     /** 容器准备阶段的整体状态：仅用于首个标签创建前的 Loading/Error 提示。 */
     sealed interface PrepareState {
@@ -73,9 +91,17 @@ class TerminalViewModel @Inject constructor(
     /** 容器初始化实时进度（解压/部署/装包），Loading 阶段用它展示细粒度文案。 */
     val containerInit: StateFlow<ContainerInitState> = containerEngine.initProgress
 
-    val tabs get() = if (isRemote()) remoteManager.tabs else localManager.tabs
-    val activeTabId get() = if (isRemote()) remoteManager.activeTabId else localManager.activeTabId
-    val revision get() = if (isRemote()) remoteManager.revision else localManager.revision
+    val tabs: StateFlow<List<TerminalTab>> = modeHolder.mode
+        .flatMapLatest { m -> if (m == ExecutionMode.REMOTE_SSH) remoteManager.tabs else localManager.tabs }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), if (isRemote()) remoteManager.tabs.value else localManager.tabs.value)
+
+    val activeTabId: StateFlow<String?> = modeHolder.mode
+        .flatMapLatest { m -> if (m == ExecutionMode.REMOTE_SSH) remoteManager.activeTabId else localManager.activeTabId }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), if (isRemote()) remoteManager.activeTabId.value else localManager.activeTabId.value)
+
+    val revision: StateFlow<Int> = modeHolder.mode
+        .flatMapLatest { m -> if (m == ExecutionMode.REMOTE_SSH) remoteManager.revision else localManager.revision }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), if (isRemote()) remoteManager.revision.value else localManager.revision.value)
 
     /** 额外按键行驱动的虚拟修饰键，供 TerminalView 读取。 */
     val modifiers = TerminalKeyModifiers()
@@ -101,6 +127,10 @@ class TerminalViewModel @Inject constructor(
 
     init {
         prepare()
+        // 本地/远程执行模式动态切换时自动重新准备目标模式的首个标签，避免停留在空列表或旧模式状态。
+        viewModelScope.launch {
+            modeHolder.mode.drop(1).collect { prepare() }
+        }
     }
 
     /** 进入终端页：确保至少有一个标签（首次会解压容器或连 SSH）。 */
@@ -138,6 +168,16 @@ class TerminalViewModel @Inject constructor(
     fun activate(id: String) = if (isRemote()) remoteManager.activate(id) else localManager.activate(id)
 
     fun closeTab(id: String) = if (isRemote()) remoteManager.closeTab(id) else localManager.closeTab(id)
+
+    fun renameTab(id: String, title: String) {
+        val trimmed = title.trim()
+        if (trimmed.isEmpty()) return
+        if (isRemote()) remoteManager.rename(id, trimmed) else localManager.rename(id, trimmed)
+    }
+
+    /** 读取指定标签完整屏幕缓冲（用于日志搜索）。 */
+    fun readTabOutput(id: String): String =
+        (if (isRemote()) remoteManager.getTabOutput(id) else localManager.getTabOutput(id)).orEmpty()
 
     /** 向当前活动标签写入文本（额外按键行：方向键/Tab 等）。 */
     fun write(text: String) = if (isRemote()) remoteManager.writeToActive(text) else localManager.writeToActive(text)

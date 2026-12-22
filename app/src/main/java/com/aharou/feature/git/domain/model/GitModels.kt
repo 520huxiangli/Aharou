@@ -41,6 +41,14 @@ data class GitStash(
     val date: String
 )
 
+/** 当前仓库挂起的冲突/中断操作类型。 */
+enum class GitPendingOperation {
+    NONE,
+    MERGE,
+    REBASE,
+    CHERRY_PICK
+}
+
 /** `git status` 的聚合视图：分支跟踪信息 + 分组后的文件改动。 */
 data class GitStatus(
     val branch: String,
@@ -52,7 +60,8 @@ data class GitStatus(
     val conflicted: List<GitFileChange> = emptyList(),
     val isMerging: Boolean = false,
     val upstream: String? = null,
-    val isDetached: Boolean = false
+    val isDetached: Boolean = false,
+    val pendingOperation: GitPendingOperation = if (isMerging) GitPendingOperation.MERGE else GitPendingOperation.NONE
 ) {
     val hasChanges: Boolean
         get() = staged.isNotEmpty() || unstaged.isNotEmpty() || untracked.isNotEmpty() || conflicted.isNotEmpty()
