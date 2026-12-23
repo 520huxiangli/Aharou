@@ -67,7 +67,7 @@ class MemoryPromptSelectionTest {
 
     @Test
     fun `prompt candidates stop at the injected count before budget planning`() {
-        val memories = (1..61).map { note("note-$it", "same") }
+        val memories = (1..61).map { note("note-${it.toString().padStart(2, '0')}", "same") }
         every { global.listMemories() } returns memories
         val selected = repository.listMemoriesForPrompt(null)
         assertEquals(60, selected.size)

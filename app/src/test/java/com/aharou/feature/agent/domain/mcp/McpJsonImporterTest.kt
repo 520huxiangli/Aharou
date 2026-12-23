@@ -2,10 +2,12 @@ package com.aharou.feature.agent.domain.mcp
 
 import com.aharou.core.watch.FileChangeBatch
 import com.aharou.core.watch.FileChangeHub
+import com.aharou.feature.workspace.data.repository.WorkspaceRepository
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.spyk
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -132,15 +134,37 @@ class McpJsonImporterTest {
     fun import_projectWriteFailure_reportsEarlierWritesOnly() = runTest {
         val first = McpServerConfig(name = "first", command = "npx")
         val second = McpServerConfig(name = "second", command = "npx")
-        every { repo.parse(any()) } returns listOf(first, second)
-        stubNewGlobal()
-        coEvery { repo.findEntry("second") } returns McpServerEntry(second, McpScope.PROJECT)
-        coEvery { repo.getProjectServers() } returns listOf(second)
-        coEvery { repo.setProjectServers(any()) } returns false
+        val workspacePath = "/test/mcp-project"
+        val workspace = mockk<WorkspaceRepository>(relaxed = true)
+        every { workspace.currentPath() } returns workspacePath
+        val hub = mockk<FileChangeHub>()
+        every { hub.watchAicode() } returns emptyFlow()
+        every { hub.watchWorkspace(any()) } returns emptyFlow()
+        val projectRepo = spyk(
+            McpConfigRepository(
+                containerInstaller = mockk(),
+                workspaceRepository = workspace,
+                projectAicodeRoot = mockk(),
+                fileChangeHub = hub,
+                pluginServers = mockk()
+            )
+        )
+        every { projectRepo.parse(any()) } returns listOf(first, second)
+        coEvery { projectRepo.findEntry(any()) } returns null
+        coEvery { projectRepo.findEntry("second") } returns McpServerEntry(second, McpScope.PROJECT)
+        coEvery { projectRepo.getGlobalServers() } returns emptyList()
+        coEvery { projectRepo.setGlobalServers(any()) } returns true
+        coEvery { projectRepo.getProjectServers(any()) } returns listOf(second)
+        coEvery { projectRepo.setProjectServers(any(), any()) } returns false
 
-        val result = importer.import("""{"mcpServers":{"first":{"command":"npx"},"second":{"command":"npx"}}}""")
+        val result = McpJsonImporter(projectRepo, manager).import(
+            """{"mcpServers":{"first":{"command":"npx"},"second":{"command":"npx"}}}"""
+        )
 
         assertEquals(McpImportOutcome.Failed(McpImportError.WRITE_FAILED, listOf("first"), "second"), result)
+        coVerify(exactly = 1) { projectRepo.setGlobalServers(listOf(first)) }
+        coVerify(exactly = 1) { projectRepo.getProjectServers(workspacePath) }
+        coVerify(exactly = 1) { projectRepo.setProjectServers(listOf(second), workspacePath) }
         coVerify(exactly = 1) { manager.reloadServer("first") }
         coVerify(exactly = 0) { manager.reloadServer("second") }
     }
