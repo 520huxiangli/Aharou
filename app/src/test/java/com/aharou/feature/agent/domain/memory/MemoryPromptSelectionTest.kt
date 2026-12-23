@@ -127,7 +127,7 @@ class MemoryPromptSelectionTest {
         val demoted = Memory("shared", "summary" + DEMOTED_DESCRIPTION_LABEL, MemoryScope.PROJECT,
             content = "body", type = MemoryType.WORKFLOW)
         val keys = mutableListOf<String>()
-        every { usage.record("auto-demoted", any()) } answers { keys += secondArg() }
+        every { usage.record("auto-demoted", any()) } answers { keys += secondArg<String>() }
         repository.recordDemotedRead(demoted, "/project-one")
         repository.recordDemotedRead(demoted, "/project-two")
         assertEquals(2, keys.toSet().size)
