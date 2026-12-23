@@ -29,7 +29,8 @@ class RuleCuratorTest {
 
     private fun curator(
         main: String = "updated",
-        fragment: String = "merged",
+        fragment: String = "merged\npart",
+        rename: Boolean = true,
         duringGeneration: () -> Unit = {},
     ): RuleCurator {
         coEvery { factory.create(null) } returns provider
@@ -37,8 +38,10 @@ class RuleCuratorTest {
         coEvery { provider.complete(any(), any(), any()) } answers {
             check(!Thread.holdsLock(RuleFiles))
             duringGeneration()
+            val name = if (rename) "new.md" else "part.md"
+            val merged = if (rename) """{"part.md":"new.md"}""" else "{}"
             AIResponse(
-                """{"main":${JsonPrimitive(main)},"fragments":[{"name":"new.md","content":${JsonPrimitive(fragment)}}]}"""
+                """{"main":${JsonPrimitive(main)},"fragments":[{"name":"$name","content":${JsonPrimitive(fragment)}}],"mergedInto":$merged}"""
             )
         }
         return RuleCurator(factory, prompts)
@@ -54,7 +57,7 @@ class RuleCuratorTest {
         val mainFile = tmp.newFile("CLAUDE.md").apply { writeText("$main\r\n") }
         val folder = tmp.newFolder("rules.d")
         val part = File(folder, "part.md").apply { writeText("$fragment  \r\n") }
-        val result = curator(proposedMain, proposedFragment).curate(tmp.root)
+        val result = curator(proposedMain, proposedFragment, rename = false).curate(tmp.root)
 
         coVerify(exactly = 1) { provider.complete(any(), any(), any()) }
         assertFalse(result.changed)
@@ -65,6 +68,7 @@ class RuleCuratorTest {
         assertArrayEquals("$fragment  \r\n".toByteArray(), part.readBytes())
         val error = result.error.orEmpty()
         assertTrue(error.isNotBlank())
+        assertEquals("RULE_OPERATIONS_CHANGED", error)
         for (marker in bodyMarkers.toList() + listOf("样例总览", "样例附录")) {
             assertFalse(error.contains(marker))
         }
@@ -161,6 +165,22 @@ class RuleCuratorTest {
     }
 
     @Test
+    fun missingOrdinaryFragmentCannotBeHiddenByCommandRetention() = runBlocking {
+        val main = tmp.newFile("AGENTS.md").apply { writeText("Root policy") }
+        val folder = tmp.newFolder("rules.d")
+        val part = File(folder, "ordinary.md").apply { writeText("Ordinary policy with unique sentence.") }
+        coEvery { factory.create(null) } returns provider
+        every { prompts.resolve(any()) } returns "test"
+        coEvery { provider.complete(any(), any(), any()) } returns AIResponse(
+            """{"main":"Root policy updated","fragments":[{"name":"new.md","content":"Something else."}],"mergedInto":{"ordinary.md":"new.md"}}"""
+        )
+        val result = RuleCurator(factory, prompts).curate(tmp.root)
+        assertFalse(result.changed)
+        assertEquals("Root policy", main.readText())
+        assertEquals("Ordinary policy with unique sentence.", part.readText())
+    }
+
+    @Test
     fun allowsMovingCommandAndWholeProcedureWhileShorteningProse() = runBlocking {
         val command = "`shapetool draw --shape hexagon`"
         val main = tmp.newFile("CLAUDE.md").apply { writeText("以下是绘图示例的详细说明。\n$command") }
@@ -220,6 +240,43 @@ class RuleCuratorTest {
     }
 
     @Test
+    fun existingLegacyNameCanSurviveCurationButNewInvalidNameIsRejected() = runBlocking {
+        val main = tmp.newFile("AGENTS.md").apply { writeText("Root") }
+        val legacy = File(tmp.newFolder("rules.d"), "旧 规则.md").apply { writeText("Policy") }
+        val subject = curator()
+        coEvery { provider.complete(any(), any(), any()) } returns AIResponse(
+            """{"main":"Updated","fragments":[{"name":"旧 规则.md","content":"Policy"}]}"""
+        )
+        assertTrue(subject.curate(tmp.root).changed)
+        assertEquals("Updated\n", main.readText())
+        assertEquals("Policy\n", legacy.readText())
+        coEvery { provider.complete(any(), any(), any()) } returns AIResponse(
+            """{"main":"Changed","fragments":[{"name":"旧 规则.md","content":"Policy"},{"name":"../escape.md","content":"other"}]}"""
+        )
+        val rejected = subject.curate(tmp.root)
+        assertFalse(rejected.changed)
+        assertNotNull(rejected.error)
+        assertEquals("Updated\n", main.readText())
+        assertFalse(File(tmp.root, "escape.md").exists())
+    }
+
+    @Test
+    fun missingFragmentsFieldDoesNotClearExistingFiles() = runBlocking {
+        val main = tmp.newFile("AGENTS.md").apply { writeText("original") }
+        val folder = tmp.newFolder("rules.d")
+        val part = File(folder, "part.md").apply { writeText("ordinary rule") }
+        coEvery { factory.create(null) } returns provider
+        every { prompts.resolve(any()) } returns "test"
+        coEvery { provider.complete(any(), any(), any()) } returns AIResponse("""{"main":"updated"}""")
+        val result = RuleCurator(factory, prompts).curate(tmp.root)
+        assertFalse(result.changed)
+        assertNotNull(result.error)
+        assertEquals("original", main.readText())
+        assertEquals("ordinary rule", part.readText())
+        assertFalse(File(tmp.root, ".aharou").exists())
+    }
+
+    @Test
     fun unreadableFragmentListDoesNotMeanEmpty() = runBlocking {
         val main = tmp.newFile("rules.md").apply { writeText("original") }
         tmp.newFile("rules.d")
@@ -245,7 +302,7 @@ class RuleCuratorTest {
         assertEquals("lower", lower.readText())
         assertFalse(File(tmp.root, "AGENTS.md").exists())
         assertFalse(part.exists())
-        assertEquals("merged\n", File(folder, "new.md").readText())
+        assertEquals("merged\npart\n", File(folder, "new.md").readText())
     }
 
     @Test
@@ -255,7 +312,7 @@ class RuleCuratorTest {
         tmp.newFile(".aharou")
         val result = curator().curate(tmp.root)
         assertFalse(result.changed)
-        assertNotNull(result.error)
+        assertEquals("备份失败，未改动", result.error)
         assertEquals("main", main.readText())
         assertEquals("part", part.readText())
     }

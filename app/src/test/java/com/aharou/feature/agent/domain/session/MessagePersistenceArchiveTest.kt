@@ -113,6 +113,61 @@ class MessagePersistenceArchiveTest {
     }
 
     @Test
+    fun cachedToolImageStaysPrivateAndOnlyMatchesOriginalMessage() = runTest {
+        val root = File(temporaryFolder.root, "archive")
+        val cache = File(temporaryFolder.root, "cache")
+        val saved = slot<AgentMessageEntity>()
+        coEvery { dao.insert(capture(saved)) } returns Unit
+        val image = com.aharou.feature.agent.domain.model.AgentImage("image/png", "AQID")
+        persistence(MessageArchiveStore(root, cache)).persist(
+            "session", MessageRole.TOOL, "ok", id = "tool_c1", toolName = "browser", toolCallId = "c1", toolImages = listOf(image)
+        )
+        val row = saved.captured
+        assertTrue(row.attachmentsJson == null && !root.exists())
+        val declaration = entity("assistant", MessageRole.ASSISTANT, 1L).copy(
+            content = "", toolCallsJson = """[{"id":"c1","name":"browser","arguments":{}}]"""
+        )
+        coEvery { dao.getHistoryRowsBySessionOnce("session") } returns listOf(declaration.toHistoryRow(), row.toHistoryRow())
+        val store = MessageArchiveStore(root, cache)
+        val result = persistence(store).buildHistory("session", "[running]").last() as AgentMessage.ToolResultMessage
+        assertTrue(!result.images.single().isMaterialized)
+        assertEquals(image, result.images.single())
+        assertTrue(store.cachedToolImages(row.copy(sessionId = "other")).isEmpty())
+        assertTrue(store.cachedToolImages(row.copy(timestamp = row.timestamp + 1)).isEmpty())
+        store.deleteMessage(row.sessionId, row.id)
+        val cleared = persistence(store).buildHistory("session", "[running]").last() as AgentMessage.ToolResultMessage
+        assertTrue(cleared.images.isEmpty())
+        assertEquals("ok", cleared.result)
+    }
+
+    @Test
+    fun toolImageReplaysFromAttachmentUnderSharedImageBudget() = runTest {
+        val file = temporaryFolder.newFile("generated.png").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val attachment = com.aharou.feature.agent.presentation.AgentAttachment(
+            fileName = file.name, containerPath = "/ws/generated.png", localPath = file.absolutePath,
+            mimeType = "image/png", sizeBytes = file.length(), isImage = true
+        )
+        val declaration = entity("assistant", MessageRole.ASSISTANT, 1L).copy(
+            content = "", toolCallsJson = """[{"id":"c1","name":"generateImage","arguments":{}}]"""
+        )
+        val tool = entity("tool_c1", MessageRole.TOOL, 2L).copy(
+            content = "ok", toolName = "generateImage", toolCallId = "c1",
+            attachmentsJson = kotlinx.serialization.json.Json.encodeToString(
+                kotlinx.serialization.builtins.ListSerializer(com.aharou.feature.agent.presentation.AgentAttachment.serializer()),
+                listOf(attachment)
+            )
+        )
+        coEvery { dao.getHistoryRowsBySessionOnce("session") } returns listOf(declaration.toHistoryRow(), tool.toHistoryRow())
+        val useCase = persistence(MessageArchiveStore(File(temporaryFolder.root, "archive")))
+        val result = useCase.buildHistory("session", "[running]").last() as AgentMessage.ToolResultMessage
+        assertEquals(attachment.containerPath, result.images.single().path)
+        assertEquals("ok", result.result)
+        val projected = com.aharou.feature.agent.domain.workflow.keepNewestImages(listOf(result, result.copy(id = "c2")), 1)
+        assertTrue((projected.first() as AgentMessage.ToolResultMessage).images.isEmpty())
+        assertEquals(1, (projected.last() as AgentMessage.ToolResultMessage).images.size)
+    }
+
+    @Test
     fun buildHistoryReturnsLazyImagesWithoutEagerDiskReadUntilBase64Requested() = runTest {
         val store = MessageArchiveStore(File(temporaryFolder.root, "archive"))
         val img1 = File(temporaryFolder.root, "old.png").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }

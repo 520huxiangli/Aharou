@@ -115,6 +115,26 @@ class CheckpointManagerSessionIsolationTest {
     }
 
     @Test
+    fun createdFilesNeedReadableMatchingHashForPreviewAndDelete() = runTest {
+        val cp = manager.createCheckpoint("sessionA", "msgA", "A 的请求")
+        val paths = listOf("edited", "missing-hash", "unreadable").map { File(workspace, it).absolutePath }
+        for (path in paths) {
+            manager.beforeFileModified("sessionA", path)
+            fileAccess.writeFile(path, "ai", overwrite = true)
+            if (path != paths[1]) manager.afterFileModified("sessionA", path)
+        }
+        File(paths.first()).writeText("user")
+        fileAccess.unreadable = paths.last()
+        val preview = manager.previewRewindDiff("sessionA", cp.id)
+        assertEquals(3, preview.conflictCount)
+        assertEquals(0, preview.restoreFileCount)
+        val restored = manager.restoreCodeToCheckpoint("sessionA", cp.id)
+        assertEquals(paths.toSet(), restored.conflicts.toSet())
+        assertEquals(0, restored.restoredCount)
+        assertEquals(listOf("user", "ai", "ai"), paths.map { File(it).readText() })
+    }
+
+    @Test
     fun snapshotsAreScopedToOwningSession() = runTest {
         val pathA = File(workspace, "a.txt").apply { writeText("a") }.absolutePath
         val pathB = File(workspace, "b.txt").apply { writeText("b") }.absolutePath
@@ -206,7 +226,11 @@ class CheckpointManagerSessionIsolationTest {
     }
 
     private class LocalFileAccess : FileAccessProvider {
-        override fun readFile(path: String): String = File(path).readText()
+        var unreadable: String? = null
+        override fun readFile(path: String): String {
+            if (path == unreadable) throw java.io.IOException("read failed")
+            return File(path).readText()
+        }
         override fun writeFile(path: String, content: String, overwrite: Boolean, encoding: Charset) {
             File(path).parentFile?.mkdirs()
             File(path).writeText(content, encoding)

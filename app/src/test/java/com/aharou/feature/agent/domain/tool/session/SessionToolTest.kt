@@ -21,6 +21,9 @@ import io.mockk.mockkObject
 import io.mockk.slot
 import io.mockk.unmockkObject
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.int
@@ -92,6 +95,17 @@ class SessionToolTest {
     @After
     fun tearDown() {
         unmockkObject(FileLogger)
+    }
+
+    @Test
+    fun malformedActionNeverFallsBackToPrivateList() = runTest {
+        for (value in listOf(JsonNull, JsonObject(emptyMap()), JsonArray(listOf(JsonPrimitive("read"))), JsonPrimitive(1))) {
+            val args = mapOf("action" to value)
+            assertTrue(tool.argumentError(args) != null)
+            val result = tool.executeWithContext(args, context)
+            assertEquals("INVALID_ARGS", (result as ToolResult.Error).code)
+        }
+        coVerify(exactly = 0) { chatSessionDao.getRootSessionsByWorkspaceOnce(any()) }
     }
 
     @Test
@@ -270,6 +284,28 @@ class SessionToolTest {
         )
         assertEquals("INVALID_ARGS", (badEffort as ToolResult.Error).code)
         coVerify(exactly = 0) { chatSessionDao.upsert(any()) }
+    }
+
+    @Test
+    fun `read拒绝跨工作区会话且不读取消息`() = runTest {
+        coEvery { sessionUseCase.getSessionById("other-read") } returns ChatSessionEntity(
+            id = "other-read",
+            title = "跨区会话",
+            createdAt = 10L,
+            updatedAt = 20L,
+            workspacePath = otherWorkspace,
+        )
+
+        val result = tool.executeWithContext(
+            mapOf(
+                "action" to JsonPrimitive("read"),
+                "session_id" to JsonPrimitive("other-read"),
+            ),
+            context,
+        )
+
+        assertEquals("CROSS_WORKSPACE_DENIED", (result as ToolResult.Error).code)
+        coVerify(exactly = 0) { messagePersistenceUseCase.getMessagesOnce("other-read") }
     }
 
     @Test

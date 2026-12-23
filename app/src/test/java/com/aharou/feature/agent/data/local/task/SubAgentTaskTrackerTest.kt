@@ -12,6 +12,7 @@ import com.aharou.feature.agent.domain.subagent.SubAgentEvent
 import com.aharou.feature.agent.domain.subagent.SubAgentEventBus
 import com.aharou.feature.agent.domain.subagent.SubAgentEventType
 import com.aharou.feature.agent.domain.subagent.SubAgentRunRejectedException
+import com.aharou.feature.agent.domain.subagent.SubAgentTermination
 import com.aharou.feature.agent.domain.subagent.SubAgentWriteLease
 import io.mockk.coEvery
 import io.mockk.every
@@ -90,6 +91,21 @@ class SubAgentTaskTrackerTest {
     }
 
     @Test
+    fun runtimeOverridesOldConclusionUntilSuccessfulRetry() = runTest {
+        tracker.start(backgroundScope)
+        runCurrent()
+        assertNull(tracker.deliveryBlocker("sub"))
+        val first = requireNotNull(tracker.beginRun("sub", "parent"))
+        assertEquals(SubAgentTermination.RUNNING, tracker.deliveryBlocker("sub")?.termination)
+        assertTrue(tracker.finishRun(first, SubAgentEventType.FAILED, accepted = false))
+        assertEquals(SubAgentTermination.RUN_FAILED, tracker.deliveryBlocker("sub")?.termination)
+        val retry = requireNotNull(tracker.beginRun("sub", "parent"))
+        assertEquals(SubAgentTermination.RUNNING, tracker.deliveryBlocker("sub")?.termination)
+        assertTrue(tracker.finishRun(retry, SubAgentEventType.COMPLETED, accepted = true))
+        assertNull(tracker.deliveryBlocker("sub"))
+    }
+
+    @Test
     fun completedTaskBeginsAgainPreservingIdentityAndClearingResult() = runTest {
         tasks.rows["sub"] = AgentTaskEntity("sub", "parent", "original", "COMPLETED", "old", 1, 2, 2)
         tracker.start(backgroundScope)
@@ -142,8 +158,10 @@ class SubAgentTaskTrackerTest {
         tracker.start(backgroundScope)
         runCurrent()
         assertEquals("INTERRUPTED", tasks.rows["sub"]?.status)
+        assertEquals(SubAgentTermination.INTERRUPTED, tracker.deliveryBlocker("sub")?.termination)
         val first = requireNotNull(tracker.beginRun("sub", "parent"))
         assertTrue(tracker.finishRun(first, SubAgentEventType.STOPPED))
+        assertEquals(SubAgentTermination.STOPPED, tracker.deliveryBlocker("sub")?.termination)
         assertEquals("CANCELLED", tasks.rows["sub"]?.status)
         val next = requireNotNull(tracker.beginRun("sub", "parent"))
         assertTrue(tracker.stopRun("sub", "parent", deleted = true, expectedRun = next))

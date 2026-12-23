@@ -208,6 +208,27 @@ class LocalFileAccessTest {
     }
 
     @Test
+    fun deleteTree_doesNotTouchLinkedDirectoryOrChangeTargetMode() {
+        val root = tmp.newFolder("remove")
+        val target = tmp.newFolder("keep")
+        val untouched = File(target, "data").apply { writeText("original") }
+        val path = target.toPath()
+        org.junit.Assume.assumeTrue(java.nio.file.Files.getFileStore(path).supportsFileAttributeView("posix"))
+        java.nio.file.Files.createSymbolicLink(File(root, "link").toPath(), path)
+        val original = java.nio.file.Files.getPosixFilePermissions(path)
+        val readOnly = java.nio.file.attribute.PosixFilePermissions.fromString("r-x------")
+        try {
+            java.nio.file.Files.setPosixFilePermissions(path, readOnly)
+            deleteTree(root, writableDirs = true)
+            assertFalse(root.exists())
+            assertEquals(readOnly, java.nio.file.Files.getPosixFilePermissions(path))
+            assertEquals("original", untouched.readText())
+        } finally {
+            java.nio.file.Files.setPosixFilePermissions(path, original)
+        }
+    }
+
+    @Test
     fun deleteRecursively_missing_silent() {
         newAccess().deleteRecursively("missing")
     }

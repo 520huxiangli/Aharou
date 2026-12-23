@@ -2,6 +2,7 @@ package com.aharou.feature.agent.domain.workflow
 
 import com.aharou.feature.agent.domain.model.AgentImage
 import com.aharou.feature.agent.domain.model.AgentMessage
+import com.aharou.feature.agent.domain.model.AgentMode
 import com.aharou.feature.agent.domain.tool.ToolCall
 import com.aharou.feature.workspace.domain.FileAccessProvider
 import com.aharou.feature.workspace.domain.PathHomeResolver
@@ -21,6 +22,20 @@ class TurnCheckpointTest {
     private val cache = TurnCache<TrimCheckpoint>()
     private val scope = TurnScope("session", "provider", "model")
     private val reuse = TrimReuse(cache, scope, 10_000, 90, 6000, true)
+
+    @Test fun modeReminderFollowsScopeTextAndReenable() {
+        val reminders = ModeReminderCache()
+        fun take(root: String, text: String?) = reminders.take("s", root, AgentMode.PLAN, text)
+        assertEquals("one", take("a", "one"))
+        assertNull(take("a", "one"))
+        assertEquals("two", take("a", "two"))
+        assertEquals("two", take("b", "two"))
+        assertEquals("two", take("a", "two"))
+        assertNull(take("a", null))
+        assertEquals("two", take("a", "two"))
+        assertNull(reminders.take("s", "a", AgentMode.BUILD, null))
+        assertEquals("two", take("a", "two"))
+    }
 
     private fun assistant(id: String) = AgentMessage.AssistantMessage(id = id, content = "answer", reasoning = "汉".repeat(500))
 

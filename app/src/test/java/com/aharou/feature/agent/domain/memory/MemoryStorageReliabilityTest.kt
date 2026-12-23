@@ -351,6 +351,71 @@ class MemoryStorageReliabilityTest {
     }
 
     @Test
+    fun `confirming a sync conflict keeps only the demotion marker and user keywords`() {
+        val dir = tempFolder.root
+        val file = File(dir, "note.md")
+        val desc = "summary$DEMOTED_DESCRIPTION_LABEL ${MemoryConflictSide.REMOTE.marker("2026-12-22")}"
+        file.writeText(MemoryParser.format("note", desc, "old", MemoryType.WORKFLOW,
+            listOf("user", "conflict:other"), pending = true))
+        val before = requireNotNull(MemoryParser.parse(file, MemoryScope.GLOBAL))
+        assertEquals(MemoryWriteResult.Success, MemoryFileStorage.saveChecked(
+            dir, before.scope, before.name, before.description, before.content, null, null, false, null, before.version
+        ))
+        val saved = requireNotNull(MemoryParser.parse(file, before.scope))
+        assertFalse(saved.pending)
+        assertEquals("summary$DEMOTED_DESCRIPTION_LABEL", saved.description)
+        assertEquals(listOf("user"), saved.keywords)
+    }
+
+    @Test
+    fun normalizedAliasDoesNotSelectExistingMemoryForDeletion() {
+        val dir = tempFolder.root
+        val file = File(dir, "a-b.md")
+        file.writeText(MemoryParser.format("a-b", "note", "body", MemoryType.FACT, emptyList()))
+        assertEquals(null, MemorySource.writableTarget(dir, "a b", requireExisting = true))
+        assertEquals(file, MemorySource.writableTarget(dir, "A-B", requireExisting = true))
+        assertTrue(file.isFile)
+    }
+
+    @Test
+    fun `save finds old frontmatter name and keeps its metadata`() {
+        val dir = tempFolder.root
+        val file = File(dir, "old-file-name.md")
+        file.writeText(MemoryParser.format("Human Name", "before", "old", MemoryType.IDENTITY,
+            listOf("one"), pending = true, avoid = true))
+        val current = requireNotNull(MemoryParser.parse(file, MemoryScope.GLOBAL))
+
+        val result = MemoryFileStorage.saveChecked(dir, MemoryScope.GLOBAL, "Human Name", "after", "new",
+            MemoryType.IDENTITY, null, false, null, current.version)
+
+        assertEquals(MemoryWriteResult.Success, result)
+        val saved = requireNotNull(MemoryParser.parse(file, MemoryScope.GLOBAL))
+        assertEquals("Human Name", saved.name)
+        assertFalse(saved.pending)
+        assertTrue(saved.avoid)
+        assertEquals(listOf("one"), saved.keywords)
+        assertEquals(1, File(dir, MemorySource.ARCHIVE_DIR).listFiles()!!.size)
+    }
+
+    @Test
+    fun `digest cannot be edited overwritten or promoted from automatic output`() {
+        val dir = tempFolder.root
+        val source = TempDirSource(dir)
+        assertEquals(MemoryWriteResult.Success, MemoryFileStorage.saveChecked(
+            dir, MemoryScope.GLOBAL, "digest", "summary", "first", MemoryType.DIGEST,
+            null, false, null, MemorySource.VERSION_NEW, internalDigest = true
+        ))
+        val digest = requireNotNull(MemoryParser.parse(File(dir, "digest.md"), MemoryScope.GLOBAL))
+
+        assertTrue(source.writeMemory("digest", "summary", "second", MemoryType.DIGEST,
+            null, null, null, digest.version) is MemoryWriteResult.Failure)
+        assertTrue(source.writeMemory("new-digest", "summary", "new", MemoryType.DIGEST,
+            null, null, null, MemorySource.VERSION_NEW) is MemoryWriteResult.Failure)
+        assertTrue(source.editMemory("digest", listOf(MemoryEdit("first", "second", false))) is MemoryEditResult.Error)
+        assertEquals("first", source.loadContent("digest"))
+    }
+
+    @Test
     fun merge_abortsAndKeepsSources_whenArchivingFails() {
         val dir = tempFolder.root
         val source = TempDirSource(dir)

@@ -1,11 +1,14 @@
 package com.aharou.feature.agent.domain.prompt
 
+import com.aharou.feature.agent.domain.rule.RuleFiles
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 import java.io.File
 import java.nio.file.Files
 
@@ -110,12 +113,12 @@ class PromptFragmentResolverTest {
     }
 
     @Test
-    fun disabledFileNames_只认非数字文件名() {
+    fun namedDisabledMarker_与数字标记不干扰() {
         File(dir, ".disabled").mkdirs()
         File(dir, ".disabled/60").writeText("")
         File(dir, ".disabled/plan-mode.md").writeText("")
 
-        assertEquals(setOf("plan-mode.md"), PromptFragmentResolver.disabledFileNames(dir))
+        assertTrue(PromptFragmentResolver.namedDisabledMarker(dir, "agent/plan-mode.md").isFile)
         assertEquals(
             "两种标记共存时不互相干扰",
             setOf(60),
@@ -128,25 +131,69 @@ class PromptFragmentResolverTest {
         assertTrue(PromptFragmentResolver.setNamedDisabled(dir, "agent/plan-mode.md", true))
         val marker = File(dir, ".disabled/plan-mode.md")
         assertTrue("标记只用文件名，不带 agent/ 前缀", marker.isFile)
-        assertEquals(setOf("plan-mode.md"), PromptFragmentResolver.disabledFileNames(dir))
+        assertTrue(PromptFragmentResolver.namedDisabledMarker(dir, "agent/plan-mode.md").isFile)
 
         assertTrue(PromptFragmentResolver.setNamedDisabled(dir, "agent/plan-mode.md", false))
         assertFalse(marker.exists())
     }
 
     @Test
-    fun mergeStatic_覆盖与新增片段按数字合并() {
-        val custom5 = File(dir, "05-新增.md")
-        val custom50 = File(dir, "50-自定义安全.md")
-        val custom80 = File(dir, "80-结尾.md")
-        val custom = listOf(5 to custom5, 50 to custom50, 80 to custom80)
+    fun orderMetadata_项目优先且只返回有效编号() {
+        assertEquals(listOf(50, 10, 0), PromptFragmentResolver.ordered(
+            setOf(0, 10, 50), listOf(50, 10, 50, 80), listOf(10, 0)
+        ))
+    }
 
-        val merged = PromptFragmentResolver.mergeStatic(listOf(0, 10, 50), custom)
+    @Test
+    fun ordered_未显式排序时回到编号自然顺序() {
+        assertEquals(listOf(0, 10, 50), PromptFragmentResolver.ordered(setOf(0, 10, 50), emptyList(), emptyList()))
+    }
 
-        assertEquals(listOf(0, 5, 10, 50, 80), merged.map { it.first })
-        assertNull("内置数字无自定义文件时用默认内容", merged[0].second)
-        assertEquals(custom5, merged[1].second)
-        assertEquals(custom50, merged[3].second)
-        assertEquals(custom80, merged[4].second)
+    @Test
+    fun readOrder_忽略非法编号并去重保序() {
+        PromptFragmentResolver.orderFile(dir).writeText("50\ninvalid\n10\n50\n100\n-1\n0")
+        assertEquals(listOf(50, 10, 0), PromptFragmentResolver.readOrder(dir))
+    }
+
+    @Test
+    fun applyChanges_createOnly_并发新建不会覆盖既有内容() {
+        val destination = File(dir, "new.md")
+        val outcomes = AtomicReference<List<Boolean>>()
+        val start = java.util.concurrent.CountDownLatch(1)
+        val workers = listOf("first", "second").map { value ->
+            thread {
+                start.await()
+                val success = runCatching {
+                    RuleFiles.applyChanges(emptyMap(), mapOf(destination to value.toByteArray()))
+                }.isSuccess
+                synchronized(outcomes) { outcomes.set((outcomes.get() ?: emptyList()) + success) }
+            }
+        }
+        start.countDown()
+        workers.forEach { it.join() }
+        assertEquals(1, outcomes.get().count { it })
+        assertTrue(destination.readText() in listOf("first", "second"))
+    }
+
+    @Test
+    fun escapedPlaceholder_isLiteralAndUnescapedPlaceholderIsActive() {
+        val token = PromptVars.SKILLS_VAR
+        val tail = PromptTail(skills = "injected")
+        assertEquals("\n\ninjected", PromptTailAssembler.render("\\$token", tail))
+        assertEquals("", PromptTailAssembler.render("\\\\$token", tail))
+        assertEquals("$token / \\injected / ", PromptVars.expand(
+            "\\$token / \\\\$token / $token", mapOf(token to "injected")
+        ))
+    }
+
+    @Test
+    fun allVariablesExpandOnceWithoutRescanningInjectedText() {
+        val keys = listOf(PromptVars.SKILLS_VAR, PromptVars.MEMORY_VAR, PromptVars.SUBAGENTS_VAR,
+            PromptVars.PROJECT_RULES_VAR, PromptVars.WORKSPACE_VAR, PromptVars.DATE_VAR, PromptVars.RULES_VAR)
+        val values = keys.associateWith { "body:${PromptVars.DATE_VAR}" }
+        keys.forEach { key ->
+            assertEquals("$key|body:${PromptVars.DATE_VAR}|", PromptVars.expand("\\$key|$key|$key", values))
+        }
+        assertEquals("", PromptVars.expand(PromptVars.DATE_VAR, mapOf(PromptVars.DATE_VAR to null)))
     }
 }

@@ -89,7 +89,7 @@ class StatefulAgentWorkflowTest {
     private val notifications = mockk<AgentNotificationCenter>()
     private val config = AIProviderConfig("provider", "Provider", ProviderType.OPENAI, "test-key",
         baseUrl = "https://example.invalid", defaultModel = "model", models = listOf("model"))
-    private val context = AgentContext(null, null, "/workspace", null, sessionId = "session")
+    private val context = AgentContext(null, null, "/workspace", null, sessionId = "session", inputMessageId = "request")
     private val toolCall = ToolCall("call", "readFile", emptyMap())
     private val image = AgentImage("image/png", "image-data")
     private val attachment = AgentAttachment("image.png", "/image.png", "/local/image.png", "image/png", 1, true)
@@ -148,9 +148,9 @@ class StatefulAgentWorkflowTest {
         }
         coEvery { reminderEngine.turnEndReminder(any(), any(), any(), any()) } returns null
         // relaxed mock 会用空壳配置代替 null，导致未触发回退时也覆盖当前供应商。
-        coEvery { failoverCoordinator.overrideConfig(any()) } returns null
-        coEvery { failoverCoordinator.activate(any(), any()) } returns null
-        every { failoverCoordinator.isActive(any()) } returns false
+        coEvery { failoverCoordinator.overrideConfig(any(), any()) } returns null
+        coEvery { failoverCoordinator.activate(any(), any(), any()) } returns null
+        every { failoverCoordinator.isActive(any(), any()) } returns false
     }
 
     private fun prepare(chunks: Flow<AIStreamChunk>) {
@@ -166,8 +166,8 @@ class StatefulAgentWorkflowTest {
         every { prompts.build(any(), any()) } returns "system"
         every { prompts.requestMemory(any()) } returns null
         every { prompts.turnDynamicPrefixBlock(any(), true) } returns null
-        every { prompts.recordMemoryInjection(any(), any()) } returns Unit
-        every { prompts.resolvePrompt(any()) } returns "（测试）你在重复同一个动作"
+        every { prompts.recordMemoryInjection(any(), any(), any()) } returns Unit
+        every { prompts.resolvePrompt(any(), any()) } returns "（测试）你在重复同一个动作"
         coEvery { metadata.resolve(any(), any(), any()) } returns ModelMetadata("model", contextTokens = 100_000, supportsVision = true)
         coEvery { compactor.compactIfNeeded(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } answers {
             CompactionResult(firstArg(), false)
@@ -217,8 +217,8 @@ class StatefulAgentWorkflowTest {
         assertTrue("rule-marker" in text && "inbox-marker" in text && "log-marker" !in text)
         verify(exactly = 1) { prompts.turnDynamicPrefixBlock(any(), true) }
         assertEquals(ContextTokenEstimator.estimate(system.captured, sent.captured, emptyList()), usage.first().inputTokens)
-        verify(exactly = 1) { prompts.recordMemoryInjection(any(), names) }
-        verify(exactly = 1) { prompts.recordMemoryInjection(any(), any()) }
+        verify(exactly = 1) { prompts.recordMemoryInjection(any(), names, emptyList()) }
+        verify(exactly = 1) { prompts.recordMemoryInjection(any(), any(), any()) }
     }
 
     @Test
@@ -253,7 +253,7 @@ class StatefulAgentWorkflowTest {
             if (it is AgentEvent.AssistantText) it.persisted?.complete(Unit)
         }
         assertTrue(usage.any { it.inputTokens >= it.inputBudget })
-        verify(exactly = 0) { prompts.recordMemoryInjection(any(), any()) }
+        verify(exactly = 0) { prompts.recordMemoryInjection(any(), any(), any()) }
         verify(exactly = 0) { provider.completeStream(any(), any(), any(), any(), any()) }
     }
 
@@ -902,7 +902,13 @@ class StatefulAgentWorkflowTest {
         val target = config.copy(id = "fallback", name = "Fallback")
         val fallback = mockk<AIProvider>(relaxed = true)
         coEvery { providers.getProviderById(target.id) } returns target
-        coEvery { failoverCoordinator.activate("session", config) } returns target
+        var activated = false
+        coEvery { failoverCoordinator.activate("session", config, "request") } answers { activated = true; target }
+        coEvery { failoverCoordinator.overrideConfig("session", "request") } answers { target.takeIf { activated } }
+        every { failoverCoordinator.isActive("session", "request") } answers { activated }
+        coEvery { metadata.resolve(target.id, ProviderType.OPENAI, "model") } returns ModelMetadata("model", contextTokens = 64_000, supportsVision = true)
+        coEvery { sessions.getSessionById("session") } returns ChatSessionEntity("session", "Session", 0, 0,
+            workspacePath = "/workspace", providerId = "provider", model = "model")
         coEvery { workflow["createStandaloneProvider"](target, "session") } returns fallback
         every { fallback.providerId } returns target.id
         every { fallback.model } returns "model"
@@ -911,6 +917,8 @@ class StatefulAgentWorkflowTest {
         workflow.executeEvents("request", context, emptyList()).collect {
             if (it is AgentEvent.AssistantText) { replies.add(it.content); it.persisted?.complete(Unit) }
         }
+        assertTrue(activated)
+        coVerify(exactly = 1) { metadata.resolve(target.id, ProviderType.OPENAI, target.effectiveModel) }
         assertEquals(listOf("replacement"), replies)
         val text = sent.captured.filterIsInstance<AgentMessage.UserMessage>().last().content
         assertTrue("rule-marker" in text && "inbox-marker" in text && "log-marker" !in text)

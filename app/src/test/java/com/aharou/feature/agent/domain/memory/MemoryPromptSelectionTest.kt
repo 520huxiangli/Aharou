@@ -66,6 +66,24 @@ class MemoryPromptSelectionTest {
     }
 
     @Test
+    fun `prompt candidates stop at the injected count before budget planning`() {
+        val memories = (1..61).map { note("note-$it", "same") }
+        every { global.listMemories() } returns memories
+        val selected = repository.listMemoriesForPrompt(null)
+        assertEquals(60, selected.size)
+        assertFalse(selected.any { it.name == "note-61" })
+    }
+
+    @Test
+    fun `unbounded prompt selection includes identities beyond injection cap`() {
+        val memories = (1..61).map { note("identity-$it", "same").copy(type = MemoryType.IDENTITY) }
+        every { global.listMemories() } returns memories
+
+        assertEquals(60, repository.listMemoriesForPrompt(null).size)
+        assertEquals(61, repository.listMemoriesForPrompt(null, limit = Int.MAX_VALUE).size)
+    }
+
+    @Test
     fun `only confirmed identity and core survive a miss while explicit search sees pending`() {
         val identity = note("anchor").copy(type = MemoryType.IDENTITY)
         val core = note("CORE", "")
@@ -93,6 +111,26 @@ class MemoryPromptSelectionTest {
         verify(exactly = 1) { global.listMemories() }
         assertEquals(MemoryScope.PROJECT, repository.listMemoriesForPrompt(root, "quartz", 1).single().scope)
         assertTrue(repository.listMemoriesForPrompt(null, allowedScope = MemoryScope.PROJECT).isEmpty())
+    }
+
+    @Test
+    fun `usage keys isolate project directories but preserve global scope`() {
+        val first = note("shared").copy(scope = MemoryScope.PROJECT, file = File(tmp.newFolder("first"), "shared.md"))
+        val second = note("shared").copy(scope = MemoryScope.PROJECT, file = File(tmp.newFolder("second"), "shared.md"))
+        assertEquals(first.usageScopeKey(), first.usageScopeKey())
+        assertFalse(first.usageScopeKey() == second.usageScopeKey())
+        assertEquals("GLOBAL", note("shared").usageScopeKey())
+    }
+
+    @Test
+    fun `demoted read markers are isolated by project root`() {
+        val demoted = Memory("shared", "summary" + DEMOTED_DESCRIPTION_LABEL, MemoryScope.PROJECT,
+            content = "body", type = MemoryType.WORKFLOW)
+        val keys = mutableListOf<String>()
+        every { usage.record("auto-demoted", any()) } answers { keys += secondArg() }
+        repository.recordDemotedRead(demoted, "/project-one")
+        repository.recordDemotedRead(demoted, "/project-two")
+        assertEquals(2, keys.toSet().size)
     }
 
     @Test

@@ -238,8 +238,10 @@ class MemorySyncManagerTest {
         index: CommandResult = CommandResult(remoteStage + localStage, 0),
         blob: CommandResult = CommandResult("remote", 0),
         continued: CommandResult = CommandResult("", 0),
+        localDeleted: Boolean = false,
+        concurrent: Boolean = false,
     ): MemorySyncOutcome {
-        File(local, "note.md").writeText("mine")
+        if (!localDeleted) File(local, "note.md").writeText("mine")
         val repoNote = File(repo, "note.md").apply { writeText("mine") }
         val marker = File(temporary.root, "memory-repo/.git/rebase-merge")
         val result = sync { command ->
@@ -260,6 +262,11 @@ class MemorySyncManagerTest {
                     marker.deleteRecursively()
                     CommandResult("", 0)
                 }
+                command.contains("checkout --ours") -> {
+                    repoNote.writeText(blob.output)
+                    if (concurrent) File(local, "note.md").writeText("recreated")
+                    CommandResult("", 0)
+                }
                 command.contains("checkout --theirs") -> {
                     repoNote.writeText("mine")
                     CommandResult("", 0)
@@ -277,6 +284,8 @@ class MemorySyncManagerTest {
         val result = conflict(blob = CommandResult(remoteContent, 0))
         assertTrue(result.message, result.success)
         assertEquals(1, result.conflicts)
+        assertTrue(result.message.contains("其中 1 条保留本机版本，远端版本已存进 archive/"))
+        assertFalse(result.message.contains("单边冲突"))
         val archived = File(repo, "archive/remote-note.md").readText()
         assertTrue(archived.contains("pending: true"))
         assertEquals(remoteContent, archived.substringAfter("\n---\n"))
@@ -287,8 +296,49 @@ class MemorySyncManagerTest {
     fun missingRemoteStageSkipsOnlyTheRemoteArchive() {
         val result = conflict(index = CommandResult(localStage, 0))
         assertTrue(result.message, result.success)
+        assertTrue(result.message.contains("单边冲突 1 条"))
+        assertFalse(result.message.contains("archive/"))
         assertFalse(commands.any { it.startsWith("git cat-file") })
         assertFalse(File(repo, "archive/remote-note.md").exists())
+        val kept = requireNotNull(MemoryParser.parse(File(local, "note.md"), MemoryScope.GLOBAL))
+        assertTrue(kept.pending)
+        assertEquals("mine", kept.content)
+    }
+
+    @Test
+    fun localDeletionAndRemoteModificationRestorePendingRemote() {
+        val result = conflict(index = CommandResult(remoteStage, 0), localDeleted = true)
+        assertTrue(result.message, result.success)
+        assertEquals(1, result.conflicts)
+        assertTrue(result.message.contains("单边冲突 1 条"))
+        assertFalse(result.message.contains("archive/"))
+        val restored = requireNotNull(MemoryParser.parse(File(local, "note.md"), MemoryScope.GLOBAL))
+        assertTrue(restored.pending)
+        assertFalse(isLocalSideConflict(restored))
+        assertEquals("remote", restored.content)
+        assertTrue(commands.none { it == "git rebase --abort" })
+    }
+
+    @Test
+    fun restoredPendingRemoteDoesNotReuseAnotherDevicesLocalMarker() {
+        val date = "2026-12-22"
+        val text = MemoryParser.format("note", "summary ${MemoryConflictSide.LOCAL.marker(date)}",
+            "remote", MemoryType.IDENTITY, pending = true).replace("\n", "\r\n")
+        val result = conflict(index = CommandResult(remoteStage, 0), blob = CommandResult(text, 0), localDeleted = true)
+        assertTrue(result.message, result.success)
+        val restored = requireNotNull(MemoryParser.parse(File(local, "note.md"), MemoryScope.GLOBAL))
+        assertTrue(restored.pending)
+        assertFalse(isLocalSideConflict(restored))
+        assertEquals("summary ${MemoryConflictSide.REMOTE.marker(date)}", restored.description)
+        assertEquals("remote", restored.content)
+    }
+
+    @Test
+    fun localRecreationWhileResolvingDeletionIsKept() {
+        val result = conflict(index = CommandResult(remoteStage, 0), localDeleted = true, concurrent = true)
+        assertTrue(result.message, result.success)
+        assertEquals("recreated", File(local, "note.md").readText())
+        assertTrue(File(repo, "note.md").readText().contains("pending: true"))
     }
 
     @Test

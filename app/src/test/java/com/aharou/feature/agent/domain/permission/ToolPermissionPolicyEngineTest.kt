@@ -563,6 +563,26 @@ class ToolPermissionPolicyEngineTest {
     // ── 污点追踪：~/工作区外读取与个人隐私读取工具 ────────────────────────
 
     @Test
+    fun sessionToolReadTaintsSession() = runTest {
+        val sid = "session-read-private"
+        TaintTracker.clear(sid)
+        try {
+            val result = engine().evaluate(
+                tool = null,
+                toolName = "sessions",
+                args = mapOf("action" to JsonPrimitive("read")),
+                mode = AgentMode.BUILD,
+                workspacePath = "/ws",
+                sessionId = sid,
+            )
+            assertEquals(ToolPermissionPolicyEngine.Verdict.ASK, result.verdict)
+            assertTrue(TaintTracker.isTainted(sid))
+        } finally {
+            TaintTracker.clear(sid)
+        }
+    }
+
+    @Test
     fun readFile_tildeOutsideWorkspace_taintsSessionAndEscalatesEgress() = runTest {
         val sid = "s-tilde-taint"
         TaintTracker.clear(sid)

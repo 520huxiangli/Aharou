@@ -20,6 +20,17 @@ class SkillMarketSourceTest {
     )
 
     @Test
+    fun updatedAt_acceptsSourceTimestampsAndNeverInventsMissingDates() {
+        val indexed = json.decodeFromString<SkillPackEntry>("""{"updated_at":"2024-01-01T00:00:00Z"}""")
+        assertEquals(1704067200000L, marketUpdatedAt(indexed.updated_at))
+        val result = json.decodeFromString<SkillSearchResponse>(
+            """{"skills":[{"updatedAt":1704067200},{"updatedAt":"1704067200000"},{},{"updatedAt":{}}]}"""
+        )
+        assertEquals(listOf(1704067200000L, 1704067200000L, 0L, 0L),
+            result.skills.map { marketUpdatedAt(it.updatedAt) })
+    }
+
+    @Test
     fun searchSource_isRecognized() {
         assertTrue(skillsSh.isSearch)
         assertTrue(!skillsSh.isDirectory)

@@ -208,6 +208,26 @@ class FileItemTest {
     }
 
     @Test
+    fun directoryNavigation_rejectsSymlinkTargetOutsideRoot() {
+        val root = tmp.newFolder("root")
+        val outside = tmp.newFolder("outside")
+        val link = File(root, "outside-link")
+        Files.createSymbolicLink(link.toPath(), outside.toPath())
+
+        assertFalse(isDirectoryWithinRoot(FileItem.from(link)!!, root))
+    }
+
+    @Test
+    fun directoryNavigation_allowsSymlinkTargetInsideRoot() {
+        val root = tmp.newFolder("root")
+        val target = File(root, "target").apply { mkdir() }
+        val link = File(root, "target-link")
+        Files.createSymbolicLink(link.toPath(), target.toPath())
+
+        assertTrue(isDirectoryWithinRoot(FileItem.from(link)!!, root))
+    }
+
+    @Test
     fun from_brokenSymlink_isIgnoredBecauseExistenceFollowsLink() {
         val link = File(tmp.root, "broken")
         Files.createSymbolicLink(link.toPath(), File(tmp.root, "missing").toPath())

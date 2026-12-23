@@ -117,6 +117,35 @@ class McpJsonImporterTest {
     }
 
     @Test
+    fun import_globalWriteFailure_doesNotReload() = runTest {
+        every { repo.parse(any()) } returns listOf(McpServerConfig(name = "foo", command = "npx"))
+        stubNewGlobal()
+        coEvery { repo.setGlobalServers(any()) } returns false
+
+        val result = importer.import("""{"mcpServers":{"foo":{"command":"npx"}}}""")
+
+        assertEquals(McpImportOutcome.Failed(McpImportError.WRITE_FAILED, failedName = "foo"), result)
+        coVerify(exactly = 0) { manager.reloadServer(any()) }
+    }
+
+    @Test
+    fun import_projectWriteFailure_reportsEarlierWritesOnly() = runTest {
+        val first = McpServerConfig(name = "first", command = "npx")
+        val second = McpServerConfig(name = "second", command = "npx")
+        every { repo.parse(any()) } returns listOf(first, second)
+        stubNewGlobal()
+        coEvery { repo.findEntry("second") } returns McpServerEntry(second, McpScope.PROJECT)
+        coEvery { repo.getProjectServers() } returns listOf(second)
+        coEvery { repo.setProjectServers(any()) } returns false
+
+        val result = importer.import("""{"mcpServers":{"first":{"command":"npx"},"second":{"command":"npx"}}}""")
+
+        assertEquals(McpImportOutcome.Failed(McpImportError.WRITE_FAILED, listOf("first"), "second"), result)
+        coVerify(exactly = 1) { manager.reloadServer("first") }
+        coVerify(exactly = 0) { manager.reloadServer("second") }
+    }
+
+    @Test
     fun import_http_writesToGlobalAndReloads() = runTest {
         val server = McpServerConfig(name = "bar", url = "https://example.com/mcp")
         every { repo.parse(any()) } returns listOf(server)

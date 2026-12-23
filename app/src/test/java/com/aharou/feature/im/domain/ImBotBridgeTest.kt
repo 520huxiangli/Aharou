@@ -274,6 +274,36 @@ class ImBotBridgeTest {
         } finally { f.stop() }
     }
 
+    @Test fun stopStillReachesBusyChatBehindQueuedMessages(): Unit = runBlocking {
+        val f = Fixture(buttons = false)
+        val finish = CompletableDeferred<Unit>()
+        f.turn = { if (it.bodyText() == "running") finish.await() }
+        try {
+            f.start()
+            f.push(message(1, "running"))
+            until { f.calls.isNotEmpty() }
+            f.push(*(2L..135L).map { message(it, "queued-$it") }.toTypedArray())
+            f.push(message(136, "/stop"))
+            until { f.notifications.peek("im-qq-chat").isNotEmpty() }
+            assertEquals(1, f.calls.size)
+            assertEquals("1", f.settings.saved)
+        } finally { finish.complete(Unit); f.stop() }
+    }
+
+    @Test fun ordinaryReplyAfterApprovalIsNotConsumedByOldRequest(): Unit = runBlocking {
+        val f = Fixture(buttons = false)
+        f.turn = { if (it.bodyText() == "first") f.permissions.awaitApproval(f.approval(it)) }
+        try {
+            f.start(); f.push(message(1, "first"))
+            until { f.permissions.pendingRequest.value != null && f.client.sent.isNotEmpty() }
+            f.push(message(2, "允许"))
+            until { f.settings.saved == "3" }
+            f.push(message(3, "好"))
+            until { f.settings.saved == "4" }
+            assertEquals(listOf("first", "好"), f.calls.map { it.bodyText() })
+        } finally { f.stop() }
+    }
+
     @Test fun wrongOriginAndMalformedCallbackCannotResolveApproval() = runBlocking {
         val f = Fixture()
         f.turn = { f.permissions.awaitApproval(f.approval(it)) }
@@ -557,6 +587,22 @@ class ImBotBridgeTest {
             releaseFirst.complete(Unit)
             f.stop()
         }
+    }
+
+    @Test fun streamingRecoveryRetainsOrderAndOnlyRemovesCompletedIds() = runBlocking {
+        val dir = File(context.cacheDir, "inbox-${UUID.randomUUID()}")
+        val inbox = TelegramInbox(dir, 1)
+        inbox.append((1L..130L).map { message(it, "first-$it") })
+        inbox.append(listOf(callback(131), callback(131)))
+        val recovered = mutableListOf<Long>()
+        TelegramInbox(dir, 1).replay { update ->
+            recovered += update.updateId
+            if (update.updateId == 1L) inbox.remove(listOf(1L))
+        }
+        assertEquals((1L..131L).toList(), recovered)
+        val reopened = TelegramInbox(dir, 1)
+        assertEquals(132L, reopened.nextOffset)
+        assertEquals((2L..131L).toList(), reopened.pending().map { it.updateId })
     }
 
     @Test fun telegramInboxSurvivesReopenAndSeparatesAccounts() {

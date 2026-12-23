@@ -45,17 +45,68 @@ class BrowserSecurityAndStateTest {
         val dir = Files.createTempDirectory("brw_unique_").toFile()
         try {
             val f1 = BrowserWorkspaceFiles.uniqueFile(dir, "../../evil/report.pdf")
-            f1.writeText("1")
+            assertTrue(f1.isFile)
             assertEquals("report.pdf", f1.name)
             assertTrue(BrowserWorkspaceFiles.isUnderRoot(f1, dir))
 
             val f2 = BrowserWorkspaceFiles.uniqueFile(dir, "report.pdf")
             f2.writeText("2")
+            f1.writeText("1")
+            assertEquals("2", f2.readText())
             assertEquals("report-1.pdf", f2.name)
             assertEquals("~/workspace/report-1.pdf", BrowserWorkspaceFiles.formatAgentReadablePath(f2, dir))
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun blobDownloadCallback_usesWorkspaceCapturedAtRequestStart() {
+        val originalWorkspace = File("/workspaces/original")
+        val switchedWorkspace = File("/workspaces/switched")
+        var fallbackCalls = 0
+
+        val resolved = downloadWorkspaceForCallback(originalWorkspace) {
+            fallbackCalls++
+            switchedWorkspace
+        }
+
+        assertEquals(originalWorkspace, resolved)
+        assertEquals(0, fallbackCalls)
+    }
+
+    @Test
+    fun blobRequests_pairWorkspacesAndConsumeOnceEvenWhenUnbound() {
+        val requests = BrowserBlobRequests()
+        val workspace = File("/workspaces/original")
+        val bound = requests.allocate(workspace)
+        val unbound = requests.allocate(null)
+
+        assertEquals(4, java.util.UUID.fromString(bound).version())
+        assertFalse(bound == unbound)
+        assertNull(requests.take("1"))
+        assertNull(requests.take(unbound)!!.workspace)
+        assertNull(requests.take(unbound))
+        assertEquals(workspace, requests.take(bound)?.workspace)
+        assertNull(requests.take(bound))
+    }
+
+    @Test
+    fun asyncJsSlots_onlyMatchingRandomTokenCompletesOnce() = runBlocking {
+        val slots = BrowserAsyncJsSlots()
+        val (first, a) = slots.allocate()
+        val (second, b) = slots.allocate()
+        assertEquals(4, java.util.UUID.fromString(first).version())
+        assertFalse(first == second)
+        assertFalse(slots.resolve("1", "unknown"))
+        assertFalse(slots.reject("2", "unknown"))
+        assertTrue(slots.resolve(second, "b"))
+        assertFalse(slots.reject(second, "late"))
+        assertFalse(a.isCompleted)
+        assertTrue(slots.resolve(first, "a"))
+        assertEquals("a", slots.awaitAndClear(first, a, 100L))
+        assertEquals("b", slots.awaitAndClear(second, b, 100L))
+        assertEquals(0, slots.activeCount())
     }
 
     @Test

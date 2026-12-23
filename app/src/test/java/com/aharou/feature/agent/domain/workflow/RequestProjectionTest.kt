@@ -13,7 +13,16 @@ import org.junit.Test
 class RequestProjectionTest {
     private val system = "system with middleware"
     private val projector = RequestProjector(system, emptyList(), true, false, mockk(), 0)
-    private val memory = RequestMemory("context fixture", listOf("project:fixture"))
+    private val memory = RequestMemory("context fixture", listOf("project:fixture"), listOf("PROJECT" to "fixture"))
+
+    @Test fun evictedToolImageDoesNotSendEmptyData() = runTest {
+        val missing = com.aharou.feature.agent.domain.model.AgentImage.lazy("image/png") { "" }
+        val tool = AgentMessage.ToolResultMessage(toolName = "browser", result = "ok", images = listOf(missing))
+        val projected = projector.project(listOf(tool), null).messages.single() as AgentMessage.ToolResultMessage
+        assertTrue(projected.images.isEmpty())
+        assertEquals("ok", projected.result)
+        assertEquals(1, tool.images.size)
+    }
 
     @Test fun ocrReusesOnlyUnchangedMessagesWithinOneRequest() = runTest {
         val engine = mockk<com.aharou.feature.agent.domain.ocr.TesseractOcrEngine>()
@@ -43,6 +52,7 @@ class RequestProjectionTest {
         assertSame(history.last(), request.messages.last())
         assertEquals("request", user.content)
         assertEquals(memory.names, request.injectedNames)
+        assertEquals(memory.inlineKeys, request.inlineKeys)
         assertEquals(ContextTokenEstimator.estimate(system, request.messages, emptyList()), request.breakdown.total)
     }
 
@@ -51,6 +61,7 @@ class RequestProjectionTest {
         val request = projector.project(history, memory)
         assertSame(history, request.messages)
         assertTrue(request.injectedNames.isEmpty())
+        assertTrue(request.inlineKeys.isEmpty())
     }
 
     private val scope = TurnScope("session", "provider", "model")

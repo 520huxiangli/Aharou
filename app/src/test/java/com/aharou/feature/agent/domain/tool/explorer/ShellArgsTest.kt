@@ -105,6 +105,8 @@ class ShellArgsTest {
         assertNull(headLinesOf(listOf("head", "-n", "-5")))
         assertNull(headLinesOf(listOf("head", "-30", "extra")))
         assertNull(headLinesOf(listOf("head", "-")))
+        assertNull(headLinesOf(listOf("head", "-999999999999999999999999999999999999")))
+        assertNull(headLinesOf(listOf("head", "-n", "999999999999999999999999999999999999")))
         assertNull(headLinesOf(emptyList()))
     }
 

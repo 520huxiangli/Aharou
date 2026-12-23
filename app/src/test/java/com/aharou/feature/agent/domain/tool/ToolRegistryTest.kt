@@ -107,6 +107,40 @@ class ToolRegistryTest {
         assertTrue(registry.isActivated("b", "/one"))
     }
 
+    @Test fun cancelledAvailabilityDoesNotActivateOrExposeTools() = runTest {
+        val cancelled = kotlinx.coroutines.CancellationException("stopped")
+        val candidate = object : AgentTool() {
+            override val name = "candidate"
+            override val description = "fixture"
+            override val parameters = emptyMap<String, ToolParameter>()
+            override val deferredLoading = true
+            override suspend fun isAvailable(): Boolean = throw cancelled
+        }
+        val ctx = AgentContext(null, null, "/ws", null, sessionId = "s")
+        registry.register(candidate.name, candidate)
+        val search = ToolSearchTool(Lazy { registry })
+        val discovery = runCatching { search.executeWithContext(emptyMap(), ctx) }.exceptionOrNull()
+        org.junit.Assert.assertSame(cancelled, discovery)
+        assertFalse(registry.isActivated(candidate.name, "/ws", "s"))
+        registry.activateForContext(listOf(candidate.name), ctx)
+        val request = runCatching { registry.requestTools(listOf(candidate), ctx) }.exceptionOrNull()
+        org.junit.Assert.assertSame(cancelled, request)
+    }
+
+    @Test fun guardHistoryReleasedOnlyAfterDeletedSessionsFinish() = runTest {
+        val guard = io.mockk.mockk<ToolCallGuard>(relaxed = true)
+        val tools = ToolRegistry(guard)
+        val ctx = AgentContext(null, null, "/ws", null, sessionId = "active")
+        tools.withTurn(ctx.copy(sessionId = "kept")) { }
+        tools.withTurn(ctx) {
+            tools.withTurn(ctx) { tools.releaseSessions(setOf("idle", "active")) }
+            io.mockk.verify(exactly = 1) { guard.clearSession("idle") }
+            io.mockk.verify(exactly = 0) { guard.clearSession("active") }
+        }
+        io.mockk.verify(exactly = 1) { guard.clearSession("active") }
+        io.mockk.verify(exactly = 0) { guard.clearSession("kept") }
+    }
+
     @Test fun deletionWaitsForLastTurnAndCleansLateActivationOnCancellation() = runTest {
         val ctx = AgentContext(null, null, "/ws", null, sessionId = "s")
         registry.withTurn(ctx) { registry.activateForContext(listOf("first"), ctx) }

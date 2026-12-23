@@ -88,6 +88,15 @@ class AnthropicStreamInterruptionTest {
     private fun fullStreamBody() = sse(messageStart, blockStart, textDelta("你"), textDelta("好"), blockStop, messageDelta, messageStop)
 
     @Test
+    fun error_after_delta_survives_trailing_stop() = runTest {
+        val chunks = mutableListOf<AIStreamChunk>()
+        val failure = """{"type":"error","error":{"type":"invalid_request_error","message":"bad request"}}"""
+        val error = collectInto(chunks) { sse(messageStart, blockStart, textDelta("hi"), failure, messageStop) }
+        assertEquals("invalid_request_error", (error as? StreamApiException)?.code)
+        assertTrue(chunks.none { it is AIStreamChunk.Final })
+    }
+
+    @Test
     fun message_stop_present_completes_with_final() = runTest {
         val chunks = mutableListOf<AIStreamChunk>()
         val error = collectInto(chunks) { fullStreamBody() }

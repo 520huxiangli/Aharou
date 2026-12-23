@@ -139,8 +139,72 @@ class SyncEngineIgnoreTest {
         assertFalse(client.uploaded.any { it.endsWith("junk.bak") || it.endsWith("debug.bak") })
     }
 
+    @Test
+    fun download_rejects_path_components_and_symlinks() {
+        assertEquals(null, syncChild(tempFolder.root, tempFolder.root, "../outside"))
+        assertEquals(null, syncChild(tempFolder.root, tempFolder.root, "nested/name"))
+        val outside = tempFolder.newFolder("outside")
+        val link = File(tempFolder.root, "escape")
+        runCatching { java.nio.file.Files.createSymbolicLink(link.toPath(), outside.toPath()) }
+            .onSuccess { assertEquals(null, syncChild(tempFolder.root, tempFolder.root, "escape")) }
+    }
+
+    @Test
+    fun download_reports_partial_failure_and_keeps_existing_file() = runTest {
+        val existing = tempFolder.newFile("bad.txt").apply { writeText("original") }
+        val client = object : FakeSyncClient(
+            mapOf(remoteRoot to listOf(
+                RemoteFileInfo("keep.txt", false, 3, 0),
+                RemoteFileInfo("bad.txt", false, 10, 0),
+            )),
+        ) {
+            override suspend fun downloadFile(remotePath: String, localPath: String) {
+                downloaded += remotePath
+                if (remotePath.endsWith("bad.txt")) {
+                    File(localPath).writeText("partial")
+                    throw java.io.IOException("offline")
+                }
+                File(localPath).writeText("new")
+            }
+        }
+        val engine = newEngine(tempFolder.root, client = client)
+        val error = runCatching { engine.downloadWorkspace() }.exceptionOrNull()
+        assertTrue(error is java.io.IOException)
+        assertEquals("Downloaded: 1; failed: 1", error?.message)
+        assertEquals("new", File(tempFolder.root, "keep.txt").readText())
+        assertEquals("original", existing.readText())
+        assertFalse(tempFolder.root.listFiles().orEmpty().any { it.name.endsWith(".part") })
+    }
+
+    @Test
+    fun download_counts_unsafe_names_short_reads_and_directory_conflicts() = runTest {
+        val root = tempFolder.newFolder("mount")
+        val existing = File(root, "short").apply { writeText("original") }
+        val directory = File(root, "dir").apply { mkdir() }
+        val client = object : FakeSyncClient(mapOf(remoteRoot to listOf(
+            RemoteFileInfo("../outside", false, 2, 0),
+            RemoteFileInfo("short", false, 5, 0),
+            RemoteFileInfo("dir", false, 2, 0),
+            RemoteFileInfo("ok", false, 2, 0)
+        ))) {
+            override suspend fun downloadFile(remotePath: String, localPath: String) {
+                downloaded += remotePath
+                File(localPath).writeText("ok")
+            }
+        }
+        val engine = newEngine(root, client = client)
+        val error = runCatching { engine.downloadWorkspace() }.exceptionOrNull()
+        assertEquals("Downloaded: 1; failed: 3", error?.message)
+        assertFalse("$remoteRoot/../outside" in client.downloaded)
+        assertFalse(File(tempFolder.root, "outside").exists())
+        assertEquals("original", existing.readText())
+        assertTrue(directory.isDirectory)
+        assertEquals("ok", File(root, "ok").readText())
+        assertFalse(root.listFiles().orEmpty().any { it.name.endsWith(".part") })
+    }
+
     /** 记录调用轨迹的假客户端，不触网。 */
-    private class FakeSyncClient(
+    private open class FakeSyncClient(
         private val remoteFiles: Map<String, List<RemoteFileInfo>> = emptyMap()
     ) : RemoteSyncClient {
         val downloaded = mutableListOf<String>()
@@ -152,8 +216,9 @@ class SyncEngineIgnoreTest {
         override suspend fun reconnect(host: String, port: Int, username: String, auth: RemoteAuth) = Unit
         override suspend fun listFiles(remotePath: String): List<RemoteFileInfo> =
             remoteFiles[remotePath] ?: emptyList()
-        override suspend fun downloadFile(remotePath: String, localPath: String) {
+        open override suspend fun downloadFile(remotePath: String, localPath: String) {
             downloaded += remotePath
+            File(localPath).writeBytes(ByteArray(10))
         }
         override suspend fun uploadFile(localPath: String, remotePath: String) {
             uploaded += remotePath

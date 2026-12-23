@@ -103,8 +103,16 @@ class AnthropicAdapterTest {
             reasoningEffort = "high"
         )
 
-        assertEquals(8192, api.lastRequest?.thinking?.budget_tokens)
-        assertEquals(8192 + 4096, api.lastRequest?.max_tokens)
+        assertEquals(1024, api.lastRequest?.thinking?.budget_tokens)
+        assertEquals(2048, api.lastRequest?.max_tokens)
+    }
+
+    @Test
+    fun too_small_output_limit_omits_manual_thinking() = runTest {
+        val api = FakeApi(response())
+        adapter(api, 1024).complete("sys", listOf(AgentMessage.UserMessage(content = "hi")), reasoningEffort = "high")
+        assertNull(api.lastRequest?.thinking)
+        assertEquals(1024, api.lastRequest?.max_tokens)
     }
 
     @Test

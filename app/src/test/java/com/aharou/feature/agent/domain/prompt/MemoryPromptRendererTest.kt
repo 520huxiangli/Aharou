@@ -10,6 +10,16 @@ import org.junit.Test
 
 class MemoryPromptRendererTest {
     @Test
+    fun onlyInlineBodiesRefreshUsage() {
+        val inline = memory("inline", type = MemoryType.IDENTITY)
+        val result = MemoryPromptRenderer.renderWithNames(listOf(
+            inline, memory("summary"), inline.copy(name = "long", content = "a".repeat(901))
+        ))
+        assertEquals(listOf("GLOBAL" to "inline"), result.inlineKeys)
+        assertEquals(3, result.names.size)
+    }
+
+    @Test
     fun emptyIndexIsEmpty() {
         assertEquals("", MemoryPromptRenderer.render(emptyList()))
     }
@@ -177,12 +187,12 @@ class MemoryPromptRendererTest {
         val variable = "{{AICODE_MEMORY}}"
         val index = MemoryPromptRenderer.render(listOf(memory("once")))
 
-        val output = MemoryPromptRenderer.expandOnce("before $variable middle $variable after", variable, index)
+        val output = PromptVars.expand("before $variable middle $variable after", mapOf(variable to index))
 
         assertEquals("before $index middle  after", output)
         assertFalse(output.contains(variable))
-        assertEquals("unrelated {{INSTRUCTION}}", MemoryPromptRenderer.expandOnce("unrelated {{INSTRUCTION}}", variable, index))
-        assertEquals("ab", MemoryPromptRenderer.expandOnce("a${variable}b$variable", variable, null))
+        assertEquals("unrelated {{INSTRUCTION}}", PromptVars.expand("unrelated {{INSTRUCTION}}", mapOf(variable to index)))
+        assertEquals("ab", PromptVars.expand("a${variable}b$variable", mapOf(variable to null)))
     }
 
     @Test

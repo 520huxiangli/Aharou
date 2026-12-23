@@ -69,6 +69,42 @@ class MemoryParserTest {
     }
 
     @Test
+    fun parse_preserves_governance_markers_when_description_is_truncated() {
+        val file = tempFolder.newFile("marked.md")
+        val description = "x".repeat(500) + DEMOTED_DESCRIPTION_LABEL
+        file.writeText(MemoryParser.format("marked", description, "body", MemoryType.WORKFLOW, pending = true))
+        val memory = MemoryParser.parse(file, MemoryScope.GLOBAL)
+        assertNotNull(memory)
+        assertTrue(memory!!.description.endsWith(DEMOTED_DESCRIPTION_LABEL))
+        assertTrue(memory.pending)
+    }
+
+    @Test
+    fun parse_demotion_is_idempotent_and_does_not_promote_quoted_labels() {
+        val file = tempFolder.newFile("workflow.md")
+        val marked = "summary$DEMOTED_DESCRIPTION_LABEL"
+        for (description in listOf(marked, marked + DEMOTED_DESCRIPTION_LABEL, "$marked is quoted")) {
+            file.writeText(MemoryParser.format("workflow", description, "body", MemoryType.WORKFLOW))
+            val parsed = requireNotNull(MemoryParser.parse(file, MemoryScope.GLOBAL))
+            assertEquals(if (description.endsWith("quoted")) description else marked, parsed.description)
+        }
+    }
+
+    @Test
+    fun parse_limits_long_descriptions_without_losing_either_marker() {
+        val file = tempFolder.newFile("sync.md")
+        for (side in MemoryConflictSide.entries) {
+            val marker = side.marker("2026-12-22")
+            val description = "x".repeat(800) + DEMOTED_DESCRIPTION_LABEL + " $marker"
+            file.writeText(MemoryParser.format("sync", description, "body", MemoryType.WORKFLOW, pending = true))
+            val memory = requireNotNull(MemoryParser.parse(file, MemoryScope.PROJECT))
+            assertEquals(500, memory.description.length)
+            assertTrue(memory.description.endsWith("$DEMOTED_DESCRIPTION_LABEL $marker"))
+            assertEquals(side, MemoryConflictSide.fromDescription(memory.description))
+        }
+    }
+
+    @Test
     fun parse_defaults_pending_to_false_when_absent() {
         val file = tempFolder.newFile("plain.md")
         file.writeText(MemoryParser.format("plain", "摘要", "正文"))
