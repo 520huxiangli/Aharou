@@ -13,7 +13,7 @@ internal object PromptVars {
     const val DATE_VAR = "{{AICODE_DATE}}"
     const val RULES_VAR = "{{AICODE_RULES}}"
 
-    private val token = Regex("""(\\*)(\{\{AICODE_[A-Z_]+}})""")
+    private val token = Regex("""(\\*)(\{\{AICODE_[A-Z_]+\}\})""")
 
     fun references(text: String): Set<String> = token.findAll(text)
         .filter { it.groupValues[1].length % 2 == 0 }
