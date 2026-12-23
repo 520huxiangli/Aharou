@@ -10,10 +10,12 @@
 - `config`（`di/AgentModule.kt:501`，实现 `feature/agent/domain/tool/config/ConfigTool.kt`）是一层**通用配置接口**：agent 能改什么，取决于 `ConfigRegistry` 里注册了哪些字段，注册入口集中在 `AIEditorApp.kt:334-360`（26 个 `Config*Fields`）。下文写“config `path`”即指这条路径。
 - `config get providers.<id>.credential_status` 返回本机静态认证方式、填写状态与正权重候选数，不执行网络验证，也不授予远端服务使用权。读取 `api_key`、`api_keys`、`proxy_password` 可从 `configured` 判断是否填写，原 `value` 仍为掩码。授权读取明文及审计机制不变。
 - 关于页的 `app.auto_check_update`、`app.auto_download_update`、`app.auto_install_update`、`app.update_channel` 由 `ConfigAppFields` 和界面共同写入 `UpdateCheckSettingsRepository`。`AppUpdateController` 监听同一份状态，下载不依赖弹窗，自动安装等待主会话、斜杠命令、子代理与后台终端空闲。
+- 「设置 → 帮助与关于 → 关于」可重新运行新手引导，调用 `OnboardingCoordinator.resetAndStart()`。这是引导动作，不是持久偏好；没有独立的 agent 重播命令。
 - 权限档只影响“执行时要不要弹确认”（`ToolPermissionPolicyEngine`），**不影响工具有没有**；本表只统计有没有。
 - 同任务明确续接时，未完待办下无新结果的相同只读查询复用现有停滞提示，不跨轮累计熔断。`turn_end` 提醒只依据本轮输入后的工具结果，未解除才续行一次。
 - `todo` 全部完成后自动清空当前会话清单；`search` 的 `symbols` 可配 `context_lines` 合查多处上下文。重复搜索仅在请求投影中引用相同结果，工具卡保留原始输出。
-- 按需规则：已启用的八类专项规则可按本轮请求本地匹配；沿用同名覆盖和区块开关，未自动加载的启用条目仍可用 `loadRule` 读取。
+- 子代理：`task(action="read")` 返回 `termination`、`accepted`、`terminationReason`（有原因时）和 `changedFiles`。列表仅表示运行状态；运行中、失败、停止、中断和缺少最终结论都不是交付证明。文件列表依据本轮成功的文件写入工具记录，不覆盖所有命令产生的变更。
+- 按需规则：内置 20 份，`TaskRuleMatcher` 可按本轮请求自动匹配其中 14 类（原 8 类含合并中断续做的大任务规则，加上任务验收、测试验证、跨会话复核、安全隐私核查，以及 Git 操作与浏览器自动化）。沿用同名覆盖和区块开关，未自动加载的启用条目仍可用 `loadRule` 读取。
 
 ## 1. 自动化任务
 

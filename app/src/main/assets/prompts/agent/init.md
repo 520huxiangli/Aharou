@@ -12,7 +12,7 @@ $ARGUMENTS
 - `README*`、根级清单（`package.json`/`Cargo.toml`/`pyproject.toml`/`go.mod`/`build.gradle.kts` 等）、workspace 配置、锁文件
 - 构建、测试、lint、格式化、类型检查、代码生成的配置
 - CI 工作流与 pre-commit/任务运行器配置
-- 已有的指令文件（`AGENTS.md`、`CLAUDE.md`、`.cursor/rules/`、`.cursorrules`、`.github/copilot-instructions.md`）
+- 已有的指令文件（`AGENTS.md`、`CLAUDE.md`、`rules.md`、`rules.d/`、`.cursor/rules/`、`.cursorrules`、`.github/copilot-instructions.md`）
 
 读完配置与文档后若架构仍不清楚，再挑少量有代表性的代码文件，找出入口、模块边界与执行流程；优先读能把系统串起来的文件。
 
@@ -50,7 +50,7 @@ $ARGUMENTS
 
 先看当前工作区根已有的规则结构，按它的形态落点，不要另起一套：
 
-- **有 `rules.d/` 目录时**（本项目与 Aharou 桌面端都用这种拆分）：把提炼出的规则按主题写成片段，一支文件一个主题，文件名用两位数字前缀加语义化短名（如 `30-assets-sync.md`、`40-git-release.md`），编号取现有最大值之后、并至少间隔 10，给以后插入留位。根部的 `AGENTS.md`（或 `CLAUDE.md`）只维护片段索引与跨主题的通用条款，**不要再往里堆专题内容**。
+- **有 `rules.d/` 目录时**（本项目与 Aharou 桌面端都用这种拆分）：把提炼出的规则按主题写成片段，一支文件一个主题，文件名用两位数字前缀加语义化短名（如 `30-assets-sync.md`、`40-git-release.md`），编号取现有最大值之后、并至少间隔 10，给以后插入留位。当前生效的根规则文件只维护片段索引与跨主题的通用条款，**不要再往里堆专题内容**。
 - **没有拆分结构、但内容已经不止十几条时**：主动建 `rules.d/`，把原本塞在根文件里的专题搬成片段，根文件改成索引 + 通用条款。
 - **仓库本来就简单**：直接写进根文件，不要为了形式强行拆。
 
@@ -67,7 +67,7 @@ $ARGUMENTS
 
 写完根文件里的片段索引也要同步：新增片段要出现在索引里，同时删掉不再存在的条目。
 
-根文件名子：工作区已有 `CLAUDE.md` 且没有 `AGENTS.md` 时，**继续改 `CLAUDE.md`**，不要新建 `AGENTS.md` —— 注入顺序是 `AGENTS.md` → `CLAUDE.md`，凭空多一份会把已有规则盖掉。反之亦然。
+根文件按 `AGENTS.md` → `CLAUDE.md` → `rules.md` 取第一份生效。只更新当前生效的文件，不新建更高优先级的文件覆盖它；三份都不存在时才新建 `AGENTS.md`。
 
 只动当前工作区里的规则，不碰全局规则（`~/.aharou/AGENTS.md` 与 `~/.aharou/rules.d/`）；用户明确要求时除外。
 

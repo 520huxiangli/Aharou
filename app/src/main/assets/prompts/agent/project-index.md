@@ -36,6 +36,8 @@ Aharou 是 Kotlin + Compose + Hilt 应用。`core/` 与 `feature/` 相对 `app/s
 - `feature/voice/` — 语音识别、合成、通话、唤醒
 - `feature/im/` — 微信 / 飞书 / QQ / Telegram 机器人接入
 - `feature/remotedevice/` — 远程设备配对与控制
+- `feature/auth/` — 供应商 OAuth 登录（PKCE / DeviceCode 认证流、凭据存储与日志脱敏）
+- `feature/proxy/` — 内置 Mihomo 代理、VPN 分流、订阅解析、测速与网络体检
 - `feature/backup/`、`feature/credentials/`、`feature/vault/` — 备份恢复、凭据注入、敏感信息脱敏
 - `feature/connectors/`、`feature/plugin/`、`feature/extension/` — 外部连接器与插件扩展
 - `feature/onboarding/`、`feature/account/`、`feature/widget/` — 首启引导、账号、桌面小组件
@@ -44,6 +46,7 @@ Aharou 是 Kotlin + Compose + Hilt 应用。`core/` 与 `feature/` 相对 `app/s
 ## 资产与工具链
 
 - `app/src/main/assets/prompts/` — AI 提示词：顶层 `NN-*.md` 常驻，`agent/` 按需注入 — `docs-site/docs/guide/custom-prompts.md`
+- `app/src/main/assets/rules/` — 内置按需规则：首行摘要进清单，命中时自动注入或由 `loadRule` 取正文
 - `app/src/main/assets/migrations/` — 文件式数据库迁移（编号连续，已发布即冻结）
 - `skills/`、`evals/` — 官方技能定义与对应验收用例
 - `scripts/` — 校验脚本：迁移对账、技能自检、架构门禁、任务清单
