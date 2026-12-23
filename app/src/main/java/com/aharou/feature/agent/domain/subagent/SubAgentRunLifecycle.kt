@@ -10,6 +10,8 @@ data class SubAgentRun(
 class SubAgentRunRejectedException(message: String, val reasonCode: String) : IllegalStateException(message)
 
 interface SubAgentRunLifecycle {
+    suspend fun deliveryBlocker(sessionId: String): SubAgentVerdict?
+
     suspend fun beginRun(sessionId: String, parentSessionId: String, expectedRunId: String? = null): SubAgentRun?
 
     suspend fun finishRun(

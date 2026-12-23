@@ -113,8 +113,22 @@ class S3BackupStorage(
     private data class ObjectEntry(val key: String, val size: Long, val lastModified: Long)
 
     private fun listObjects(maxKeys: Int): List<ObjectEntry> {
-        // Canonical query 必须按 key 升序：list-type < max-keys < prefix（字典序）。
+        val entries = mutableListOf<ObjectEntry>()
+        val seen = hashSetOf<String>()
+        var token: String? = null
+        do {
+            val page = listPage(maxKeys, token)
+            entries.addAll(page.first)
+            if (maxKeys == 1) break
+            token = page.second
+            if (token != null && !seen.add(token)) throw java.io.IOException("Repeated S3 continuation token")
+        } while (token != null)
+        return entries
+    }
+
+    private fun listPage(maxKeys: Int, token: String?): Pair<List<ObjectEntry>, String?> {
         val query = buildString {
+            if (token != null) append("continuation-token=").append(S3SigV4.uriEncode(token, encodeSlash = true)).append('&')
             append("list-type=2")
             append("&max-keys=").append(maxKeys)
             if (prefix.isNotEmpty()) append("&prefix=").append(S3SigV4.uriEncode(prefix, encodeSlash = true))
@@ -130,19 +144,25 @@ class S3BackupStorage(
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw httpError(response)
             val xml = response.body?.string().orEmpty()
-            return parseListResult(xml)
+            return parseListResult(xml, maxKeys != 1)
         }
     }
 
-    private fun parseListResult(xml: String): List<ObjectEntry> {
+    private fun parseListResult(xml: String, paginate: Boolean): Pair<List<ObjectEntry>, String?> {
         val root = parseXml(xml)
-        return root.descendantsByLocalName("contents").mapNotNull { contents ->
+        val truncated = root.firstDescendantByLocalName("istruncated")?.text()?.trim().toBoolean()
+        val next = if (paginate && truncated) {
+            root.firstDescendantByLocalName("nextcontinuationtoken")?.text()?.takeIf { it.isNotBlank() }
+                ?: throw java.io.IOException("Missing S3 continuation token")
+        } else null
+        val objects = root.descendantsByLocalName("contents").mapNotNull { contents ->
             val key = contents.firstDescendantByLocalName("key")?.text() ?: return@mapNotNull null
             val size = contents.firstDescendantByLocalName("size")?.text()?.trim()?.toLongOrNull() ?: 0L
             val lastModified = contents.firstDescendantByLocalName("lastmodified")
                 ?.text()?.trim()?.let(::parseIsoInstant) ?: 0L
             ObjectEntry(key, size, lastModified)
         }
+        return objects to next
     }
 
     private fun parseIsoInstant(raw: String): Long =

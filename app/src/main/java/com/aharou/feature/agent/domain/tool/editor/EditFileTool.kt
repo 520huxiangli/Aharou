@@ -210,9 +210,13 @@ class EditFileTool @Inject constructor(
         val edits = parseEdits(args) ?: return null
         if (edits.any { it.oldString.isEmpty() || it.oldString == it.newString }) return null
         val access = fileAccess.forWorkspace(context.projectRoot)
-        val content = runCatching {
+        val content = try {
             runFileOpWithTimeout { if (!access.exists(path)) null else access.readFile(path) }
-        }.getOrNull() ?: return null
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        } ?: return null
         val applied = applyEdits(content, edits) as? EditApplication.Success ?: return null
         val previewHunks = applied.hunks.map { ToolPermissionHunk(it.startLine, it.added, it.removed, it.diff) }
         return PendingToolPermission(

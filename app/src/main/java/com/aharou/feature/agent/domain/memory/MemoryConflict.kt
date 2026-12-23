@@ -25,6 +25,8 @@ internal enum class MemoryConflictSide(val counterpart: String) {
     internal fun marker(date: String): String = "[待确认 $date$markerSuffix"
 
     companion object {
+        internal val trailingMarker = Regex("\\s*\\[待确认 \\d{4}-\\d{2}-\\d{2}，与(?:本机|远端)版本冲突\\]\\s*$")
+
         /**
          * 从 description 认回冲突属于哪一侧。
          *

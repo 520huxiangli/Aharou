@@ -128,6 +128,7 @@ import com.aharou.feature.settings.domain.model.mergeModelMetadata
 import com.aharou.feature.settings.domain.model.modelMetadataKey
 import com.aharou.feature.settings.domain.model.sanitized
 import com.aharou.feature.settings.presentation.ProviderModelFetch
+import com.aharou.feature.settings.presentation.withAvailableModels
 import com.aharou.feature.settings.presentation.SettingsViewModel
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.contentDescription
@@ -172,7 +173,7 @@ fun ProviderEditorScreen(
     viewModel: SettingsViewModel,
     initialProvider: AIProviderConfig?,
     onNavigateBack: () -> Unit,
-    onSave: (AIProviderConfig) -> Unit,
+    onSave: (AIProviderConfig, (Boolean) -> Unit) -> Unit,
     /**
      * 从预设库新建时预填的名称/类型/Base URL/模型列表；
      * 仅当 [initialProvider] 为 null（新建场景）时生效。
@@ -255,8 +256,9 @@ fun ProviderEditorScreen(
     }
     var showScriptPickerSheet by remember { mutableStateOf(false) }
     // 从手机导入脚本：面板分享包（.json）会自动带上参数，普通脚本文件照旧拷进 ~/.aharou/scripts/。
-    val scriptImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
+    val pickScript = com.aharou.core.ui.rememberSafeDocumentPicker(arrayOf("*/*"), {
+        Toast.makeText(context, R.string.document_picker_unavailable, Toast.LENGTH_LONG).show()
+    }) { uri ->
             scope.launch {
                 val displayName = PanelScriptImporter.queryDisplayName(context, uri)
                 if (PanelScriptImporter.maybePanelPackage(displayName)) {
@@ -288,7 +290,6 @@ fun ProviderEditorScreen(
                     viewModel.loadDashboardScripts()
                 }
             }
-        }
     }
     var showProxyPage by remember { mutableStateOf(false) }
     var showKeysPage by remember { mutableStateOf(false) }
@@ -385,24 +386,16 @@ fun ProviderEditorScreen(
         credentialType = liveProvider?.credentialType ?: ProviderCredentialType.API_KEY,
         oauthCredentialsCipher = liveProvider?.oauthCredentialsCipher.orEmpty(),
         oauthAccountLabel = liveProvider?.oauthAccountLabel.orEmpty()
-    ).sanitized()
+    ).sanitized().withAvailableModels(models.toList())
 
-    fun hasSubstantiveInput(): Boolean =
-        initialProvider != null || name.isNotBlank() || apiKey.isNotBlank() ||
-        apiKeys.any { it.value.isNotBlank() } || baseUrl.isNotBlank() || dashboardScriptPath.isNotBlank() ||
-        scriptParams.any { it.first.isNotBlank() } || customHeaders.any { it.first.isNotBlank() } || models.isNotEmpty()
-
-    // 与上次提交内容完全相同则跳过保存（改了又改回原值、或原样返回都不应触发 DB 写入）；编辑场景以进入时配置为基线，新建场景为 null 保证首次填写必存。
-    var lastSubmittedConfig by remember {
-        mutableStateOf(if (initialProvider != null) currentConfig() else null)
-    }
-
-    fun saveCurrent() {
-        if (!hasSubstantiveInput()) return
+    val saves = remember { com.aharou.feature.settings.presentation.ProviderSaveQueue(initialProvider?.let { currentConfig() }) }
+    val latestConfig by androidx.compose.runtime.rememberUpdatedState { currentConfig() }
+    fun saveCurrent(onSaved: () -> Unit = {}) {
         val config = currentConfig()
-        if (config == lastSubmittedConfig) return
-        onSave(config)
-        lastSubmittedConfig = config
+        saves.submit(config, liveProvider != null, onSave) { saved ->
+            if (!saved) Toast.makeText(context, R.string.editor_save_failed, Toast.LENGTH_SHORT).show()
+            else if (latestConfig() == config) onSaved()
+        }
     }
 
     fun applyIcon(newIcon: String) {
@@ -436,8 +429,7 @@ fun ProviderEditorScreen(
         fetchDialog?.close()
         fetchDialog = null
         modelsOrderDirty = false
-        saveCurrent()
-        onNavigateBack()
+        saveCurrent(onSaved = onNavigateBack)
     }
 
     if (showProxyPage || showKeysPage) {
@@ -948,7 +940,7 @@ fun ProviderEditorScreen(
     if (showScriptPickerSheet) {
         ScriptPickerBottomSheet(
             scripts = dashboardScripts,
-            onImportFromFile = { scriptImportLauncher.launch(arrayOf("*/*")) },
+            onImportFromFile = pickScript,
             onSelect = { selectedScript ->
                 dashboardScriptPath = selectedScript
                 showScriptPickerSheet = false

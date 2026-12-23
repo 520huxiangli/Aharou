@@ -77,3 +77,10 @@ class MemorySyncSettings @Inject constructor(
         const val KEY_AUTO_INTERVAL = "auto_interval_minutes"
     }
 }
+
+internal fun memorySyncUsername(host: String): String = when {
+    host == "cnb.cool" || host.endsWith(".cnb.cool") -> "cnb"
+    host == "github.com" || host.endsWith(".github.com") -> "x-access-token"
+    host.contains("gitlab") -> "oauth2"
+    else -> "git"
+}

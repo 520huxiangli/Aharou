@@ -88,7 +88,7 @@ class ToolSearchTool private constructor(
             (nonMcpDeferred + manager.getToolsForWorkspace(ws)).sortedBy { it.name }
         } else {
             registry.getDeferredTools()
-        }.filter { runCatching { it.isAvailable() }.getOrDefault(true) }
+        }.filter { it.availableForCatalog() }
         val catalog = context?.agentDefinition?.let { def ->
             val allowed = def.filterToolNames(rawCatalog.map { it.name }).toSet()
             rawCatalog.filter { it.name in allowed }

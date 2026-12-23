@@ -253,20 +253,8 @@ class TelegramBotClient @Inject constructor(
         val path = ((meta as? JsonObject)?.get("file_path") as? JsonPrimitive)
             ?.takeIf { it.isString }?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
         val url = c.baseUrl.trimEnd('/') + "/file/bot${c.botToken}/" + path
-        val target = File.createTempFile("tg_", "_" + (attachment.fileName.ifBlank { path.substringAfterLast('/') }))
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                val request = Request.Builder().url(url).get().build()
-                clientFor(c).newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return@use null
-                    val body = response.body ?: return@use null
-                    target.outputStream().use { out -> body.byteStream().copyTo(out) }
-                    target
-                }
-            }.getOrElse {
-                if (it is CancellationException) throw it
-                null
-            }
+        return downloadImTemp(null, "tg_", attachment.fileName.ifBlank { path }) {
+            clientFor(c).newCall(Request.Builder().url(url).get().build()).execute()
         }
     }
 

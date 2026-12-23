@@ -342,7 +342,7 @@ class RemoteMcpServer @Inject constructor(
         val header = buildString {
             append("HTTP/1.1 200 OK\r\n")
             append("Content-Type: application/octet-stream\r\n")
-            append("Content-Disposition: attachment; filename=\"").append(file.name).append("\"\r\n")
+            append("Content-Disposition: ").append(downloadDisposition(file.name)).append("\r\n")
             append("Content-Length: ").append(file.length()).append("\r\n")
             append("Connection: close\r\n\r\n")
         }

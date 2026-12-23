@@ -23,6 +23,7 @@ internal class RequestProjection(
     val messages: List<AgentMessage>,
     val breakdown: ContextBreakdown,
     val injectedNames: List<String>,
+    val inlineKeys: List<Pair<String, String>>,
 )
 
 internal class RequestProjector(
@@ -37,7 +38,7 @@ internal class RequestProjector(
     suspend fun project(history: List<AgentMessage>, memory: RequestMemory?): RequestProjection =
         withContext(Dispatchers.Default) {
             val images = prepareImages(history)
-            val recent = keepNewestImages(images).trimToRecentRounds(trimRounds)
+            val recent = keepNewestImages(images).trimToRecentRounds(trimRounds).withoutMissingToolImages()
             val loadedRuleSource = if (turnDynamicPrefix.isNullOrBlank()) systemPrompt else "$systemPrompt\n\n$turnDynamicPrefix"
             val folded = compactLoadedRules(compactRepeatedReads(foldStoredToolResults(recent)), loadedRuleSource)
             val withMemory = MemoryPrefixInjector.inject(folded, memory?.content)
@@ -46,6 +47,7 @@ internal class RequestProjector(
                 messages,
                 ContextTokenEstimator.breakdown(systemPrompt, messages, tools),
                 if (withMemory === folded) emptyList() else memory?.names.orEmpty(),
+                if (withMemory === folded) emptyList() else memory?.inlineKeys.orEmpty(),
             )
         }
 
@@ -68,6 +70,19 @@ internal class RequestProjector(
 
     // 校准和压缩前后可共用同一消息。按对象而非 id 复用，避免读到改写前的内容。
     private val recognized = java.util.IdentityHashMap<AgentMessage, AgentMessage>()
+
+    // 私有缓存可能在重建历史之后被系统回收，只检查本次预算实际保留的图片。
+    private fun List<AgentMessage>.withoutMissingToolImages(): List<AgentMessage> {
+        var result: MutableList<AgentMessage>? = null
+        for ((index, message) in withIndex()) {
+            if (message !is AgentMessage.ToolResultMessage || message.images.isEmpty()) continue
+            val valid = message.images.filter { it.base64Data.isNotBlank() }
+            if (valid.size == message.images.size) continue
+            if (result == null) result = toMutableList()
+            result[index] = message.copy(images = valid)
+        }
+        return result ?: this
+    }
 
     private suspend fun prepareImages(history: List<AgentMessage>): List<AgentMessage> {
         if (supportsVision) return history

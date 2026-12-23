@@ -631,22 +631,8 @@ class FeishuChannelClient @Inject constructor(
             .header("Authorization", "Bearer $token")
             .get()
             .build()
-        val target = File(
-            context.cacheDir,
-            "feishu_${System.currentTimeMillis()}_${attachment.fileName.ifBlank { "file" }}"
-        )
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                clientFor(c).newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return@use null
-                    val body = response.body ?: return@use null
-                    target.outputStream().use { out -> body.byteStream().copyTo(out) }
-                    target
-                }
-            }.getOrElse {
-                if (it is CancellationException) throw it
-                null
-            }
+        return downloadImTemp(context.cacheDir, "feishu_", attachment.fileName) {
+            clientFor(c).newCall(request).execute()
         }
     }
 

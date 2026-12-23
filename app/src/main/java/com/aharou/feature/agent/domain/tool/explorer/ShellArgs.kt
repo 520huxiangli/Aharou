@@ -101,11 +101,11 @@ fun headLinesOf(seg: List<String>): Int? = when {
     seg.size == 1 -> 10
     seg.size == 2 -> {
         val n = seg[1]
-        if (n.length > 1 && n[0] == '-' && n.drop(1).all(Char::isDigit)) n.drop(1).toInt() else null
+        if (n.length > 1 && n[0] == '-' && n.drop(1).all(Char::isDigit)) n.drop(1).toIntOrNull() else null
     }
     seg.size == 3 && seg[1] == "-n" -> {
         val n = seg[2]
-        if (n.isNotEmpty() && n.all(Char::isDigit)) n.toInt() else null
+        if (n.isNotEmpty() && n.all(Char::isDigit)) n.toIntOrNull() else null
     }
     else -> null
 }

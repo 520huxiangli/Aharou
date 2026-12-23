@@ -10,6 +10,16 @@ import java.io.InputStream
 import java.io.OutputStream
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import kotlinx.coroutines.ensureActive
+import kotlinx.serialization.json.decodeFromStream
+
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+internal fun <T> kotlinx.serialization.json.Json.readMetadata(
+    tar: TarArchiveInputStream, size: Long, serializer: kotlinx.serialization.DeserializationStrategy<T>
+): T {
+    // 旧快照含完整历史；按当前堆容量限制单个元数据条目，不能限制整份工作区归档。
+    require(size in 0..Runtime.getRuntime().maxMemory()) { "Oversized backup metadata" }
+    return decodeFromStream(serializer, tar)
+}
 
 /**
  * 包装输出流使 close() 只 flush 不关闭底层流：写 tar.gz 时会层层 use{}，直接关会把调用方传入的
@@ -78,6 +88,9 @@ internal class TarSource(
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 val count = decompressed.read(buffer)
                 if (count < 0) break
+                val available = (file.usableSpace - 1024L * 1024).coerceAtLeast(0L)
+                // usableSpace 已扣除写入磁盘的部分，只需为当前块预留空间。
+                if (count > available) throw java.io.IOException("Insufficient space for backup staging")
                 output.write(buffer, 0, count)
             }
         }

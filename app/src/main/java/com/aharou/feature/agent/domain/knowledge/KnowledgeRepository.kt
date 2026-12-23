@@ -3,14 +3,19 @@ package com.aharou.feature.agent.domain.knowledge
 import android.content.Context
 import com.aharou.core.net.AppProxy
 import com.aharou.core.util.FileLogger
-import com.aharou.core.util.writeTextSafely
 import com.aharou.feature.agent.domain.skill.market.SkillRepoAccess
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -29,6 +34,7 @@ class KnowledgeRepository @Inject constructor(
 ) {
     // 与 RepoDataFetcher / SkillMarketRepository 保持一致的代理与超时配置：
     // 用户配了上游代理时，裸 client 会连不通（缺 proxyAuthenticator）。
+    private val syncLocks = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
     private val client = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
@@ -66,13 +72,17 @@ class KnowledgeRepository @Inject constructor(
      * 同步单个源。返回 null 表示这次没同步成（源不存在、列不到文件树或网络不通），
      * 此时保留上一次的本地副本不动。
      */
-    suspend fun sync(sourceId: String): SyncResult? = withContext(Dispatchers.IO) {
+    suspend fun sync(sourceId: String): SyncResult? =
+        syncLocks.getOrPut(sourceId, ::Mutex).withLock { syncUnlocked(sourceId) }
+
+    private suspend fun syncUnlocked(sourceId: String): SyncResult? = withContext(Dispatchers.IO) {
         val source = catalog.load().sources[sourceId] ?: return@withContext null
         if (source.repo.isBlank()) return@withContext null
 
         val coord = SkillRepoAccess.Coord(source.host, source.repo, source.branch)
         val treeBody = httpGetFirst(SkillRepoAccess.treeUrls(coord)) ?: return@withContext null
         val tree = SkillRepoAccess.parseTree(source.host, treeBody)
+        if (tree.isEmpty()) return@withContext null
 
         val prefix = source.path.trim('/')
         // 排除的目录名按路径段匹配：微软那几个教学仓带了上百种语言的 translations/，
@@ -84,34 +94,98 @@ class KnowledgeRepository @Inject constructor(
             .filter { excludes.none { name -> name in it.split('/') } }
 
         val dir = sourceDir(sourceId)
-        val kept = HashSet<String>()
-        var written = 0
+        if (remoteFiles.isEmpty() && dir.isDirectory && dir.walkTopDown().any { it.isFile }) return@withContext null
+        val downloaded = linkedMapOf<File, String>()
         for (relative in remoteFiles) {
             val local = if (prefix.isEmpty()) relative else relative.removePrefix("$prefix/")
-            val body = httpGetFirst(SkillRepoAccess.fileUrls(coord, relative)) ?: continue
             val target = File(dir, local)
-            kept.add(target.absolutePath)
-            val existing = if (target.isFile) {
-                runCatching { target.readText(Charsets.UTF_8) }.getOrNull()
-            } else {
-                null
+            if (!target.canonicalFile.toPath().startsWith(dir.canonicalFile.toPath())) return@withContext null
+            downloaded[target] = httpGetFirst(SkillRepoAccess.fileUrls(coord, relative)) ?: return@withContext null
+        }
+
+        val kept = downloaded.keys.mapTo(HashSet()) { it.absolutePath }
+        val staged = linkedMapOf<File, File>()
+        val before = linkedMapOf<File, File?>()
+        val oldDigest = savedDigest(sourceId)
+        val backupDir = File(dir.parentFile, ".${dir.name}.sync-backup-${System.nanoTime()}")
+        var backupPreserved = false
+        var written = 0
+        try {
+            if (!backupDir.mkdirs() && !backupDir.isDirectory) error("Cannot create knowledge staging directory")
+            val newDir = File(backupDir, "new")
+            if (!newDir.mkdir() && !newDir.isDirectory) error("Cannot create knowledge staging directory")
+            for ((target, body) in downloaded) {
+                if (target.isFile && runCatching { target.readText(Charsets.UTF_8) }.getOrNull() == body) continue
+                val temporary = File.createTempFile(".knowledge-", ".tmp", newDir)
+                FileOutputStream(temporary).use { output ->
+                    output.write(body.toByteArray(Charsets.UTF_8))
+                    output.fd.sync()
+                }
+                staged[target] = temporary
             }
-            if (existing == body) continue
-            target.parentFile?.mkdirs()
-            target.writeTextSafely(body, TAG)
-            written++
+            val obsolete = if (dir.isDirectory) dir.walkTopDown()
+                .filter {
+                    it.isFile && it.absolutePath !in kept && it.extension.equals("md", true) &&
+                        !Files.isSymbolicLink(it.toPath()) && it.canonicalFile.toPath().startsWith(dir.canonicalFile.toPath())
+                }.toList() else emptyList()
+            for (target in staged.keys) {
+                val parent = target.parentFile ?: error("Knowledge target has no parent")
+                if (!parent.isDirectory && !parent.mkdirs()) error("Cannot create knowledge directory")
+            }
+            for ((target, temporary) in staged) {
+                val backup = if (target.isFile) File(backupDir, "old/${target.relativeTo(dir).path}") else null
+                before[target] = backup
+                if (backup != null) {
+                    backup.parentFile?.mkdirs()
+                    Files.move(target.toPath(), backup.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
+                val next = File(backupDir, "new/${target.relativeTo(dir).path}")
+                next.parentFile?.mkdirs()
+                Files.move(temporary.toPath(), next.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                staged[target] = next
+                written++
+            }
+            for (file in obsolete) {
+                val backup = File(backupDir, "old/${file.relativeTo(dir).path}")
+                backup.parentFile?.mkdirs()
+                if (file.isDirectory) error("Knowledge path is a directory: ${file.name}")
+                before[file] = backup
+                Files.move(file.toPath(), backup.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+            for ((target, stagedFile) in staged) {
+                Files.move(stagedFile.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+            val digest = SkillRepoAccess.treeDigest(source.host, treeBody)
+            if (digest != null && !saveDigest(sourceId, digest)) error("Cannot save knowledge source digest")
+            backupDir.deleteRecursively()
+            SyncResult(docs = remoteFiles.size, written = written, removed = obsolete.size)
+        } catch (e: Exception) {
+            var restored = true
+            for ((target, backup) in before.entries.toList().asReversed()) {
+                val ok = runCatching {
+                    if (backup == null) Files.deleteIfExists(target.toPath())
+                    else {
+                        if (!backup.isFile) error("Knowledge backup missing: ${target.name}")
+                        target.parentFile?.mkdirs()
+                        Files.move(backup.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    }
+                }.isSuccess
+                restored = restored && ok
+            }
+            val digestRestored = when {
+                oldDigest == null && savedDigest(sourceId) == null -> true
+                oldDigest == null -> writeDigests(readDigests() - sourceId)
+                else -> saveDigest(sourceId, oldDigest)
+            }
+            if (!restored || !digestRestored) {
+                backupPreserved = true
+                FileLogger.e(TAG, "知识库回滚未能全部恢复，备份已保留：$sourceId", e)
+            }
+            null
+        } finally {
+            staged.values.forEach { it.delete() }
+            if (!backupPreserved) runCatching { backupDir.deleteRecursively() }
         }
-
-        var removed = 0
-        if (dir.isDirectory) {
-            dir.walkBottomUp()
-                .filter { it.isFile && it.absolutePath !in kept }
-                .forEach { if (it.delete()) removed++ }
-        }
-
-        FileLogger.d(TAG, "知识库 $sourceId 同步完成：写入 $written，移除 $removed，共 ${remoteFiles.size} 篇")
-        SkillRepoAccess.treeDigest(source.host, treeBody)?.let { saveDigest(sourceId, it) }
-        SyncResult(docs = remoteFiles.size, written = written, removed = removed)
     }
 
     /**
@@ -207,21 +281,36 @@ class KnowledgeRepository @Inject constructor(
             .toMap()
     }.getOrDefault(emptyMap())
 
-    private fun saveDigest(sourceId: String, digest: String) {
+    private fun saveDigest(sourceId: String, digest: String): Boolean =
         writeDigests(readDigests() + (sourceId to digest))
-    }
 
     private fun removeDigest(sourceId: String) {
         val all = readDigests()
         if (sourceId in all) writeDigests(all - sourceId)
     }
 
-    private fun writeDigests(all: Map<String, String>) {
-        runCatching {
-            digestFile().writeTextSafely(
-                all.entries.joinToString("\n") { "${it.key}=${it.value}" },
-                TAG
-            )
+    private fun writeDigests(all: Map<String, String>): Boolean {
+        val target = digestFile()
+        var temporary: File? = null
+        return try {
+            val parent = target.absoluteFile.parentFile ?: return false
+            if (!parent.isDirectory && !parent.mkdirs()) return false
+            temporary = File.createTempFile(".knowledge-digest-", ".tmp", parent)
+            FileOutputStream(temporary).use { output ->
+                output.write(all.entries.joinToString("\n") { "${it.key}=${it.value}" }.toByteArray(Charsets.UTF_8))
+                output.fd.sync()
+            }
+            try {
+                Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+            true
+        } catch (e: Exception) {
+            FileLogger.w(TAG, "写入知识库摘要失败", e)
+            false
+        } finally {
+            temporary?.delete()
         }
     }
 

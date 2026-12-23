@@ -97,7 +97,13 @@ class ImSendMessageTool @Inject constructor(
      */
     override suspend fun isAvailable(): Boolean {
         for (source in settings.values) {
-            val config = runCatching { source.currentConfig() }.getOrNull() ?: continue
+            val config = try {
+                source.currentConfig()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                continue
+            }
             if (config.enabled && config.ready) return true
         }
         return false

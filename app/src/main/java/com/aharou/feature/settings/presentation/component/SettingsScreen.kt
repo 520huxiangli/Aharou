@@ -73,6 +73,7 @@ import com.aharou.R
 import com.aharou.deeplink.SettingsDeepLinkRequests
 import com.aharou.feature.agent.domain.prompt.PromptFragment
 import com.aharou.feature.agent.domain.prompt.PromptFragmentSource
+import com.aharou.feature.agent.domain.skill.market.translationKey
 import com.aharou.feature.agent.presentation.component.MarkdownContent
 import com.aharou.feature.agent.presentation.component.MarkdownRenderCache
 import com.aharou.feature.backup.presentation.BackupSection
@@ -203,7 +204,8 @@ private fun SettingsSection.depth(): Int = when (this) {
 fun SettingsScreen(
     viewModel: SettingsViewModel,
     onNavigateBack: () -> Unit,
-    onStopAllAndCloseTerminal: () -> Unit = {},
+    onRestartOnboarding: () -> Unit,
+    onStopAllAndCloseTerminal: suspend () -> Unit = {},
     onboardingStep: OnboardingStep? = null,
     onOnboardingModelAdded: (() -> Unit)? = null,
     onOnboardingDismissFetchDialog: (() -> Unit)? = null
@@ -408,6 +410,7 @@ fun SettingsScreen(
     // 自定义提示词：顶栏「+」直达新建，这里只记编辑目标（新建/编辑）
     var promptEditTarget by remember { mutableStateOf<PromptEditTarget?>(null) }
     var selectedPrompt by remember { mutableStateOf<PromptFragment?>(null) }
+    var selectedPromptRoot by remember { mutableStateOf<String?>(null) }
     // 编辑页返回目标：从详情进就回详情，从列表「+」进就回列表。
     var promptEditorReturn by remember { mutableStateOf(SettingsSection.Prompts) }
     var showContainerAddSheet by remember { mutableStateOf(false) }
@@ -417,11 +420,17 @@ fun SettingsScreen(
     var showResetTokenStats by remember { mutableStateOf(false) }
 
     // 进程重建后 rememberSaveable 保留了 section，若依赖的内存详情条目已空，自动回退其父列表页，避免空白页。
-    LaunchedEffect(section, selectedSkill, selectedSubAgent, selectedPrompt) {
+    val currentWorkspacePath = viewModel.currentWorkspacePath()
+    LaunchedEffect(section, selectedSkill, selectedSubAgent, selectedPrompt, selectedPromptRoot, currentWorkspacePath) {
         when {
             section == SettingsSection.SkillDetail && selectedSkill == null -> section = SettingsSection.Skills
             section == SettingsSection.SubAgentDetail && selectedSubAgent == null -> section = SettingsSection.SubAgents
             section == SettingsSection.PromptDetail && selectedPrompt == null -> section = SettingsSection.Prompts
+            section == SettingsSection.PromptDetail && currentWorkspacePath != selectedPromptRoot -> {
+                selectedPrompt = null
+                section = SettingsSection.Prompts
+            }
+            section == SettingsSection.PromptEditor && promptEditTarget == null -> section = SettingsSection.Prompts
             section == SettingsSection.SkillMarketDetail && viewModel.marketDetail.value == null -> section = SettingsSection.SkillMarket
         }
     }
@@ -559,7 +568,8 @@ fun SettingsScreen(
     }
 
     val openManual: () -> Unit = {
-        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(USER_GUIDE_DOCS_URL)))
+        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(USER_GUIDE_DOCS_URL))) }
+            .onFailure { Toast.makeText(context, R.string.common_open_link_failed, Toast.LENGTH_SHORT).show() }
     }
     // 分区入口：进日志页前刷新一次，并把返回目标指回「更多」分组
     val openSection: (SettingsSection) -> Unit = { target ->
@@ -643,8 +653,8 @@ fun SettingsScreen(
                     section = SettingsSection.Providers
                     providerPresetPrefill = null
                 },
-                onSave = { provider ->
-                    viewModel.saveProvider(provider)
+                onSave = { provider, onComplete ->
+                    viewModel.saveProvider(provider, onComplete)
                 }
             )
 
@@ -693,8 +703,12 @@ fun SettingsScreen(
                 val promptsViewModel: PromptsViewModel =
                     androidx.hilt.navigation.compose.hiltViewModel()
                 val promptsState by promptsViewModel.state.collectAsStateWithLifecycle()
-                val number = promptEditTarget?.number
-                val fragment = number?.let { value -> promptsState.fragments.firstOrNull { it.number == value } }
+                val target = promptEditTarget
+                val number = target?.number
+                // 对照打开时的版本，不能拿失败后刷新的内容替换草稿的保存基线。
+                val fragment = target?.fragment
+                val root = target?.projectRoot
+                androidx.compose.runtime.key(target?.token) {
                 PromptEditorScreen(
                     isNew = number == null,
                     initialNumber = fragment?.number ?: number ?: 0,
@@ -702,15 +716,27 @@ fun SettingsScreen(
                     initialDescription = fragment?.description.orEmpty(),
                     initialContent = fragment?.body.orEmpty(),
                     initialScope = fragment?.source ?: PromptFragmentSource.GLOBAL,
-                    hasWorkspace = promptsState.hasWorkspace,
-                    onSave = { savedNumber, title, scope, content ->
-                        promptsViewModel.saveFragment(savedNumber, title, scope, content, previousNumber = number)
-                        section = promptEditorReturn
+                    hasWorkspace = !root.isNullOrBlank(),
+                    loading = promptsState.loading || target?.rootCaptured != true,
+                    onSave = { savedNumber, title, scope, content, onResult ->
+                        promptsViewModel.saveFragment(
+                            savedNumber, title, scope, content, previousNumber = number, expected = fragment, projectRoot = root
+                        ) { saved ->
+                            if (section == SettingsSection.PromptEditor && promptEditTarget === target) {
+                                if (saved && number != null) {
+                                    val refreshed = promptsViewModel.state.value
+                                    selectedPrompt = refreshed.fragments.find { it.number == savedNumber && refreshed.projectRoot == root }
+                                    if (selectedPrompt == null) promptEditorReturn = SettingsSection.Prompts
+                                }
+                                onResult(saved)
+                            }
+                        }
                     },
                     onNavigateBack = { section = promptEditorReturn }
                 )
             }
 
+            }
             current == SettingsSection.RemoteServers ->
                 com.aharou.feature.workspace.presentation.remote.RemoteServerScreen(
                     onNavigateBack = { section = SettingsSection.MoreGroup }
@@ -722,11 +748,14 @@ fun SettingsScreen(
                 SettingsSection.SkillDetail -> "SkillDetail:${selectedSkill?.name.orEmpty()}"
                 SettingsSection.SubAgentDetail -> "SubAgentDetail:${selectedSubAgent?.name.orEmpty()}"
                 SettingsSection.PromptDetail -> "PromptDetail:${selectedPrompt?.number ?: 0}"
+                SettingsSection.PromptEditor -> "PromptEditor:${promptEditTarget?.token ?: 0}"
                 else -> current.name
             }
             sectionStateHolder.SaveableStateProvider(stateKey) {
             // 存储页的顶栏刷新按钮与页面内容要共用同一个 ViewModel，故在此分支创建；
             // 它的构造即触发一次全盘统计，不能提到 SettingsScreen 顶层（那样每次进设置页都会扫盘）。
+            val rulesEditor = if (current == SettingsSection.Rules)
+                androidx.hilt.navigation.compose.hiltViewModel<com.aharou.feature.settings.presentation.RulesViewModel>() else null
             val storageViewModel: com.aharou.feature.settings.presentation.StorageViewModel? =
                 if (current == SettingsSection.Storage) androidx.hilt.navigation.compose.hiltViewModel() else null
             Scaffold(
@@ -755,8 +784,12 @@ fun SettingsScreen(
                     // 大屏一级分区页不给返回箭头：左栏菜单随时可切，退出设置的入口在左栏顶部。
                     if (!expanded || parentSection != null) {
                         IconButton(onClick = {
-                            val parent = parentSection
-                            if (parent != null) section = parent else onNavigateBack()
+                            if (rulesEditor != null && rulesEditor.state.value.editing != null) {
+                                rulesEditor.closeEdit()
+                            } else {
+                                val parent = parentSection
+                                if (parent != null) section = parent else onNavigateBack()
+                            }
                         }) {
                             Icon(FeatherIcons.ArrowLeft, contentDescription = stringResource(R.string.common_back))
                         }
@@ -902,7 +935,9 @@ fun SettingsScreen(
                             }
                         }
                         SettingsSection.Prompts -> IconButton(onClick = {
-                            promptEditTarget = PromptEditTarget(null)
+                            promptEditTarget = PromptEditTarget(
+                                number = null, projectRoot = currentWorkspacePath, rootCaptured = true
+                            )
                             promptEditorReturn = SettingsSection.Prompts
                             section = SettingsSection.PromptEditor
                         }) {
@@ -915,7 +950,12 @@ fun SettingsScreen(
                         }
                         SettingsSection.PromptDetail -> selectedPrompt?.let { fragment ->
                             IconButton(onClick = {
-                                promptEditTarget = PromptEditTarget(fragment.number)
+                                promptEditTarget = PromptEditTarget(
+                                    number = fragment.number,
+                                    projectRoot = selectedPromptRoot,
+                                    rootCaptured = true,
+                                    fragment = fragment
+                                )
                                 promptEditorReturn = SettingsSection.PromptDetail
                                 section = SettingsSection.PromptEditor
                             }) {
@@ -1118,6 +1158,10 @@ fun SettingsScreen(
                     onRestoreArchived = { skill, onResult -> viewModel.restoreArchivedSkill(skill, onResult) }
                 )
                 SettingsSection.SkillMarket -> {
+                    val marketSkillRows = viewModel.marketSkills.collectAsStateWithLifecycle().value
+                    val marketUpdatedAt = remember(marketSkillRows) {
+                        marketSkillRows.associate { it.skill.translationKey() to it.skill.updatedAtMillis }
+                    }
                     val marketSources by viewModel.marketSources.collectAsStateWithLifecycle()
                     val marketTranslations by viewModel.marketTranslations.collectAsStateWithLifecycle()
                     val marketCategories by viewModel.marketCategories.collectAsStateWithLifecycle()
@@ -1126,11 +1170,11 @@ fun SettingsScreen(
                     SkillMarketSection(
                         sources = marketSources,
                         selectedSourceId = viewModel.marketSourceId.collectAsStateWithLifecycle().value,
-                        skills = viewModel.marketSkills.collectAsStateWithLifecycle().value,
+                        skills = marketSkillRows,
                         translations = marketTranslations,
                         categories = marketCategories,
                         categorizing = marketCategorizing,
-                        updatedAt = emptyMap(),
+                        updatedAt = marketUpdatedAt,
                         scope = skillImportScope,
                         installingSkillKey = installingSkillKey,
                         onScopeChange = { skillImportScope = it; viewModel.setMarketScope(it) },
@@ -1201,17 +1245,16 @@ fun SettingsScreen(
                         state = promptsState,
                         onOpenFragment = { fragment ->
                             selectedPrompt = fragment
+                            selectedPromptRoot = promptsState.projectRoot
                             section = SettingsSection.PromptDetail
                         },
-                        onDeleteFragment = promptsViewModel::deleteFragment,
                         onReorder = promptsViewModel::reorderFragments,
                         onToggleBuiltinDisabled = promptsViewModel::setBuiltinDisabled,
                         onToggleFragment = promptsViewModel::setFragmentEnabled
                     )
                 }
                 SettingsSection.Rules -> {
-                    val rulesViewModel: com.aharou.feature.settings.presentation.RulesViewModel =
-                        androidx.hilt.navigation.compose.hiltViewModel()
+                    val rulesViewModel = requireNotNull(rulesEditor)
                     val rulesState by rulesViewModel.state.collectAsStateWithLifecycle()
                     LaunchedEffect(Unit) { rulesViewModel.refresh() }
                     RulesSection(
@@ -1223,10 +1266,14 @@ fun SettingsScreen(
                     val promptsViewModel: PromptsViewModel =
                         androidx.hilt.navigation.compose.hiltViewModel()
                     val promptsState by promptsViewModel.state.collectAsStateWithLifecycle()
-                    selectedPrompt?.let { sel ->
-                        promptsState.fragments.firstOrNull { it.number == sel.number }?.let { fragment ->
-                            PromptDetailSection(fragment = fragment)
-                        }
+                    val rootMatches = promptsState.projectRoot == selectedPromptRoot
+                    val selected = promptsState.fragments.find { it.number == selectedPrompt?.number }
+                        ?.takeIf { rootMatches }
+                    if (selected != null) {
+                        LaunchedEffect(selected) { if (section == SettingsSection.PromptDetail) selectedPrompt = selected }
+                        PromptDetailSection(fragment = selected)
+                    } else if (!promptsState.loading) LaunchedEffect(section, promptsState.projectRoot) {
+                        if (section == SettingsSection.PromptDetail) section = SettingsSection.Prompts
                     }
                 }
                 SettingsSection.SubAgentDetail -> selectedSubAgent?.let { entry ->
@@ -1252,12 +1299,8 @@ fun SettingsScreen(
                     onSaveCustom = { viewModel.saveCustomContainerProfile(it) },
                     onEditCustom = { viewModel.editCustomContainerProfile(it) },
                     onDeleteProfile = { viewModel.deleteContainerProfile(it) },
-                    onSwitchConfirmed = onStopAllAndCloseTerminal,
-                    onResetProfile = { profile ->
-                        // 重置与切换容器同等破坏性：rootfs 整体删掉，必须先停掉 AI 会话与终端标签。
-                        onStopAllAndCloseTerminal()
-                        viewModel.resetContainer(profile)
-                    },
+                    onStopAllAndCloseTerminal = onStopAllAndCloseTerminal,
+                    onResetProfile = viewModel::resetContainer,
                     resetState = containerReset, onRestoreBuiltin = { viewModel.restoreBuiltinAlpine() },
                     onOpenSources = { section = SettingsSection.ContainerSources },
                     remoteConnections = remoteConnections,
@@ -1285,6 +1328,7 @@ fun SettingsScreen(
                     onSelectFile = { viewModel.selectLogFile(it) },
                     onClearFilter = { viewModel.refreshLogs(filterServerName = null) },
                     onRefresh = { viewModel.refreshLogs(silent = true) },
+                    onSearchChange = viewModel::searchLogs,
                     onClearLog = { viewModel.clearCurrentLog() },
                     source = logViewerState.source,
                     onSelectSource = { viewModel.selectLogSource(it) }
@@ -1345,6 +1389,7 @@ fun SettingsScreen(
                 SettingsSection.PromptEditor -> {} // 已在上方 early return 处理
                 SettingsSection.RemoteServers -> {} // 已在上方 early return 处理
                 SettingsSection.About -> AboutSection(
+                    onRestartOnboarding = onRestartOnboarding,
                     updateCheckEnabled = updateCheckEnabled,
                     updateCheckChannel = updateCheckChannel,
                     autoDownloadEnabled = autoDownloadEnabled,

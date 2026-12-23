@@ -17,7 +17,7 @@ import com.aharou.feature.agent.domain.workflow.StatefulAgentWorkflow.AgentSideE
 internal fun StatefulAgentWorkflow.reduce(
     state: AgentSessionState,
     action: AgentAction,
-    stuckNudgeText: String = STUCK_NUDGE_TEXT,
+    stuckNudgeText: String? = STUCK_NUDGE_TEXT,
     /** 收尾层提醒：本轮该做没做的事，由调用方预先算好；null 表示没有 */
     turnEndNudge: String? = null
 ): Pair<AgentSessionState, List<AgentSideEffect>> {
@@ -190,7 +190,7 @@ internal fun StatefulAgentWorkflow.reduce(
                 }
             }
             // 复用工具回填后的正常下一步，不额外发请求，也不把跨轮重复计入熔断。
-            if (!newState.isFinished && !nudgedAlready(newState.messages, stuckNudgeText) &&
+            if (!stuckNudgeText.isNullOrBlank() && !newState.isFinished && !nudgedAlready(newState.messages, stuckNudgeText) &&
                 (detectStuck(newState.messages) || repeatedReadOnContinuation(newState.messages, state.continuationInputId, appendedMessages.size))
             ) {
                 newState = newState.copy(messages = newState.messages + AgentMessage.UserMessage(
@@ -275,7 +275,7 @@ internal fun detectStuck(messages: List<AgentMessage>): Boolean {
 }
 
 /** 卡死提示只注入一次：历史里已存在同一句提示就不再注入。 */
-private fun nudgedAlready(messages: List<AgentMessage>, stuckNudgeText: String): Boolean =
+private fun nudgedAlready(messages: List<AgentMessage>, stuckNudgeText: String?): Boolean =
     messages.any { it is AgentMessage.UserMessage && it.content == stuckNudgeText }
 
 /** 一条 assistant 消息的稳定签名：文本 + 每个工具调用的名字与（按键排序的）参数。 */

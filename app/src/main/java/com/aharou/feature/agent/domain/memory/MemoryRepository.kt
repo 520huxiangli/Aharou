@@ -61,8 +61,12 @@ class MemoryRepository @Inject constructor(
                 ?.let { projectSource(it).listMemories() } ?: emptyList()
         }.filterNot { it.name.startsWith("LOG-") }
 
-    fun findMemory(name: String, projectRoot: String?, scope: MemoryScope? = null): Memory? =
-        listMemories(projectRoot, scope).firstOrNull { it.name.equals(name, ignoreCase = true) }
+    fun findMemory(name: String, projectRoot: String?, scope: MemoryScope? = null): Memory? {
+        fun matches(target: MemoryScope) = MemorySource.named(listMemoriesInScope(target, projectRoot), name)
+        if (scope != null) return matches(scope).singleOrNull()
+        val project = matches(MemoryScope.PROJECT)
+        return if (project.isEmpty()) matches(MemoryScope.GLOBAL).singleOrNull() else project.singleOrNull()
+    }
 
     /**
      * 当前作用域（全局 + 项目，去重后）的记忆总条数。
@@ -122,8 +126,9 @@ class MemoryRepository @Inject constructor(
                     val relevance = relevanceScore(memory, normalizedQuery, candidates.size, frequencies)
                     val pinned = memory.type == MemoryType.IDENTITY || isCoreArchiveName(memory.name)
                     if (!pinned && normalizedQuery.isNotEmpty() && relevance == 0.0) return@mapNotNull null
-                    val usageCount = memoryUsageStore.useCount(memory.scope.name, memory.name)
-                    val lastUsed = memoryUsageStore.lastUsedAt(memory.scope.name, memory.name)
+                    val usageScope = memory.usageScopeKey()
+                    val usageCount = memoryUsageStore.useCount(usageScope, memory.name)
+                    val lastUsed = memoryUsageStore.lastUsedAt(usageScope, memory.name)
                     PromptCandidate(memory, pinned, relevance, usageCount, lastUsed)
                 }
             }
@@ -174,7 +179,7 @@ class MemoryRepository @Inject constructor(
         val lastModified = memory.file?.lastModified() ?: return false
         if (lastModified <= 0L) return false
         // 被频繁取用、只是内容没改的条目不算陈旧：判断依据取「修改」与「取用」中更近的一次。
-        val lastUsed = memoryUsageStore.lastUsedAt(memory.scope.name, memory.name)
+        val lastUsed = memoryUsageStore.lastUsedAt(memory.usageScopeKey(), memory.name)
         return System.currentTimeMillis() - maxOf(lastModified, lastUsed) > STALE_MEMORY_MILLIS
     }
 
@@ -602,6 +607,7 @@ class MemoryRepository @Inject constructor(
         findMemory(name, projectRoot, scope)?.content
 
     fun saveMemory(name: String, description: String, content: String, scope: MemoryScope, projectRoot: String?, type: MemoryType? = null, expiresAt: Long? = null, pending: Boolean? = null, keywords: List<String>? = null): Boolean {
+        if (type == MemoryType.DIGEST) return false
         // SOUL.md 的 frontmatter 是人格自己的 schema，记忆格式写过去会抹掉头像与风格。
         if (isSoulFile(name)) return false
         val existing = existingMemoryOf(name, scope, projectRoot)
@@ -640,6 +646,7 @@ class MemoryRepository @Inject constructor(
         keywords: List<String>? = null,
         expectedVersion: String? = null
     ): MemoryWriteResult {
+        if (type == MemoryType.DIGEST) return MemoryWriteResult.Failure("DIGEST_PROTECTED", "DIGEST_PROTECTED")
         // 人格文件必须走 SoulStore 或直接写文件，不能拿记忆条目的格式覆盖。
         if (isSoulFile(name)) return MemoryWriteResult.Failure(
             "PROTECTED_FILE",
@@ -668,35 +675,104 @@ class MemoryRepository @Inject constructor(
         }
     }
 
-    /** 记一次记忆取用（read 成功时调用）：遗忘判定与「这条到底用过没」的事实依据。 */
-    fun recordUsage(name: String, scope: MemoryScope, projectRoot: String? = null) {
-        runCatching { memoryUsageStore.record(scope.name, name) }
-        // 被自动降级过的条目一旦真被取用，就恢复常驻资格：
-        // 否则降级后越冷越没人读，永远回不来（小染指出的死亡螺旋）。
+    private fun sourceFor(scope: MemoryScope, projectRoot: String?): MemorySource? = when (scope) {
+        MemoryScope.GLOBAL -> globalMemorySource
+        MemoryScope.PROJECT -> projectRoot?.takeIf { it.isNotBlank() }?.let(::projectSource)
+    }
+
+    internal fun createDigest(
+        name: String, description: String, content: String, scope: MemoryScope, projectRoot: String?
+    ): MemoryWriteResult {
+        val root = sourceFor(scope, projectRoot)?.root ?: return MemoryWriteResult.Failure("NO_WORKSPACE", "NO_WORKSPACE")
+        return MemoryFileStorage.saveChecked(
+            root, scope, name, description, content, MemoryType.DIGEST, null, false, null,
+            MemorySource.VERSION_NEW, internalDigest = true
+        )
+    }
+
+    internal fun rewriteSnapshot(
+        memory: Memory, projectRoot: String?, description: String = memory.description,
+        content: String = memory.content, type: MemoryType = memory.type
+    ): Boolean = synchronized(MemoryFileStorage.lock) {
+        if (memory.pending || memory.version.isBlank() || memory.file == null) return false
+        val source = sourceFor(memory.scope, projectRoot) ?: return false
+        if (memory.file.parentFile != source.root) return false
+        source.writeMemory(
+            memory.name, description, content, type, memory.expiresAt, memory.pending,
+            memory.keywords, expectedVersion = memory.version
+        ) == MemoryWriteResult.Success
+    }
+
+    internal fun forgetSnapshot(memory: Memory, projectRoot: String?): Boolean = synchronized(MemoryFileStorage.lock) {
+        val source = sourceFor(memory.scope, projectRoot) ?: return false
+        val file = memory.file ?: return false
+        if (memory.type != MemoryType.EVENT || memory.pending || memory.version.isBlank() || file.parentFile != source.root) return false
+        val current = MemoryParser.parse(file, memory.scope) ?: return false
+        if (current.version != memory.version || current.name != memory.name) return false
+        // 归档可能复用既有快照；删除本体失败时不能把历史一起删掉。
+        MemorySource.archiveFile(file.parentFile!!, file, memory.name, memory.version) ?: return false
+        if (!file.delete()) return false
+        MemoryFileCache.invalidate(file)
+        true
+    }
+
+    private val transientReads = java.util.concurrent.ConcurrentHashMap<java.io.File, Long>()
+
+    internal fun recordUsage(memory: Memory, persist: Boolean) {
+        memory.file?.let { transientReads[it] = System.currentTimeMillis() }
         runCatching {
-            if (memoryUsageStore.useCount(DEMOTED_SCOPE, name) <= 0) return@runCatching
-            val memory = existingMemoryOf(name, scope, projectRoot) ?: return@runCatching
-            if (memory.type != MemoryType.WORKFLOW) return@runCatching
-            writeMemory(
-                name = memory.name,
-                // 回升时把降级标记去掉：否则恢复成常驻后摘要里还挂着「已降级」。
-                description = memory.description.removeSuffix(DEMOTED_DESCRIPTION_LABEL).trim(),
-                content = memory.content,
-                scope = scope,
-                projectRoot = projectRoot,
-                type = MemoryType.IDENTITY,
-                expiresAt = memory.expiresAt,
-                pending = memory.pending,
-                keywords = memory.keywords,
-            )
-            memoryUsageStore.clear(DEMOTED_SCOPE, name)
-            FileLogger.i("MemoryRepository", "恢复常驻：$name（降级后被取用过）")
+            if (persist) memoryUsageStore.record(memory.usageScopeKey(), memory.name)
+            else memoryUsageStore.touch(listOf(memory.usageScopeKey() to memory.name))
         }
     }
 
-    /** 标记「这条是被自动降级的」，供回升与留痕使用。 */
-    fun markAutoDemoted(name: String) {
-        runCatching { memoryUsageStore.record(DEMOTED_SCOPE, name) }
+    internal fun recordInlineUsage(keys: List<Pair<String, String>>) {
+        if (keys.isNotEmpty()) runCatching { memoryUsageStore.touch(keys, inline = true) }
+    }
+
+    internal fun recordDemotedRead(memory: Memory, projectRoot: String?) {
+        if (!memory.description.endsWith(DEMOTED_DESCRIPTION_LABEL)) return
+        val key = demotedKey(memory, projectRoot) ?: return
+        runCatching { memoryUsageStore.record(DEMOTED_SCOPE, key) }
+    }
+
+    internal fun lastTransientRead(memory: Memory): Long = memory.file?.let { transientReads[it] } ?: 0L
+
+    internal fun promoteIfDemoted(memory: Memory, projectRoot: String?): Memory = runCatching {
+        val name = memory.name
+        if (memory.type != MemoryType.WORKFLOW || memory.pending ||
+            !memory.description.endsWith(DEMOTED_DESCRIPTION_LABEL)
+        ) return@runCatching memory
+        synchronized(MemoryFileStorage.lock) {
+            val key = demotedKey(memory, projectRoot) ?: return@runCatching memory
+            val marked = memoryUsageStore.useCount(DEMOTED_SCOPE, key) > 0 ||
+                (memory.scope == MemoryScope.GLOBAL && memoryUsageStore.useCount(DEMOTED_SCOPE, name) > 0)
+            if (!marked) return@runCatching memory
+            val saved = rewriteSnapshot(
+                memory, projectRoot, description = memory.description.removeSuffix(DEMOTED_DESCRIPTION_LABEL).trim(),
+                type = MemoryType.IDENTITY
+            )
+            if (!saved) return@runCatching memory
+            memoryUsageStore.clear(DEMOTED_SCOPE, key)
+            if (memory.scope == MemoryScope.GLOBAL) memoryUsageStore.clear(DEMOTED_SCOPE, name)
+            FileLogger.i("MemoryRepository", "恢复常驻：$name（降级后被取用过）")
+            findMemory(name, projectRoot, memory.scope) ?: memory
+        }
+    }.getOrDefault(memory)
+
+    internal fun demoteSnapshot(memory: Memory, projectRoot: String?): Boolean = synchronized(MemoryFileStorage.lock) {
+        if (memory.type != MemoryType.IDENTITY) return false
+        val description = memory.description.removeSuffix(DEMOTED_DESCRIPTION_LABEL) + DEMOTED_DESCRIPTION_LABEL
+        if (!rewriteSnapshot(memory, projectRoot, description = description, type = MemoryType.WORKFLOW)) return false
+        true
+    }
+
+    private fun demotedKey(memory: Memory, projectRoot: String?): String? {
+        if (memory.scope == MemoryScope.GLOBAL) return "GLOBAL:${memory.name}"
+        val source = sourceFor(memory.scope, projectRoot) ?: return null
+        val dir = memory.file?.parentFile ?: source.root ?: return null
+        // 与普通读取统计共用实际记忆目录，避免项目级自动降级标记跨工作区串用。
+        return "${memory.copy(file = dir).usageScopeKey()}:${memory.name}"
     }
 
     /** 已存在条目的分类；不存在时返回 null（新建交给 MemoryParser 的启发式推断）。 */

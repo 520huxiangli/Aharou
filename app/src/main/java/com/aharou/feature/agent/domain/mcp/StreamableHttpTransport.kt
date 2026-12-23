@@ -5,6 +5,8 @@ import com.aharou.core.util.FileLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -106,8 +108,35 @@ class StreamableHttpTransport(
 
     private val idCounter = AtomicLong(0)
 
-    @Volatile
-    private var sessionId: String? = null
+    @Volatile private var sessionId: String? = null
+    @Volatile private var expired = false
+    private var initializeParams: JsonObject? = null
+    private val sessionLock = Mutex()
+
+    private suspend fun <T> exchange(method: String, block: suspend () -> T): T {
+        if (encryption == null && sessionId == null && !expired && method != "initialize") return block()
+        return sessionLock.withLock {
+            try {
+                if (expired && method != "initialize") renewSession()
+                block()
+            } catch (failure: Throwable) {
+                encryption?.reset()
+                throw failure
+            }
+        }
+    }
+
+    private suspend fun renewSession() {
+        sessionId = null
+        try {
+            sendRequest("initialize", initializeParams)
+            sendNotification("notifications/initialized", null)
+            expired = false
+        } catch (failure: Throwable) {
+            expired = true
+            throw failure
+        }
+    }
 
     /** server 主动推送消息的回调；null 时保持旧行为（只跳过）。 */
     @Volatile
@@ -119,12 +148,38 @@ class StreamableHttpTransport(
 
     override suspend fun request(method: String, params: JsonObject?): JsonRpcResponse =
         withContext(Dispatchers.IO) {
-            val id = idCounter.incrementAndGet()
-            val payload = JsonRpcRequest(id = id, method = method, params = params)
-            val bodyJson = json.encodeToString(JsonRpcRequest.serializer(), payload)
-            FileLogger.d(TAG, "→ [$method] id=$id")
-            sendWithAuth(bodyJson, id, method)
+            exchange(method) {
+                if (method == "initialize") {
+                    initializeParams = params
+                    sessionId = null
+                    expired = false
+                }
+                try {
+                    sendRequest(method, params)
+                } catch (e: McpException) {
+                    // 只有明确只读的方法可在新会话重发；动作失败留给调用方判断。
+                    if (!expired || method !in setOf("tools/list", "resources/list", "prompts/list", "ping")) throw e
+                    renewSession()
+                    sendRequest(method, params)
+                }
+            }
         }
+
+    private suspend fun sendRequest(method: String, params: JsonObject?): JsonRpcResponse {
+        val id = idCounter.incrementAndGet()
+        val payload = JsonRpcRequest(id = id, method = method, params = params)
+        val bodyJson = json.encodeToString(JsonRpcRequest.serializer(), payload)
+        FileLogger.d(TAG, "→ [$method] id=$id")
+        return sendWithAuth(bodyJson, id, method)
+    }
+
+    private fun checkSession(resp: Response, method: String) {
+        if (resp.code == 404 && sessionId != null) {
+            expired = true
+            encryption?.reset()
+            throw McpException(message = "HTTP ${resp.code} 调用 $method 失败: ${resp.message}")
+        }
+    }
 
     /**
      * 带 OAuth 令牌发一条请求。取令牌（含过期自动刷新）失败以 [McpException] 形式抛出，消息面向用户；
@@ -143,7 +198,10 @@ class StreamableHttpTransport(
             val envelope = channel?.seal(bodyJson.toByteArray(Charsets.UTF_8))
             val resp = awaitCall(client.newCall(buildRequest(bodyJson, bearer, envelope)))
             try {
-                resp.header("Mcp-Session-Id")?.let { if (it.isNotBlank()) sessionId = it }
+                checkSession(resp, method)
+                if (resp.isSuccessful && method == "initialize") {
+                    sessionId = resp.header("Mcp-Session-Id")?.takeIf { it.isNotBlank() }
+                }
 
                 if (resp.code == 401 && authProvider != null && !refreshed) {
                     refreshed = true
@@ -155,7 +213,12 @@ class StreamableHttpTransport(
                     // 要求加密的连接只接受加密响应：对端没带标记说明它没认这条会话（或根本不支持），
                     // 这时退回明文等于给中间人一次剥加密的机会，所以要么重握手，要么报错。
                     if (resp.header(ENC_RESPONSE_HEADER) == null) {
-                        if (resp.code == 400 && !rehandshaked) {
+                        val rejection = if (resp.code == 400 && !rehandshaked) runCatching {
+                            val obj = json.parseToJsonElement(resp.peekBody(1024L).string()) as? JsonObject
+                            (obj?.get("error") as? JsonPrimitive)?.contentOrNull
+                        }.getOrNull() else null
+                        if (rejection == "enc_session_unknown" || rejection == "enc_decrypt_failed") {
+                            expired = true
                             rehandshaked = true
                             FileLogger.w(TAG, "对端不认加密会话（HTTP 400），重新握手后重试: $method")
                             channel.reset()
@@ -194,13 +257,24 @@ class StreamableHttpTransport(
     }
 
     override suspend fun notify(method: String, params: JsonObject?) = withContext(Dispatchers.IO) {
+        exchange(method) { sendNotification(method, params) }
+    }
+
+    private suspend fun sendNotification(method: String, params: JsonObject?) {
         val payload = JsonRpcNotification(method = method, params = params)
         val bodyJson = json.encodeToString(JsonRpcNotification.serializer(), payload)
         FileLogger.d(TAG, "→ notify [$method]")
         val bearer = authProvider?.accessToken()
+        encryption?.prepare()
         val envelope = encryption?.seal(bodyJson.toByteArray(Charsets.UTF_8))
         awaitCall(client.newCall(buildRequest(bodyJson, bearer, envelope))).use { resp ->
-            if (envelope != null && resp.header(ENC_RESPONSE_HEADER) == null) {
+            checkSession(resp, method)
+            if (envelope != null && resp.header(ENC_RESPONSE_HEADER) != null) {
+                // 服务端的空通知响应也会封成一帧，必须在下一次发送前消费。
+                val frame = resp.body?.bytes()
+                if (frame != null && frame.isNotEmpty()) encryption?.open(frame) else encryption?.reset()
+            } else if (envelope != null) {
+                encryption?.reset()
                 // 通知没有回退价值，但也不静默：这条 server 要求加密，对端却没认，得在日志里留住原因。
                 FileLogger.w(TAG, "通知 $method 未被对端按加密接收（HTTP ${resp.code}）")
             }
@@ -212,6 +286,7 @@ class StreamableHttpTransport(
     }
 
     override fun close() {
+        expired = false
         sessionId = null
     }
 

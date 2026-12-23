@@ -46,6 +46,16 @@ class MaiBotInstaller @Inject constructor(
         const val PROGRESS_MARK = "@@P:"
     }
 
+    private fun toml(value: String): String = buildString {
+        append('"')
+        for (c in value) when {
+            c == '"' || c == '\\' -> append('\\').append(c)
+            c.isISOControl() || c == ']' -> append("\\u").append(c.code.toString(16).padStart(4, '0'))
+            else -> append(c)
+        }
+        append('"')
+    }
+
     private val napCatBase: File get() = File(context.filesDir, "aharou-global/napcat")
     private val appDir: File get() = File(napCatBase, "maibot")
     private val botDir: File get() = File(appDir, "MaiBot-main")
@@ -86,22 +96,22 @@ class MaiBotInstaller @Inject constructor(
                 appendLine("version = \"3.0.0\"")
                 appendLine()
                 appendLine("[[api_providers]]")
-                appendLine("name = \"${provider.id}\"")
-                appendLine("base_url = \"$baseUrl\"")
-                appendLine("api_key = \"${provider.apiKey}\"")
+                appendLine("name = ${toml(provider.id)}")
+                appendLine("base_url = ${toml(baseUrl)}")
+                appendLine("api_key = ${toml(provider.apiKey)}")
                 appendLine("client_type = \"openai\"")
                 appendLine()
                 appendLine("[[models]]")
                 appendLine("model_type = \"llm\"")
-                appendLine("model_identifier = \"$modelName\"")
-                appendLine("name = \"$modelName\"")
-                appendLine("api_provider = \"${provider.id}\"")
+                appendLine("model_identifier = ${toml(modelName)}")
+                appendLine("name = ${toml(modelName)}")
+                appendLine("api_provider = ${toml(provider.id)}")
             }
         )
         botConfigs().forEach { config ->
             val text = config.readText()
             val replaced = Regex("model_list = \\[[^\\]]*]")
-                .replace(text) { "model_list = [\"$modelName\"]" }
+                .replace(text) { "model_list = [${toml(modelName)}]" }
             // 嵌入/图片嵌入不能用对话模型，保持留空。
             config.writeText(
                 replaced.replace(

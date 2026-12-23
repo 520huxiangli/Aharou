@@ -201,7 +201,7 @@ internal fun ThemeSettingsSection(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(enabled = !dynamicColorEnabled) { chatSheetVisible = true }
+                .clickable { chatSheetVisible = true }
                 .padding(horizontal = Spacing.lg, vertical = Spacing.md),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -306,8 +306,12 @@ internal fun ThemeSettingsSection(
                 current = chatAppearance,
                 onDismiss = { chatSheetVisible = false },
                 onSave = { next ->
-                    scope.launch { chatRepository.update { next } }
-                    chatSheetVisible = false
+                    var previous: String? = null
+                    chatRepository.update { stored ->
+                        previous = stored.backgroundImagePath
+                        next
+                    }
+                    previous
                 }
             )
         }

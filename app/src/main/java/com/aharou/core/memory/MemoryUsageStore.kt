@@ -46,6 +46,24 @@ class MemoryUsageStore @Inject constructor(
         }
     }
 
+    /** 内联与受限读取只刷新时间，不改变主动读取的排序权重。 */
+    fun touch(items: List<Pair<String, String>>, inline: Boolean = false) {
+        if (items.isEmpty()) return
+        synchronized(lock) {
+            ensureLoaded()
+            val now = System.currentTimeMillis()
+            var changed = false
+            for ((scope, name) in items) {
+                val entry = entries.getOrPut(key(scope, name)) { Entry() }
+                // 同一批常驻正文会随每次工具迭代重复注入，避免逐次同步刷盘。
+                if (inline && now - entry.lastUsedAt in 0L until 86_400_000L) continue
+                entry.lastUsedAt = now
+                changed = true
+            }
+            if (changed) persist()
+        }
+    }
+
     /** 最近一次取用时刻（epoch millis）；从未取用过返回 0。 */
     fun lastUsedAt(scope: String, name: String): Long = synchronized(lock) {
         ensureLoaded()

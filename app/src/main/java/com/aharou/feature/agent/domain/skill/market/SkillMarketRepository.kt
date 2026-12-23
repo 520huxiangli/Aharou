@@ -173,7 +173,8 @@ class SkillMarketRepository @Inject constructor(
                     name = item.skillId,
                     description = "",
                     needsLocate = true,
-                    installs = item.installs
+                    installs = item.installs,
+                    updatedAtMillis = marketUpdatedAt(item.updatedAt ?: item.updated_at)
                 )
             }
         return MarketListing(enrichSearchResults(skills))
@@ -432,7 +433,8 @@ class SkillMarketRepository @Inject constructor(
                     version = entry.version,
                     author = entry.author,
                     license = entry.license,
-                    archivePath = entry.path
+                    archivePath = entry.path,
+                    updatedAtMillis = marketUpdatedAt(entry.updatedAt ?: entry.updated_at)
                 )
             }
             .distinctBy { it.name.lowercase() }

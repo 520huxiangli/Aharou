@@ -449,8 +449,7 @@ class RemoteActionExecutor @Inject constructor(
     ): ToolResult {
         if (!settings.current().allowRemoteAskAi) {
             return ToolResult.Error(
-                "本机没有开放「远端向 AI 提问」——跨设备协作里那个开关默认是关的。" +
-                    "可以改用 send_message 把话投给本机用户，或请他到设置里打开这项授权。",
+                context.getString(R.string.remote_ask_ai_disabled),
                 "REMOTE_ASK_AI_DISABLED"
             )
         }

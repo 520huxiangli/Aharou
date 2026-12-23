@@ -47,7 +47,8 @@ data class PluginIndexPlugin(
     val version: String? = null,
     @SerialName("min_app_version") val minAppVersion: String? = null,
     /** AiCode 商店用插件接口版本作门槛；与 App 版本不同源，优先于 [minAppVersion]。 */
-    @SerialName("min_plugin_api_version") val minPluginApiVersion: String? = null
+    @SerialName("min_plugin_api_version") val minPluginApiVersion: String? = null,
+    val sha256: JsonElement? = null
 )
 
 /**

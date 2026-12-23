@@ -223,6 +223,13 @@ class McpManager @Inject constructor(
         }
     }
 
+    suspend fun reloadWorkspace(workspacePath: String): List<McpServerStatus> = reloadMutex.withLock {
+        if (workspacePath.isBlank()) return@withLock emptyList()
+        val path = workspacePath.trim()
+        loadWorkspaceLocked(path)
+        statusesFor(path)
+    }
+
     /** 重载**活动工作区**（设置页手动重连、配置变更）。 */
     suspend fun reload() = reloadMutex.withLock {
         if (activeWorkspace.isBlank()) return@withLock
@@ -515,12 +522,16 @@ class McpManager @Inject constructor(
     suspend fun reloadServer(name: String) = reloadServer(activeWorkspace, name)
 
     /** 重连指定工作区（留空则回退活动工作区）的单个 server，供工具按会话工作区重连。 */
-    suspend fun reloadServer(workspacePath: String, name: String): Boolean = reloadMutex.withLock {
-        val path = workspacePath.ifBlank { activeWorkspace }.ifBlank { return@withLock false }
+    suspend fun reloadServer(workspacePath: String, name: String): Boolean =
+        reloadServerStatus(workspacePath, name) != null
+
+    // 在同一次重连锁内取结果，避免下一次重载先清空状态。
+    internal suspend fun reloadServerStatus(workspacePath: String, name: String): McpServerStatus? = reloadMutex.withLock {
+        val path = workspacePath.trim().ifBlank { activeWorkspace }.ifBlank { return@withLock null }
         val cfg = configRepository.getEffectiveServersFor(path).firstOrNull { it.name == name }
-            ?: return@withLock false
+            ?: return@withLock null
         replaceServerLocked(path, cfg)
-        true
+        statusesFor(path).firstOrNull { it.name == name }
     }
 
     private suspend fun replaceServerLocked(path: String, cfg: McpServerConfig) {

@@ -139,6 +139,7 @@ data class LogViewerUiState(
     val files: List<String> = emptyList(),
     val selectedFileName: String? = null,
     val filterServerName: String? = null,
+    val searchQuery: String = "",
     val content: String = "",
     val totalLines: Int = 0,
     val shownLines: Int = 0,
@@ -275,6 +276,8 @@ class SettingsViewModel @Inject constructor(
     val compactResult: StateFlow<MemoryCompactReport?> get() = memorySettings.compactResult
     val distilling: StateFlow<Boolean> get() = memorySettings.distilling
     val distillResult: StateFlow<DistillOutcome?> get() = memorySettings.distillResult
+
+    fun currentWorkspacePath(): String? = memorySettings.projectRoot()
 
     fun memoryProjectRoot(): String? = memorySettings.projectRoot()
 
@@ -1401,22 +1404,23 @@ class SettingsViewModel @Inject constructor(
      */
     private val logLinePrefixRegex = Regex("""^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} (?:VERBOSE|DEBUG|INFO|WARN|ERROR) """)
 
-    /**
-     * 按 MCP server 过滤日志：命中的标准日志行连同其后的堆栈续行一并保留。
-     * 堆栈续行本身不含 tag 与 server 名，逐行匹配会把报错的堆栈整段丢掉。
-     */
-    private fun filterMcpServerLines(rawLines: List<String>, serverName: String): List<String> {
-        val result = ArrayList<String>()
-        var keepContinuation = false
-        for (line in rawLines) {
-            if (logLinePrefixRegex.containsMatchIn(line)) {
-                keepContinuation = isMcpServerLogLine(line, serverName)
-                if (keepContinuation) result.add(line)
-            } else if (keepContinuation) {
-                result.add(line)
+    /** 按时间顺序过滤完整文件，仅保留最近部分结果以限制界面内存。 */
+    private suspend fun logTail(file: java.io.File, server: String?, query: String): Pair<Int, List<String>> {
+        val job = currentCoroutineContext()
+        val tail = ArrayDeque<String>()
+        var count = 0
+        var keep = server.isNullOrBlank()
+        file.useLines { lines ->
+            for (line in lines) {
+                job.ensureActive()
+                if (!server.isNullOrBlank() && logLinePrefixRegex.containsMatchIn(line)) keep = isMcpServerLogLine(line, server)
+                if (!keep || (query.isNotBlank() && !line.contains(query, ignoreCase = true))) continue
+                count++
+                if (tail.size == MAX_LOG_LINES) tail.removeFirst()
+                tail.addLast(line)
             }
         }
-        return result
+        return count to tail.toList()
     }
 
     fun refreshLogs(filterServerName: String? = _logViewerState.value.filterServerName, silent: Boolean = false) {
@@ -1451,24 +1455,38 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    fun selectLogFile(fileName: String) {        loadLogs(
+    fun selectLogFile(fileName: String) {
+        loadLogs(
             filterServerName = _logViewerState.value.filterServerName,
             preferredFileName = fileName
         )
     }
 
-    private fun loadLogs(filterServerName: String?, preferredFileName: String?, silent: Boolean = false) {
-        viewModelScope.launch {
-            if (!silent) {
-                _logViewerState.update {
-                    it.copy(
-                        loading = true,
-                        filterServerName = filterServerName,
-                        error = null
-                    )
-                }
-            }
-            val source = _logViewerState.value.source
+    fun searchLogs(query: String) {
+        val state = _logViewerState.value
+        _logViewerState.value = state.copy(searchQuery = query, content = "", shownLines = 0, totalLines = 0)
+        loadLogs(state.filterServerName, state.selectedFileName, debounce = true)
+    }
+
+    private var logLoadJob: Job? = null
+
+    private fun loadLogs(
+        filterServerName: String?, preferredFileName: String?, silent: Boolean = false,
+        debounce: Boolean = false
+    ) {
+        if (silent && logLoadJob?.isActive == true) return
+        if (silent) {
+            logLoadJob = null
+        } else {
+            logLoadJob?.cancel()
+        }
+        val source = _logViewerState.value.source
+        val searchQuery = _logViewerState.value.searchQuery
+        if (!silent) _logViewerState.update {
+            it.copy(loading = true, selectedFileName = preferredFileName, filterServerName = filterServerName, error = null)
+        }
+        val job = viewModelScope.launch {
+            if (debounce) delay(250)
             val state = withContext(Dispatchers.IO) {
                 runCatching {
                     val files = when (source) {
@@ -1482,38 +1500,37 @@ class SettingsViewModel @Inject constructor(
                     if (selected == null) {
                         return@runCatching LogViewerUiState(
                             filterServerName = filterServerName,
+                            searchQuery = searchQuery,
                             error = context.getString(R.string.settings_log_no_files),
                             source = source
                         )
                     }
 
-                    val rawLines = selected.readLines(Charsets.UTF_8)
-                    val filteredLines = if (filterServerName.isNullOrBlank()) {
-                        rawLines
-                    } else {
-                        filterMcpServerLines(rawLines, filterServerName)
-                    }
-                    val visibleLines = filteredLines.takeLast(MAX_LOG_LINES)
+                    val (total, visibleLines) = logTail(selected, filterServerName, searchQuery)
 
                     LogViewerUiState(
                         files = files.map { it.name },
                         selectedFileName = selected.name,
                         filterServerName = filterServerName,
+                        searchQuery = searchQuery,
                         content = visibleLines.joinToString("\n"),
-                        totalLines = filteredLines.size,
+                        totalLines = total,
                         shownLines = visibleLines.size,
                         source = source
                     )
                 }.getOrElse { e ->
                     LogViewerUiState(
                         filterServerName = filterServerName,
+                        searchQuery = searchQuery,
                         error = context.getString(R.string.settings_log_read_failed, e.message ?: ""),
                         source = source
                     )
                 }
             }
+            currentCoroutineContext().ensureActive()
             _logViewerState.value = state
         }
+        logLoadJob = job
     }
 
     // 仅持久化标志位——启停 Service 由 AIEditorApp 监听 enabledFlow 统一完成。
@@ -1985,14 +2002,22 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    fun saveProvider(provider: AIProviderConfig) {
+    fun saveProvider(provider: AIProviderConfig, onComplete: (Boolean) -> Unit = {}) {
         viewModelScope.launch {
-            val removedModels = (repository.getProviderById(provider.id)?.models ?: emptyList())
-                .toSet() - provider.models.toSet()
-            repository.saveProvider(provider)
-            if (removedModels.isNotEmpty()) cleanupRemovedModels(provider, removedModels)
-            // 保存后重置该提供商在内存中的面板状态，以便主页即时以最新脚本与配置重新加载
-            chatProviders.invalidateDashboard(provider.id)
+            val success = try {
+                val saved = provider.withAvailableModels(provider.models)
+                val removedModels = (repository.getProviderById(provider.id)?.models ?: emptyList())
+                    .toSet() - saved.models.toSet()
+                repository.saveProvider(saved)
+                if (removedModels.isNotEmpty()) cleanupRemovedModels(saved, removedModels)
+                chatProviders.invalidateDashboard(saved.id)
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+            onComplete(success)
         }
     }
 

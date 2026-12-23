@@ -1,6 +1,7 @@
 package com.aharou.feature.agent.domain.tool.container
 
 import com.aharou.core.util.FileLogger
+import com.aharou.feature.agent.domain.model.AgentContext
 import com.aharou.feature.agent.domain.tool.AgentTool
 import com.aharou.feature.agent.domain.tool.ParameterType
 import com.aharou.feature.agent.domain.tool.PendingToolPermission
@@ -299,10 +300,10 @@ class TerminalSessionTool @Inject constructor(
     ): ToolResult =
         when (actionOf(args)) {
             "start" -> start(args, context)
-            "send" -> send(args)
-            "key" -> sendKey(args)
+            "send" -> send(args, context)
+            "key" -> sendKey(args, context)
             "read" -> read(args, context)
-            "close" -> close(args)
+            "close" -> close(args, context)
             else -> ToolResult.Error("缺少或非法的 action 参数（应为 start/send/key/read/close）")
         }
 
@@ -316,8 +317,8 @@ class TerminalSessionTool @Inject constructor(
     ): Flow<ToolStreamEvent> = flow {
         when (actionOf(args)) {
             "start" -> streamStart(args, context)
-            "send" -> streamSend(args)
-            else -> emit(ToolStreamEvent.Completed(execute(args)))
+            "send" -> streamSend(args, context)
+            else -> emit(ToolStreamEvent.Completed(execute(args, context)))
         }
     }
 
@@ -356,7 +357,9 @@ class TerminalSessionTool @Inject constructor(
         emit(ToolStreamEvent.Completed(result))
     }
 
-    private suspend fun kotlinx.coroutines.flow.FlowCollector<ToolStreamEvent>.streamSend(args: Map<String, JsonElement>) {
+    private suspend fun kotlinx.coroutines.flow.FlowCollector<ToolStreamEvent>.streamSend(
+        args: Map<String, JsonElement>, context: AgentContext
+    ) {
         val tabId = args["tab_id"]?.asPlainString()
         if (tabId.isNullOrBlank()) {
             emit(ToolStreamEvent.Completed(ToolResult.Error("send 操作缺少必需参数: tab_id")))
@@ -369,21 +372,20 @@ class TerminalSessionTool @Inject constructor(
         }
         val submit = args["submit"]?.asPlainString()?.toBooleanStrictOrNull() ?: true
 
-        val before = withContext(Dispatchers.Main) { sessionManager.getTabOutput(tabId) }
-        if (before == null) {
+        val sent = withContext(Dispatchers.Main) {
+            val before = sessionManager.getTabOutput(tabId) ?: return@withContext null
+            val note = ownershipNote(tabId, context)
+            if (sessionManager.sendInput(tabId, input, appendNewline = submit)) before to note else null
+        }
+        if (sent == null) {
             emit(ToolStreamEvent.Completed(ToolResult.Error("未找到终端标签: $tabId")))
             return
         }
-
-        val ok = withContext(Dispatchers.Main) { sessionManager.sendInput(tabId, input, appendNewline = submit) }
-        if (!ok) {
-            emit(ToolStreamEvent.Completed(ToolResult.Error("未找到终端标签: $tabId")))
-            return
-        }
+        val (before, note) = sent
         FileLogger.i(TAG, "向 $tabId 发送输入(流式捕获): $input")
 
         captureOutputFor(tabId, initialOutput = before)
-        val result = withContext(Dispatchers.Main) { capturedDeltaResult(tabId, actionLabel = "send") }
+        val result = withContext(Dispatchers.Main) { capturedDeltaResult(tabId, note) }
         emit(ToolStreamEvent.Completed(result))
     }
 
@@ -465,12 +467,13 @@ class TerminalSessionTool @Inject constructor(
      * 才能看到即时结果。output 只含本次发送后新增的部分，不回放整段 transcript。
      * 交互 shell 没有可靠的“命令结束”信号，因此这里固定等待 [START_CAPTURE_MS]。
      */
-    private suspend fun send(args: Map<String, JsonElement>): ToolResult = withContext(Dispatchers.Main) {
+    private suspend fun send(args: Map<String, JsonElement>, context: AgentContext?): ToolResult = withContext(Dispatchers.Main) {
         val tabId = args["tab_id"]?.asPlainString()
             ?: return@withContext ToolResult.Error("send 操作缺少必需参数: tab_id")
         val input = args["input"]?.asPlainString()
             ?: return@withContext ToolResult.Error("send 操作缺少必需参数: input")
         val submit = args["submit"]?.asPlainString()?.toBooleanStrictOrNull() ?: true
+        val note = ownershipNote(tabId, context)
         val ok = sessionManager.sendInput(tabId, input, appendNewline = submit)
         if (ok) {
             FileLogger.i(TAG, "向 $tabId 发送输入: $input")
@@ -479,7 +482,7 @@ class TerminalSessionTool @Inject constructor(
                 delay(START_POLL_INTERVAL_MS)
                 elapsed += START_POLL_INTERVAL_MS
             }
-            capturedDeltaResult(tabId, actionLabel = "send")
+            capturedDeltaResult(tabId, note)
         } else {
             val exists = sessionManager.listTabs().any { it.id == tabId }
             if (exists) {
@@ -491,12 +494,13 @@ class TerminalSessionTool @Inject constructor(
     }
 
     /** 向指定终端发送预定义快捷键/控制字符。TerminalSessionManager 需主线程。 */
-    private suspend fun sendKey(args: Map<String, JsonElement>): ToolResult = withContext(Dispatchers.Main) {
+    private suspend fun sendKey(args: Map<String, JsonElement>, context: AgentContext?): ToolResult = withContext(Dispatchers.Main) {
         val tabId = args["tab_id"]?.asPlainString()
             ?: return@withContext ToolResult.Error("key 操作缺少必需参数: tab_id")
         val key = args["key"]?.asPlainString()
             ?: return@withContext ToolResult.Error("key 操作缺少必需参数: key")
         val normalized = normalizeKey(key)
+        val note = ownershipNote(tabId, context)
         val ok = when (normalized) {
             "ctrl+c" -> sessionManager.writeBytesToTab(tabId, 0x03)
             "ctrl+d" -> sessionManager.writeBytesToTab(tabId, 0x04)
@@ -515,7 +519,8 @@ class TerminalSessionTool @Inject constructor(
         }
         if (ok) {
             FileLogger.i(TAG, "向 $tabId 发送快捷键: $normalized")
-            ToolResult.Success(JsonPrimitive("已向终端标签 $tabId 发送快捷键 $normalized。可用 terminal(action=\"read\", tab_id=\"$tabId\") 查看结果。"))
+            val message = "已向终端标签 $tabId 发送快捷键 $normalized。可用 terminal(action=\"read\", tab_id=\"$tabId\") 查看结果。"
+            ToolResult.Success(JsonPrimitive(if (note == null) message else "$note\n$message"))
         } else {
             val exists = sessionManager.listTabs().any { it.id == tabId }
             if (exists) {
@@ -526,12 +531,32 @@ class TerminalSessionTool @Inject constructor(
         }
     }
 
+    private fun ownershipNote(tabId: String, context: AgentContext?): String? {
+        val tab = sessionManager.listTabs().firstOrNull { it.id == tabId } ?: return null
+        return ownershipNote(tab, context)
+    }
+
+    private fun ownershipNote(tab: TabInfo, context: AgentContext?): String? {
+        val source = tab.sourceSessionId
+        val caller = context?.sessionId
+        val reasons = buildList {
+            when {
+                tab.ownerPluginId != null -> add("插件标签")
+                tab.createdByAgent == false && !tab.isBackground && source.isNullOrBlank() -> add("用户交互标签（非 AI 创建）")
+                !source.isNullOrBlank() && !caller.isNullOrBlank() && source != caller -> add("由其他会话创建")
+                tab.createdByAgent == true && source.isNullOrBlank() -> add("AI 创建，来源会话未知")
+            }
+            if (workspaceMismatch(tab, context)) add("绑定的工作区 ${tab.workspacePath} 与当前会话工作区 ${context?.projectRoot} 不同")
+        }
+        return if (reasons.isEmpty()) null else "注意：标签 ${tab.id}：${reasons.joinToString("；")}。"
+    }
+
     /** 标签绑定的工作区与发起会话当前工作区是否不同。 */
     private fun workspaceMismatch(
         tab: TabInfo,
         context: com.aharou.feature.agent.domain.model.AgentContext?
     ): Boolean {
-        val bound = tab.workspacePath ?: return false
+        val bound = tab.workspacePath?.takeIf { it.isNotBlank() } ?: return false
         val current = context?.projectRoot?.takeIf { it.isNotBlank() } ?: return false
         return bound != current
     }
@@ -629,7 +654,7 @@ class TerminalSessionTool @Inject constructor(
      * 批量时逐个汇报：关掉的列在「已关闭」、不存在的列在「未找到」，调用方据此看出哪个 id 写错了。
      * TerminalSessionManager 需主线程。
      */
-    private suspend fun close(args: Map<String, JsonElement>): ToolResult = withContext(Dispatchers.Main) {
+    private suspend fun close(args: Map<String, JsonElement>, context: AgentContext?): ToolResult = withContext(Dispatchers.Main) {
         val ids = (parseTabIds(args["tab_ids"]) + parseTabIds(args["tab_id"])).distinct()
         if (ids.isEmpty()) {
             return@withContext ToolResult.Error(
@@ -637,10 +662,14 @@ class TerminalSessionTool @Inject constructor(
                 "MISSING_TAB_ID"
             )
         }
+        val tabs = sessionManager.listTabs().associateBy { it.id }
         val closed = mutableListOf<String>()
         val missing = mutableListOf<String>()
+        val notes = mutableListOf<String>()
         ids.forEach { id ->
+            val note = tabs[id]?.let { ownershipNote(it, context) }
             if (sessionManager.closeTab(id)) {
+                if (note != null) notes += note
                 // 标签 id 会被后续 start 复用，不清游标就会把上一个标签的内容当成“已读”而少报输出。
                 outputCursor.clear(id)
                 closed += id
@@ -655,16 +684,15 @@ class TerminalSessionTool @Inject constructor(
                 "未找到终端标签: ${missing.joinToString("、")}",
                 "TERMINAL_NOT_FOUND"
             )
-            closed.size == 1 && missing.isEmpty() ->
-                ToolResult.Success(JsonPrimitive("已关闭终端标签 ${closed.first()}。"))
-            else -> ToolResult.Success(
-                JsonPrimitive(
-                    buildString {
-                        append("已关闭终端标签：${closed.joinToString("、")}。")
-                        if (missing.isNotEmpty()) append("未找到：${missing.joinToString("、")}。")
-                    }
-                )
-            )
+            else -> ToolResult.Success(JsonPrimitive(buildString {
+                notes.forEach { appendLine(it) }
+                if (closed.size == 1 && missing.isEmpty()) {
+                    append("已关闭终端标签 ${closed.first()}。")
+                } else {
+                    append("已关闭终端标签：${closed.joinToString("、")}。")
+                    if (missing.isNotEmpty()) append("未找到：${missing.joinToString("、")}。")
+                }
+            }))
         }
     }
 
@@ -693,23 +721,20 @@ class TerminalSessionTool @Inject constructor(
     }
 
     /** send 的结果：只回这次发送后新增的输出，整段 transcript 不再重复回放给模型。 */
-    private fun capturedDeltaResult(tabId: String, actionLabel: String): ToolResult {
+    private fun capturedDeltaResult(tabId: String, note: String?): ToolResult {
         val tab = sessionManager.listTabs().firstOrNull { it.id == tabId }
             ?: return ToolResult.Error("未找到终端标签: $tabId")
         val rawOutput = sessionManager.getTabOutput(tabId) ?: ""
         val delta = outputCursor.advance(tabId, rawOutput)
         FileLogger.v(
             TAG,
-            "$actionLabel 捕获 tab=$tabId running=${tab.running} 输出 ${rawOutput.length} 字符，新增 ${delta.length} 字符"
+            "send 捕获 tab=$tabId running=${tab.running} 输出 ${rawOutput.length} 字符，新增 ${delta.length} 字符"
         )
-        return ToolResult.Success(
-            JsonObject(
-                mapOf(
-                    "tab_id" to JsonPrimitive(tabId),
-                    "running" to JsonPrimitive(tab.running),
-                    "output" to JsonPrimitive(delta)
-                )
-            )
-        )
+        return ToolResult.Success(JsonObject(buildMap {
+            put("tab_id", JsonPrimitive(tabId))
+            put("running", JsonPrimitive(tab.running))
+            put("output", JsonPrimitive(delta))
+            if (note != null) put("note", JsonPrimitive(note))
+        }))
     }
 }

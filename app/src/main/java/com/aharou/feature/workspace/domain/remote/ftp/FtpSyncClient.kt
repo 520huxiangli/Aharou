@@ -57,20 +57,16 @@ class FtpSyncClient : RemoteSyncClient {
             throw IllegalArgumentException("FTP only supports Password authentication")
         }
 
-        // 先试明文；FileZilla Server 1.x 等默认强制 TLS 的服务器会拒掉明文登录，
-        // 再改用 explicit TLS 重连一次，用户不必自己分辨服务器要不要加密。
-        val plainError = runCatching {
-            ftpClient = openClient(tls = false, host = host, port = port, username = username, password = auth.password)
-        }.exceptionOrNull() ?: return
-        runCatching {
-            ftpClient = openClient(tls = true, host = host, port = port, username = username, password = auth.password)
-        }.onFailure { tlsError ->
-            throw IllegalStateException("${plainError.message}; TLS retry failed: ${tlsError.message}")
+        ftpClient = try {
+            openClient(true, host, port, username, auth.password)
+        } catch (_: AuthUnsupported) {
+            FileLogger.w(TAG, "服务器不支持 AUTH TLS，使用普通 FTP")
+            openClient(false, host, port, username, auth.password)
         }
     }
 
     private fun openClient(tls: Boolean, host: String, port: Int, username: String, password: String): FTPClient {
-        val client: FTPClient = if (tls) FTPSClient("TLS", false) else FTPClient()
+        val client: FTPClient = if (tls) ExplicitTls() else FTPClient()
         // 编码须在 connect 前设置：影响控制命令与路径的编解码（非 ASCII 路径）。
         client.setControlEncoding(StandardCharsets.UTF_8.name())
         client.setAutodetectUTF8(true)
@@ -104,6 +100,27 @@ class FtpSyncClient : RemoteSyncClient {
         }
     }
 
+    private class AuthUnsupported : IOException()
+
+    private class ExplicitTls : FTPSClient("TLS", false) {
+        init {
+            val factory = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm())
+            factory.init(null as java.security.KeyStore?)
+            setTrustManager(factory.trustManagers.filterIsInstance<javax.net.ssl.X509TrustManager>().first())
+            setEndpointCheckingEnabled(true)
+        }
+
+        // 只识别 AUTH 指令本身不受支持；握手、证书与登录错误不得走明文重试。
+        override fun execAUTH() {
+            try {
+                super.execAUTH()
+            } catch (e: IOException) {
+                if (replyCode == 500 || replyCode == 502 || replyCode == 504) throw AuthUnsupported()
+                throw e
+            }
+        }
+    }
+
     private fun doDisconnect() {
         if (ftpClient.isConnected) {
             // 连接可能已半开，logout/disconnect 本身也可能失败，忽略后继续。
@@ -117,7 +134,8 @@ class FtpSyncClient : RemoteSyncClient {
         withContext(Dispatchers.IO) {
             mutex.withLock {
                 val files = ftpClient.listFiles(remotePath) ?: emptyArray()
-                files.map {
+                if (!FTPReply.isPositiveCompletion(ftpClient.replyCode)) throw IOException("FTP LIST: ${ftpClient.replyCode}")
+                files.filterNot { it.name == "." || it.name == ".." }.map {
                     RemoteFileInfo(
                         name = it.name,
                         isDirectory = it.isDirectory,
@@ -186,8 +204,10 @@ class FtpSyncClient : RemoteSyncClient {
         withContext(Dispatchers.IO) {
             mutex.withLock {
                 // 先尝试当做文件删除，如果失败则当做目录删除
-                if (!ftpClient.deleteFile(remotePath)) {
-                    ftpClient.removeDirectory(remotePath)
+                if (!ftpClient.deleteFile(remotePath) && !ftpClient.removeDirectory(remotePath)) {
+                    val detail = "FTP delete: ${ftpClient.replyCode} ${ftpClient.replyString}"
+                    if (FTPReply.isNegativePermanent(ftpClient.replyCode)) throw RemoteFileRejectedException(detail)
+                    throw IOException(detail)
                 }
             }
         }

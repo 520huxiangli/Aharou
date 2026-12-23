@@ -115,11 +115,11 @@ class PermissionRulesRepository @Inject constructor(
     }
 
     /** 只处理命中的文件；内容确实变化才更新缓存（touch 不算）。 */
-    private suspend fun refreshFromDisk(batch: FileChangeBatch) {
+    private suspend fun refreshFromDisk(batch: FileChangeBatch) = mutex.withLock {
         val globalPath = globalFile.absolutePath
         if (batch.changes.any { it.hostPath == globalPath }) {
-            val rules = loadFromFile(globalFile)
-            if (rules != (globalState.value ?: emptyList<PermissionRule>())) {
+            val rules = loadFromFile(globalFile, globalState.value)
+            if (rules != globalState.value) {
                 globalState.value = rules
                 FileLogger.i(TAG, "检测到全局权限配置变化，已刷新")
             }
@@ -129,7 +129,7 @@ class PermissionRulesRepository @Inject constructor(
             val state = getProjectState(path)
             // 缓存尚未加载时不处理：首次加载由 [ensureProjectLoaded] 完成，工作区切换不算外部变更。
             if (state.value != null) {
-                val rules = loadFromFile(projectFileForPath(path))
+                val rules = loadFromFile(projectFileForPath(path), state.value)
                 if (rules != state.value) {
                     state.value = rules
                     FileLogger.i(TAG, "检测到项目权限配置变化，已刷新")
@@ -160,16 +160,18 @@ class PermissionRulesRepository @Inject constructor(
         }
     }
 
-    private suspend fun loadFromFile(file: File): List<PermissionRule> =
+    private suspend fun loadFromFile(file: File, previous: List<PermissionRule>? = null): List<PermissionRule> =
         withContext(Dispatchers.IO) {
-            if (!file.isFile) return@withContext DEFAULT_RULES
-            runCatching {
+            try {
+                if (!file.exists()) return@withContext DEFAULT_RULES
                 JSON.decodeFromString<PermissionFile>(file.readText()).toRuleList()
                     // 过滤已过期规则（如 24 小时档）：过期即视为不存在，评估与 UI 都不再看到它。
                     .filterNot { it.isExpired() }
-            }.getOrElse {
-                FileLogger.w(TAG, "读取 ${file.path} 失败: ${it.message}")
-                emptyList()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                FileLogger.w(TAG, "读取授权规则失败，沿用上次有效规则或默认规则：${failure.javaClass.simpleName}")
+                previous?.filterNot { it.isExpired() } ?: DEFAULT_RULES
             }
         }
 
@@ -208,14 +210,14 @@ class PermissionRulesRepository @Inject constructor(
     }
 
     internal suspend fun refreshGlobalAfterBackupRollback() = mutex.withLock {
-        globalState.value = loadFromFile(globalFile)
+        globalState.value = loadFromFile(globalFile, globalState.value)
     }
 
     internal suspend fun restoreGlobalForBackup(
         rules: List<PermissionRule>,
         write: suspend (File, String) -> Unit
     ): suspend () -> Unit = mutex.withLock {
-        val before = loadFromFile(globalFile)
+        val before = loadFromFile(globalFile, globalState.value)
         val content = JSON.encodeToString(PermissionFile.serializer(), rules.toPermissionFile())
         write(globalFile, content)
         globalState.value = rules

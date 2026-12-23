@@ -28,9 +28,7 @@ class GlobalMemorySource @Inject constructor(
     }
 
     override fun loadContent(name: String): String? {
-        return listMemories()
-            .firstOrNull { it.name.equals(name, ignoreCase = true) }
-            ?.content
+        return MemorySource.named(listMemories(), name).singleOrNull()?.content
     }
 
     override fun saveMemory(
@@ -61,10 +59,9 @@ class GlobalMemorySource @Inject constructor(
     ) != null
 
     override fun deleteMemory(name: String): Boolean = synchronized(MemoryFileStorage.lock) {
-        val file = MemorySource.resolveMemoryFile(memoryRoot, name)
-        if (!file.isFile || isSoulFile(file)) return@synchronized false
-        // 删除是全链路唯一没有回滚路径的写操作：先留一份归档，误删还能用 memory(action=undo) 拉回。
-        MemorySource.archiveExistingFile(memoryRoot, name)
+        val file = MemorySource.writableTarget(memoryRoot, name, MemoryScope.GLOBAL, requireExisting = true)
+            ?: return@synchronized false
+        if (MemorySource.archiveFile(memoryRoot, file, name) == null) return@synchronized false
         file.delete().also { deleted ->
             if (deleted) MemoryFileCache.invalidate(file)
         }

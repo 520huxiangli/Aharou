@@ -3,11 +3,15 @@ package com.aharou.feature.settings.presentation
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.aharou.feature.agent.domain.rule.RuleFileRepository
+import com.aharou.feature.agent.domain.rule.RuleFiles
 import com.aharou.feature.agent.domain.rule.RuleRepository
 import com.aharou.feature.workspace.data.repository.WorkspaceRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.io.File
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,7 +24,7 @@ import javax.inject.Inject
 enum class RuleScope { GLOBAL, PROJECT }
 
 /** 片段保存失败的原因，界面据此给具体提示。 */
-enum class FragmentError { INVALID_NAME, DUPLICATE, IO }
+enum class FragmentError { INVALID_NAME, DUPLICATE, IO, CONFLICT }
 
 /** 正在编辑的对象：[fragment] 为 null 表示主规则文件，否则是 `rules.d` 下的片段；[isNew] 只对片段有意义。 */
 data class RuleEditTarget(
@@ -42,13 +46,14 @@ data class RulesUiState(
     val builtin: List<RuleRepository.RuleEntry> = emptyList(),
     val hasWorkspace: Boolean = false,
     val loading: Boolean = true,
-    val savingScope: RuleScope? = null,
-    val savedScope: RuleScope? = null,
-    val failedScope: RuleScope? = null,
+    val openFailed: Boolean = false,
+    val largeFragment: Long? = null,
+    val builtinFailed: Boolean = false,
     val editing: RuleEditTarget? = null,
     val editingContent: String = "",
     val editingName: String = "",
     val saving: Boolean = false,
+    val closing: Boolean = false,
     val fragmentError: FragmentError? = null
 )
 
@@ -62,215 +67,250 @@ class RulesViewModel @Inject constructor(
     private val _state = MutableStateFlow(RulesUiState())
     val state: StateFlow<RulesUiState> = _state.asStateFlow()
 
+    private var revision = 0L
+    private var base: RuleFileRepository.EditBase? = null
+    private var debounce: Job? = null
+    private var deleting = false
+    private var detachedFailure: ((FragmentError) -> Unit)? = null
+
     init {
         refresh()
     }
 
     fun refresh() {
+        if (state.value.editing != null) return
+        val request = ++revision
         viewModelScope.launch {
-            val projectRoot = workspaceRepository.currentPath()
+            val root = workspaceRepository.currentPath()
             val loaded = withContext(Dispatchers.IO) {
                 RulesUiState(
-                    global = runCatching { rules.readGlobal() }.getOrNull(),
-                    project = runCatching { rules.readProject(projectRoot) }.getOrNull(),
-                    builtin = ruleRepository.listAllRules(),
-                    hasWorkspace = projectRoot.isNotBlank(),
+                    global = runCatching { rules.readGlobal(forEditor = true) }.getOrNull(),
+                    project = runCatching { rules.readProject(root, forEditor = true) }.getOrNull(),
+                    builtin = ruleRepository.listAllRules(forEditor = true),
+                    hasWorkspace = root.isNotBlank(),
                     loading = false
                 )
             }
-            _state.update { current ->
-                loaded.copy(
-                    savingScope = current.savingScope,
-                    savedScope = current.savedScope,
-                    failedScope = current.failedScope,
-                    editing = current.editing,
-                    editingContent = current.editingContent,
-                    editingName = current.editingName
-                )
-            }
+            if (request == revision) _state.value = loaded.copy(builtinFailed = state.value.builtinFailed)
         }
     }
 
     /** 打开主规则编辑页（与记忆条目一样，点列表项进详情）。 */
     fun openRule(scope: RuleScope) {
         val document = documentOf(scope) ?: return
-        _state.update {
-            it.copy(
-                editing = RuleEditTarget(scope),
-                editingContent = document.content,
-                editingName = "",
-                fragmentError = null
-            )
-        }
+        if (document.tooLargeBytes != null || state.value.editing != null) return
+        val dir = File(document.path).parentFile ?: return
+        val name = document.fileName.takeIf { document.exists }
+        openEditor(RuleEditTarget(scope), dir, name)
     }
 
     /** 按需规则的单条开关：关掉后不再进提示词清单，`loadRule` 也取不到正文。 */
     fun setBuiltinEnabled(name: String, enabled: Boolean) {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { ruleRepository.setEnabled(name, enabled) }
+            val ok = withContext(Dispatchers.IO) { ruleRepository.setEnabled(name, enabled) }
+            _state.update { it.copy(builtinFailed = !ok) }
             refresh()
         }
     }
 
     /** 按需规则的正文修改：写成 `~/.aharou/rules/<名称>.md` 覆盖内置版本。 */
-    fun saveBuiltinOverride(name: String, content: String) {
+    fun saveBuiltinOverride(name: String, content: String, done: (Boolean) -> Unit) {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { ruleRepository.saveOverride(name, content) }
-            refresh()
-        }
-    }
-
-    /** 新建一条用户自己的按需规则；名字不合法时不写盘，由界面提示重输。 */
-    fun createBuiltinRule(name: String, content: String) {
-        viewModelScope.launch {
-            val ok = withContext(Dispatchers.IO) { ruleRepository.createRule(name, content) }
+            val ok = withContext(Dispatchers.IO) { ruleRepository.saveOverride(name, content) }
+            done(ok)
             if (ok) refresh()
         }
     }
 
-    /** 删除用户侧的规则文件：用户新增的整体消失，覆盖内置的恢复内置版本。 */
-    fun deleteBuiltinRule(name: String) {
+    /** 新建一条用户自己的按需规则；名字不合法时不写盘，由界面提示重输。 */
+    fun builtinNameError(name: String): FragmentError? = when {
+        !ruleRepository.isValidName(name) -> FragmentError.INVALID_NAME
+        state.value.builtin.any { it.name.equals(name, ignoreCase = true) } -> FragmentError.DUPLICATE
+        else -> null
+    }
+
+    fun createBuiltinRule(name: String, done: (FragmentError?) -> Unit) {
+        builtinNameError(name)?.let { done(it); return }
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { ruleRepository.deleteUserRule(name) }
+            val error = withContext(Dispatchers.IO) {
+                when {
+                    ruleRepository.createRule(name, "") -> null
+                    ruleRepository.listAllRules(forEditor = true).any { it.name.equals(name, true) } -> FragmentError.DUPLICATE
+                    else -> FragmentError.IO
+                }
+            }
+            done(error)
             refresh()
+        }
+    }
+
+    /** 删除用户侧的规则文件：用户新增的整体消失，覆盖内置的恢复内置版本。 */
+    fun deleteBuiltinRule(name: String, done: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) { ruleRepository.deleteUserRule(name) }
+            done(ok)
+            if (ok) refresh()
         }
     }
 
     fun openFragment(scope: RuleScope, name: String) {
+        if (state.value.editing != null) return
+        openEditor(RuleEditTarget(scope, name), dirOf(scope) ?: return, name)
+    }
+
+    private fun openEditor(target: RuleEditTarget, dir: File, name: String?) {
+        if (state.value.loading) return
+        val request = ++revision
         viewModelScope.launch {
-            val dir = dirOf(scope)
-            val content = dir?.let { withContext(Dispatchers.IO) { rules.readFragment(it, name) } }
-            if (dir == null || content == null) return@launch
-            _state.update {
-                it.copy(
-                    editing = RuleEditTarget(scope, fragment = name),
-                    editingContent = content,
-                    editingName = name,
-                    fragmentError = null
-                )
+            val read = withContext(Dispatchers.IO) {
+                runCatching { rules.editBase(dir, target.fragment == null, name) }
             }
+            if (request != revision) return@launch
+            val original = read.getOrElse { error ->
+                _state.update { it.copy(openFailed = true, largeFragment = (error as? RuleFiles.TooLarge)?.size) }
+                return@launch
+            }
+            begin(target, original)
         }
     }
 
     fun startNewFragment(scope: RuleScope) {
+        val dir = dirOf(scope) ?: return
+        begin(RuleEditTarget(scope, isNew = true), RuleFileRepository.EditBase(dir, false, null, null, null))
+    }
+
+    private fun begin(target: RuleEditTarget, original: RuleFileRepository.EditBase) {
+        if (state.value.editing != null || state.value.loading) return
+        revision++
+        detachedFailure = null
+        base = original
         _state.update {
-            it.copy(
-                editing = RuleEditTarget(scope, fragment = null, isNew = true),
-                editingContent = "",
-                editingName = "",
-                fragmentError = null
-            )
+            it.copy(editing = target, editingName = target.fragment.orEmpty(), editingContent = original.content.orEmpty(),
+                fragmentError = null, openFailed = false, largeFragment = null)
         }
     }
 
-    fun closeEdit() {
-        _state.update { it.copy(editing = null, editingContent = "", editingName = "", fragmentError = null) }
-    }
-
-    /** 保存当前编辑：主规则直接覆盖写回，片段走文件名校验后再写。 */
-    fun saveEditing(name: String, content: String) {
-        val target = _state.value.editing ?: return
-        if (target.isNew || target.fragment != null) {
-            saveFragment(target, name, content)
-        } else {
-            saveRuleFile(target.scope, content)
+    fun updateDraft(name: String? = null, content: String? = null) {
+        val current = state.value
+        if (current.editing == null || current.closing) return
+        _state.value = current.copy(editingName = name ?: current.editingName,
+            editingContent = content ?: current.editingContent, fragmentError = null)
+        debounce?.cancel()
+        debounce = viewModelScope.launch {
+            delay(600L)
+            flush()
         }
     }
 
-    fun deleteEditing() {
-        val target = _state.value.editing ?: return
-        val dir = dirOf(target.scope) ?: return
-        val fragment = target.fragment
-        viewModelScope.launch {
-            val deleted = withContext(Dispatchers.IO) {
-                runCatching {
-                    if (fragment != null) rules.deleteFragment(dir, fragment) else rules.deleteRuleFile(dir)
-                }.getOrDefault(false)
-            }
-            if (!deleted) {
-                _state.update { it.copy(failedScope = target.scope) }
-                return@launch
-            }
-            _state.update { it.copy(editing = null, editingContent = "", editingName = "") }
-            refresh()
+    fun closeEdit() = finish(delete = false)
+
+    fun onEditorAttached() {
+        detachedFailure = null
+    }
+
+    fun onEditorDetached(onFailure: (FragmentError) -> Unit) {
+        if (base == null) return
+        detachedFailure = onFailure
+        closeEdit()
+    }
+
+    override fun onCleared() {
+        closeEdit()
+        super.onCleared()
+    }
+
+    fun deleteEditing() = finish(delete = true)
+
+    private fun finish(delete: Boolean) {
+        if (base == null || state.value.closing || (delete && base?.name == null)) return
+        debounce?.cancel()
+        deleting = delete
+        _state.update { it.copy(closing = true) }
+        flush()
+    }
+
+    fun discardDraft() {
+        if (!state.value.saving && state.value.fragmentError != null) {
+            deleting = true
+            leave()
         }
     }
 
-    /** 保存提示只显示一瞬间，由界面在这之后调本方法清掉。 */
-    fun clearSaveResult() {
-        _state.update { it.copy(savedScope = null, failedScope = null) }
+    private fun leave() {
+        debounce?.cancel()
+        base = null
+        deleting = false
+        detachedFailure = null
+        _state.update { it.copy(editing = null, editingContent = "", editingName = "", fragmentError = null,
+            saving = false, closing = false, loading = true) }
+        refresh()
     }
 
-    private fun saveRuleFile(scope: RuleScope, content: String) {
-        _state.update { it.copy(saving = true, savedScope = null, failedScope = null) }
-        viewModelScope.launch {
-            val projectRoot = workspaceRepository.currentPath()
-            if (scope == RuleScope.PROJECT && projectRoot.isBlank()) {
-                _state.update { it.copy(saving = false, failedScope = scope) }
-                return@launch
+    private fun fail(error: FragmentError) {
+        deleting = false
+        _state.update { it.copy(saving = false, closing = false, fragmentError = error) }
+        detachedFailure?.invoke(error)
+        detachedFailure = null
+    }
+
+    // 同一编辑会话只允许一个写入在途；返回和删除等待它结束，再按新基线处理最后一次输入。
+    private fun flush() {
+        val original = base ?: return
+        val draft = state.value
+        val target = draft.editing ?: return
+        if (draft.saving) return
+        val delete = deleting
+        val raw = draft.editingName
+        val name = if (raw.endsWith(".md")) raw else "$raw.md"
+        if (!delete) {
+            val unchangedName = original.main || name == original.name || (original.name == null && raw.isEmpty())
+            if (unchangedName && draft.editingContent == original.content.orEmpty()) {
+                if (draft.closing) leave()
+                return
             }
+            if (!original.main && name != original.name && !rules.isValidFragmentName(name)) {
+                fail(FragmentError.INVALID_NAME)
+                return
+            }
+        }
+        _state.update { it.copy(saving = true, fragmentError = null) }
+        // 离页时 viewModelScope 可能已经取消，在途写入和最后一次补存必须共用同一条串行链。
+        CoroutineScope(Dispatchers.Main.immediate).launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    if (scope == RuleScope.GLOBAL) {
-                        rules.saveGlobal(content)
-                    } else {
-                        rules.saveProject(projectRoot, content)
+                    rules.commitEdit(original, name, draft.editingContent, delete) {
+                        if (target.scope == RuleScope.PROJECT &&
+                            File(workspaceRepository.currentPath()).canonicalFile != original.dir.canonicalFile
+                        ) throw RuleFileRepository.Conflict()
                     }
                 }
             }
-            _state.update { current ->
-                val document = result.getOrNull()
-                val updated = if (scope == RuleScope.GLOBAL) {
-                    current.copy(global = document ?: current.global)
-                } else {
-                    current.copy(project = document ?: current.project)
+            if (base !== original) return@launch
+            val saved = result.getOrElse { error ->
+                val reason = when (error) {
+                    is RuleFileRepository.Conflict -> FragmentError.CONFLICT
+                    is java.nio.file.FileAlreadyExistsException -> FragmentError.DUPLICATE
+                    else -> FragmentError.IO
                 }
-                // 自动保存：成功后留在编辑页继续写，不把人踢回列表
-                updated.copy(
-                    saving = false,
-                    savedScope = scope.takeIf { document != null },
-                    failedScope = scope.takeIf { document == null }
-                )
+                val current = state.value
+                if (!delete && (deleting || current.editingName != raw || current.editingContent != draft.editingContent)) {
+                    _state.update { it.copy(saving = false) }
+                    flush()
+                } else {
+                    fail(reason)
+                }
+                return@launch
             }
-        }
-    }
-
-    private fun saveFragment(target: RuleEditTarget, name: String, content: String) {
-        val normalized = name.trim().let { if (it.endsWith(".md")) it else "$it.md" }
-        if (!rules.isValidFragmentName(normalized)) {
-            _state.update { it.copy(fragmentError = FragmentError.INVALID_NAME) }
-            return
-        }
-        val existing = documentOf(target.scope)?.fragments.orEmpty()
-        if (normalized != target.fragment && existing.contains(normalized)) {
-            _state.update { it.copy(fragmentError = FragmentError.DUPLICATE) }
-            return
-        }
-        val dir = dirOf(target.scope)
-        if (dir == null) {
-            _state.update { it.copy(fragmentError = FragmentError.IO) }
-            return
-        }
-        _state.update { it.copy(saving = true, fragmentError = null) }
-        viewModelScope.launch {
-            val saved = withContext(Dispatchers.IO) {
-                runCatching {
-                    rules.saveFragment(dir, normalized, content, previousName = target.fragment)
-                }.isSuccess
+            if (delete) {
+                leave()
+                return@launch
             }
-            _state.update {
-                if (it.editing != target) return@update it.copy(saving = false)
-                it.copy(
-                    saving = false,
-                    savedScope = if (saved) target.scope else null,
-                    failedScope = if (saved) null else target.scope,
-                    fragmentError = if (saved) null else FragmentError.IO,
-                    editing = if (saved) it.editing?.copy(fragment = normalized, isNew = false) else it.editing,
-                    editingName = if (saved) normalized else it.editingName,
-                    editingContent = if (saved && normalized != target.fragment) content else it.editingContent
-                )
+            base = saved
+            _state.update { current ->
+                current.copy(saving = false, editing = if (original.main) target else target.copy(fragment = name, isNew = false))
             }
-            if (saved) refresh()
+            val latest = state.value
+            if (latest.closing || latest.editingContent != draft.editingContent || latest.editingName != raw) flush()
         }
     }
 
@@ -279,8 +319,5 @@ class RulesViewModel @Inject constructor(
         RuleScope.PROJECT -> _state.value.project
     }
 
-    private fun dirOf(scope: RuleScope): File? = when (scope) {
-        RuleScope.GLOBAL -> rules.globalDir()
-        RuleScope.PROJECT -> rules.projectDir(workspaceRepository.currentPath())
-    }
+    private fun dirOf(scope: RuleScope): File? = documentOf(scope)?.let { File(it.path).parentFile }
 }

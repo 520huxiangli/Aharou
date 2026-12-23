@@ -6,6 +6,7 @@ import com.aharou.feature.agent.domain.memory.MemorySyncManager
 import com.aharou.feature.agent.domain.memory.MemorySyncOutcome
 import com.aharou.feature.agent.domain.memory.MemorySyncScheduler
 import com.aharou.feature.agent.domain.memory.MemorySyncSettings
+import com.aharou.feature.agent.domain.memory.memorySyncUsername
 import com.aharou.feature.credentials.data.repository.FileCredentialRepository
 import com.aharou.feature.credentials.domain.model.GitCredential
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -119,7 +120,7 @@ class MemorySyncViewModel @Inject constructor(
             _outcome.value = MemorySyncOutcome(false, "请先填写有效的记忆仓库地址（https://…），再保存访问令牌")
             return false
         }
-        val username = defaultUsernameForHost(host)
+        val username = memorySyncUsername(host)
         viewModelScope.launch {
             val existing = runCatching { credentials.findForHost(host) }.getOrNull()
             if (token.isBlank()) {
@@ -148,12 +149,4 @@ class MemorySyncViewModel @Inject constructor(
     private fun repoHost(): String? = runCatching {
         java.net.URI(settings.repoUrl.trim()).host?.lowercase()?.takeIf { it.isNotBlank() }
     }.getOrNull()
-
-    /** 按主流 Git 托管平台推导令牌登录的默认用户名，避免非 cnb 仓库认证失败。 */
-    private fun defaultUsernameForHost(host: String): String = when {
-        host == "cnb.cool" || host.endsWith(".cnb.cool") -> "cnb"
-        host == "github.com" || host.endsWith(".github.com") -> "x-access-token"
-        host.contains("gitlab") -> "oauth2"
-        else -> "git"
-    }
 }

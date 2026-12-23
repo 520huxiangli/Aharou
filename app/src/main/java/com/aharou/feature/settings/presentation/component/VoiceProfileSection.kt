@@ -1,7 +1,8 @@
 package com.aharou.feature.settings.presentation.component
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
+import android.widget.Toast
+import androidx.compose.ui.platform.LocalContext
+import com.aharou.core.ui.rememberSafeDocumentPicker
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -171,9 +172,11 @@ private fun VoiceProfileSheet(
     val modelStatus by viewModel.modelStatus.collectAsStateWithLifecycle()
     val modelState by viewModel.modelState.collectAsStateWithLifecycle()
     // 不限定 audio/*：wav、m4a、mp3、微信语音的 amr 各家 MIME 不一致，实在找不到文件更痛苦。
-    val importLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri -> if (uri != null) viewModel.importAudio(uri) }
+    val context = LocalContext.current
+    val pickAudio = rememberSafeDocumentPicker(
+        mimeTypes = arrayOf("*/*"),
+        onUnavailable = { Toast.makeText(context, R.string.document_picker_unavailable, Toast.LENGTH_LONG).show() }
+    ) { viewModel.importAudio(it) }
 
     var draftName by remember { mutableStateOf("") }
     var draftText by remember { mutableStateOf("") }
@@ -318,7 +321,7 @@ private fun VoiceProfileSheet(
                         primary = stringResource(R.string.voice_profile_record),
                         onPrimary = viewModel::startRecording,
                         secondary = stringResource(R.string.voice_profile_import),
-                        onSecondary = { importLauncher.launch(arrayOf("*/*")) },
+                        onSecondary = pickAudio,
                     )
                 }
             }

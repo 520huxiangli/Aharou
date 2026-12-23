@@ -197,10 +197,15 @@ internal fun formatModeReminder(
     planFile: String,
     autoFile: String,
     leadingComment: Regex,
-): String? = when (mode) {
-    AgentMode.PLAN -> promptProvider.resolvePrompt(planFile).replace(leadingComment, "").trim().let { "【模式提醒】$it" }
-    AgentMode.AUTO -> promptProvider.resolvePrompt(autoFile).replace(leadingComment, "").trim().let { "【模式提醒】$it" }
-    AgentMode.BUILD -> null
+    projectRoot: String? = null,
+): String? {
+    val file = when (mode) {
+        AgentMode.PLAN -> planFile
+        AgentMode.AUTO -> autoFile
+        AgentMode.BUILD -> return null
+    }
+    return promptProvider.resolvePrompt(file, projectRoot).replace(leadingComment, "").trim()
+        .takeIf { it.isNotEmpty() }?.let { "【模式提醒】$it" }
 }
 
 internal fun formatModeSwitchNotice(
@@ -209,8 +214,10 @@ internal fun formatModeSwitchNotice(
     planFile: String,
     leadingComment: Regex,
     external: Boolean = false,
+    projectRoot: String? = null,
 ): String = when (mode) {
-    AgentMode.PLAN -> "\n\n" + promptProvider.resolvePrompt(planFile).replace(leadingComment, "").trim()
+    AgentMode.PLAN -> promptProvider.resolvePrompt(planFile, projectRoot).replace(leadingComment, "").trim()
+        .takeIf { it.isNotEmpty() }?.let { "\n\n$it" }.orEmpty()
     AgentMode.BUILD -> if (external) {
         "\n\n【模式切换】用户已将模式切换为 BUILD（构建）模式，可以正常执行写操作。"
     } else {

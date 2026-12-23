@@ -52,6 +52,19 @@ object SubAgentResultInspector {
         /** 是否因 claim 验收项核验不上而降级。 */
         val downgraded: Boolean get() = report?.downgraded == true
 
+        fun withRuntime(blocker: SubAgentVerdict?): Result {
+            if (blocker == null || (blocker.termination == SubAgentTermination.UNVERIFIED && !verdict.accepted)) return this
+            if (blocker.termination == SubAgentTermination.RUNNING) {
+                return copy(verdict = blocker, report = null, conclusion = "", changedFiles = emptyList())
+            }
+            val effective = if (blocker.termination == SubAgentTermination.RUN_FAILED) "failed" else "partial"
+            val adjusted = report?.let {
+                if (it.effectiveStatus == "failed" || it.effectiveStatus == effective) it
+                else it.copy(effectiveStatus = effective, downgraded = true)
+            }
+            return copy(verdict = blocker, report = adjusted)
+        }
+
         /** 收尾事件 detail 用的概要：终态、原因、claim 裁定、token 用量，外加结论摘要与改动文件。 */
         fun renderDetail(): String = buildString {
             append("终止状态：").append(verdict.termination.name)
@@ -76,23 +89,24 @@ object SubAgentResultInspector {
      * @param messages 子会话消息（[AgentMessageEntity] 列表），由调用方按会话读取后传入。
      */
     suspend fun inspect(sessionId: String, messages: List<AgentMessageEntity>): Result {
-        // 最后一条有正文的助手回复才是结论；跳过 reasoning-only 的中间消息。
-        val lastAssistant = messages.lastOrNull {
-            it.role == MessageRole.ASSISTANT.name && it.content.isNotBlank()
-        }
-        val conclusion = lastAssistant?.let { SubAgentClaimVerifier.stripClaimBlock(it.content) }.orEmpty()
-        // 证据只扫一遍：claim 核验与通知里的「改动文件」共用同一份，避免两套口径。
-        val evidence = collectEvidence(messages)
-        val report = lastAssistant?.let { msg ->
-            SubAgentClaimVerifier.parse(msg.content)?.let { claim ->
-                SubAgentClaimVerifier.verify(claim, evidence)
-            }
-        }
-        val verdict = SubAgentConclusionJudge.judge(
+        // 重新派发后，前一轮的回复和写入不能证明本轮已交付；用量仍按整段会话累计。
+        val turn = messages.drop(messages.indexOfLast { it.role == MessageRole.USER.name } + 1)
+        val lastAssistant = turn.lastOrNull { it.role == MessageRole.ASSISTANT.name || it.role == MessageRole.TOOL.name }
+            ?.takeIf { it.role == MessageRole.ASSISTANT.name && it.content.isNotBlank() &&
+                (it.toolCallsJson.isNullOrBlank() || it.toolCallsJson?.trim() == "[]") }
+        val text = lastAssistant?.content.orEmpty()
+        val claim = runCatching { SubAgentClaimVerifier.parse(text) }.getOrNull()
+        val conclusion = if (claim == null) text else SubAgentClaimVerifier.stripClaimBlock(text)
+        val evidence = collectEvidence(turn)
+        val report = claim?.let { SubAgentClaimVerifier.verify(it, evidence) }
+        val judged = SubAgentConclusionJudge.judge(
             conclusion = conclusion,
-            evidence = collectConclusionEvidence(messages),
+            evidence = collectConclusionEvidence(turn),
             claimDowngraded = report?.downgraded == true,
         )
+        val verdict = if (judged.accepted && report != null && report.effectiveStatus != "complete") {
+            SubAgentVerdict(SubAgentTermination.INCOMPLETE_SELF_REPORTED, false, "交付声明为 ${report.effectiveStatus}")
+        } else judged
         if (!verdict.accepted) {
             FileLogger.w(
                 TAG,
@@ -102,7 +116,9 @@ object SubAgentResultInspector {
         val assistantRows = messages.filter { it.role == MessageRole.ASSISTANT.name }
         return Result(
             conclusion = conclusion,
-            report = report,
+            report = if (!verdict.accepted && report?.effectiveStatus == "complete") {
+                report.copy(effectiveStatus = "partial", downgraded = true)
+            } else report,
             verdict = verdict,
             inputTokens = assistantRows.sumOf { it.inputTokens },
             outputTokens = assistantRows.sumOf { it.outputTokens },
@@ -175,6 +191,7 @@ object SubAgentResultInspector {
                 if (target !in blocked) blocked += target
                 return@forEach
             }
+            if (!m.isError) blocked.remove(target)
             lastSucceeded[target] = !m.isError
         }
         return SubAgentEvidence(

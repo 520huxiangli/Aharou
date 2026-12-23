@@ -16,6 +16,7 @@ import com.aharou.feature.agent.domain.subagent.SubAgentEventType
 import com.aharou.feature.agent.domain.subagent.SubAgentProfileMatcher
 import com.aharou.feature.agent.domain.subagent.SubAgentResultInspector
 import com.aharou.feature.agent.domain.subagent.SubAgentRunLifecycle
+import com.aharou.feature.agent.domain.subagent.SubAgentTermination
 import com.aharou.feature.agent.domain.subagent.SubAgentWriteLease
 import com.aharou.feature.agent.domain.subagent.WriteLease
 import com.aharou.feature.agent.domain.tool.AbstractContextualTool
@@ -24,7 +25,6 @@ import com.aharou.feature.agent.domain.tool.ToolCapability
 import com.aharou.feature.agent.domain.tool.ToolParameter
 import com.aharou.feature.agent.domain.tool.ToolPermissionPolicy
 import com.aharou.feature.agent.domain.tool.ToolResult
-import com.aharou.feature.agent.presentation.MessageRole
 import com.aharou.feature.settings.domain.repository.AIProviderRepository
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
@@ -307,9 +307,10 @@ class TaskTool @Inject constructor(
                 outputs[taskId] = readSubagentOutput(subId, context)
                 val verdict = when {
                     event == null -> if (subId in eventBus.activeSubSessionIds.value) "仍在运行（等待超时）"
-                        else "完成（未捕获结束事件，结论见 read 输出）"
+                        else "未确认交付（未捕获结束事件）"
                     event.type == SubAgentEventType.FAILED -> "失败"
-                    event.accepted == false -> "完成但未通过交付判定"
+                    event.type != SubAgentEventType.COMPLETED -> "已停止"
+                    event.accepted != true -> "已结束但未确认交付"
                     else -> "完成"
                 }
                 report += "- $taskId：$verdict（子会话 $subId）"
@@ -638,24 +639,22 @@ class TaskTool @Inject constructor(
             return ToolResult.Error("只能读取当前会话派生的子代理", "NOT_YOUR_SUBAGENT")
         }
 
+        val before = subAgentRunLifecycle.deliveryBlocker(subSessionId)
         val messages = messagePersistenceUseCase.getMessagesOnce(subSessionId)
-        // 取最后一条有内容的助手回复（跳过 reasoning-only 的中间消息）
-        val lastAssistant = messages.lastOrNull {
-            it.role == MessageRole.ASSISTANT.name && it.content.isNotBlank()
-        }
-        val fallback = messages.lastOrNull { it.role == MessageRole.USER.name }
-        val content = when {
-            lastAssistant != null -> lastAssistant.content
-            fallback != null -> "（子代理尚未回复）请求内容：${fallback.content.take(500)}"
-            else -> "（子代理会话为空）"
-        }
         val last = runCatching { messages.lastOrNull()?.timestamp ?: 0L }.getOrDefault(0L)
 
         // 判定与收尾通知共用同一份检查（见 SubAgentResultInspector），避免两条路径各写一套而分叉。
-        val inspection = SubAgentResultInspector.inspect(subSessionId, messages)
+        val inspected = SubAgentResultInspector.inspect(subSessionId, messages)
+        val blocker = subAgentRunLifecycle.deliveryBlocker(subSessionId) ?: before
+        val inspection = inspected.withRuntime(blocker)
         val report = inspection.report
         val verdict = inspection.verdict
-        val outputText = if (lastAssistant != null) inspection.conclusion.ifBlank { lastAssistant.content } else content
+        val outputText = if (verdict.accepted) inspection.conclusion else buildString {
+            append("[未交付：${verdict.termination.name}] ${verdict.reason}")
+            if (verdict.termination != SubAgentTermination.RUNNING && inspection.conclusion.isNotBlank()) {
+                append("\n以下仅供复核，不代表交付：\n").append(inspection.conclusion)
+            }
+        }
 
         return ToolResult.Success(
             buildJsonObject {
@@ -664,6 +663,8 @@ class TaskTool @Inject constructor(
                 put("updatedAt", last)
                 put("lastOutput", outputText)
                 put("termination", verdict.termination.name)
+                put("accepted", verdict.accepted)
+                put("changedFiles", buildJsonArray { inspection.changedFiles.forEach { add(JsonPrimitive(it)) } })
                 if (verdict.reason.isNotBlank()) put("terminationReason", verdict.reason)
                 put(
                     "tokenUsage",
@@ -679,7 +680,7 @@ class TaskTool @Inject constructor(
                     if (r.downgraded) {
                         put(
                             "notice",
-                            "子代理自报 ${r.declaredStatus}，但有验收项核验不上，按 ${r.effectiveStatus} 处理。"
+                            "子代理自报 ${r.declaredStatus}，按 ${r.effectiveStatus} 处理：${verdict.reason}"
                         )
                     }
                     put(
@@ -749,6 +750,18 @@ class TaskTool @Inject constructor(
         )
     }
 
+    private fun executionState(id: String, active: Set<String>): String {
+        if (id in active) return "running"
+        val event = eventBus.terminalEvent(id)
+        return when {
+            event?.type == SubAgentEventType.FAILED -> "failed"
+            event?.type == SubAgentEventType.STOPPED -> "stopped"
+            event?.accepted == false -> "unverified"
+            event?.type == SubAgentEventType.COMPLETED -> "completed"
+            else -> "ended"
+        }
+    }
+
     /** 列出当前会话的全部子代理。 */
     private suspend fun listSubagents(context: AgentContext): ToolResult {        val parentSessionId = context.sessionId ?: return ToolResult.Error("缺少会话上下文", "NO_SESSION")
         val subs = chatSessionDao.getSubSessionsByParentOnce(parentSessionId)
@@ -759,7 +772,7 @@ class TaskTool @Inject constructor(
                 addJsonObject {
                     put("id", entity.id)
                     put("title", entity.title)
-                    put("state", if (entity.id in activeIds) "running" else "completed")
+                    put("state", executionState(entity.id, activeIds))
                     put("createdAt", entity.createdAt)
                     put("updatedAt", entity.updatedAt)
                 }
@@ -807,7 +820,7 @@ class TaskTool @Inject constructor(
             lines += "当前队友："
             siblings.take(TEAM_ROSTER_LIMIT).forEach { s ->
                 val role = s.subagentType?.takeIf { it.isNotBlank() }?.let { "$it，" }.orEmpty()
-                lines += "- $role${s.title}（${if (s.id in activeIds) "运行中" else "已完成"}，id=${s.id}）"
+                lines += "- $role${s.title}（${if (s.id in activeIds) "运行中" else "已结束"}，id=${s.id}）"
             }
         }
         lines += SubAgentCommGate.briefingLine(eventBus.communicationEnabled())
@@ -826,7 +839,7 @@ class TaskTool @Inject constructor(
                     put("id", entity.id)
                     put("title", entity.title)
                     put("role", entity.subagentType ?: "")
-                    put("state", if (entity.id in activeIds) "running" else "completed")
+                    put("state", executionState(entity.id, activeIds))
                 }
             }
         return ToolResult.Success(

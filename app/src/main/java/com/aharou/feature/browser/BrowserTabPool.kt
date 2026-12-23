@@ -29,6 +29,8 @@ import java.util.concurrent.ConcurrentHashMap
  * Manages up to 3 browser tabs for the agent, mirroring iOS BrowserTabPool.
  * All tabs share the same cookie store by default on Android.
  */
+internal fun downloadWorkspaceForCallback(captured: File?, current: () -> File): File = captured ?: current()
+
 class BrowserTabPool(
     private val context: Context,
     private val fallbackWorkspaceProvider: (() -> String?)? = null,
@@ -260,12 +262,16 @@ class BrowserTabPool(
     // -- Session --
 
     suspend fun setSession(sessionId: String): Unit = sessionSwitch.withLock {
-        if (this.sessionId != sessionId) loadSavedState(sessionId)
+        if (this.sessionId != sessionId) {
+            saveState()
+            loadSavedState(sessionId)
+        }
     }
 
     internal suspend fun bindAgentContext(sessionId: String?, workspaceRoot: String?): Unit = sessionSwitch.withLock {
         BrowserWorkspaceFiles.bindSessionWorkspace(sessionId, workspaceRoot)
         if (!sessionId.isNullOrBlank() && this.sessionId != sessionId) {
+            saveState()
             loadSavedState(sessionId)
         } else if (!workspaceRoot.isNullOrBlank()) {
             activeWorkspaceRoot = workspaceRoot
@@ -436,7 +442,7 @@ class BrowserTabPool(
                     }
                 }
                 conn.disconnect()
-                finishDownload(id, dest)
+                finishDownload(id, dest, dir)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 // User cancel is not a failure notice-worthy event: delete the
                 // partial file, settle as cancelled, keep the chat quiet.
@@ -454,8 +460,8 @@ class BrowserTabPool(
     }
 
     /** Persist decoded blob: bytes (from the JS bridge) into the workspace. */
-    internal fun saveBlobDownload(data: ByteArray, filename: String, mimeType: String?) {
-        val dir = resolveEffectiveWorkspaceDir()
+    internal fun saveBlobDownload(data: ByteArray, filename: String, mimeType: String?, capturedWorkspaceDir: File?) {
+        val dir = downloadWorkspaceForCallback(capturedWorkspaceDir) { resolveEffectiveWorkspaceDir() }
         var name = filename
         if ((name.endsWith(".bin") || !name.contains('.')) && mimeType != null) {
             android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)?.let { ext ->
@@ -467,7 +473,7 @@ class BrowserTabPool(
         val job = downloadScope.launch {
             try {
                 dest.writeBytes(data)
-                finishDownload(id, dest)
+                finishDownload(id, dest, dir)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 runCatching { dest.delete() }
                 settleDownload(id, DownloadState.FAILED, reason = "Cancelled")
@@ -481,11 +487,11 @@ class BrowserTabPool(
         downloadJobs[id] = job
     }
 
-    private fun finishDownload(id: Long, dest: File) {
+    private fun finishDownload(id: Long, dest: File, workspaceDir: File) {
         val size = dest.length()
         settleDownload(id, DownloadState.COMPLETED, bytes = size)
         val sizeText = android.text.format.Formatter.formatShortFileSize(context, size)
-        val agentPath = BrowserWorkspaceFiles.formatAgentReadablePath(dest, resolveEffectiveWorkspaceDir())
+        val agentPath = BrowserWorkspaceFiles.formatAgentReadablePath(dest, workspaceDir)
         Log.i(TAG, "download finished: ${dest.name} ($sizeText) → ${dest.absolutePath}")
         pendingDownloadReports.add("[Download Completed] ${dest.name} ($sizeText) saved to $agentPath")
         onDownloadEvent?.invoke("Downloaded ${middleTruncated(dest.name)} ($sizeText) → $agentPath")
@@ -504,7 +510,7 @@ class BrowserTabPool(
     /** Route a manager's download callbacks into this pool's workspace saver. */
     private fun wireDownloadHandlers(manager: BrowserUseManager) {
         manager.onDownloadStart = { url, ua, cd, mime, len -> startUrlDownload(url, ua, cd, mime, len) }
-        manager.onBlobDownloadData = { data, name, mime -> saveBlobDownload(data, name, mime) }
+        manager.onBlobDownloadData = { data, name, mime, workspaceDir -> saveBlobDownload(data, name, mime, workspaceDir) }
     }
 
     // -- Agent Execution --
@@ -1227,24 +1233,30 @@ class BrowserTabPool(
         // 读盘期间保留原会话，防止并发的保存把旧标签写到新会话。
         val state = stateWriter.load(sid)
         withContext(Dispatchers.Main.immediate) {
-            val hadViewport = _sessionViewportWidth.value > 0 && _sessionViewportHeight.value > 0
             val w = state?.sessionViewportWidth ?: 0
             val h = state?.sessionViewportHeight ?: 0
             val hasViewport = w > 0 && h > 0
+            _tabs.value.forEach(::destroyTab)
+            _tabs.value = emptyList()
             synchronized(snapshotLock) {
                 savedURLs.clear()
-                if (state != null) {
-                    savedURLs.putAll(state.tabURLs)
-                    _selectedTabId.value = state.selectedTabId
-                }
                 _sessionViewportWidth.value = if (hasViewport) w else 0
                 _sessionViewportHeight.value = if (hasViewport) h else 0
                 activeWorkspaceRoot = BrowserWorkspaceFiles.workspaceForSession(sid)
                 sessionId = sid
             }
-            if ((hadViewport || hasViewport) && _tabs.value.isNotEmpty()) {
-                evictionScope.launch { applyViewportToAllTabs() }
+            val restored = mutableListOf<Tab>()
+            state?.tabURLs?.toSortedMap()?.entries?.take(MAX_TABS)?.forEach { (id, url) ->
+                val webView = WebView(BrowserUiSession.webViewContext(context))
+                val tab = Tab(id = id, manager = buildTabManager(webView))
+                restored += tab
+                if (url == "about:blank" || url.isBlank()) tab.needsInitialBlankPage = true
+                else tab.manager.loadURL(url)
             }
+            _tabs.value = restored
+            nextTabId = (restored.maxOfOrNull { it.id } ?: -1) + 1
+            _selectedTabId.value = state?.selectedTabId?.takeIf { selected -> restored.any { it.id == selected } }
+                ?: restored.firstOrNull()?.id ?: 0
         }
     }
 

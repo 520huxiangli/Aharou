@@ -41,6 +41,7 @@ import com.aharou.feature.settings.presentation.component.SettingsGroup
 import com.aharou.feature.settings.presentation.component.SettingsGroupHeader
 import com.aharou.feature.settings.presentation.component.SettingsRow
 import com.aharou.feature.vault.VaultRepository
+import kotlinx.coroutines.launch
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.Plus
 
@@ -125,8 +126,7 @@ internal fun VaultSection(viewModel: VaultViewModel = hiltViewModel()) {
             existing = names,
             onDismiss = { showAdd = false },
             onSave = { name, value ->
-                viewModel.save(name, value)
-                showAdd = false
+                if (viewModel.save(name, value)) null else R.string.editor_save_failed
             }
         )
     }
@@ -206,22 +206,26 @@ private fun VaultRow(name: String) {
 private fun VaultEditDialog(
     existing: List<String>,
     onDismiss: () -> Unit,
-    onSave: (String, String) -> Unit
+    onSave: suspend (String, String) -> Int?
 ) {
     var name by remember { mutableStateOf("") }
     var value by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
 
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var saving by remember { mutableStateOf(false) }
     val errEmpty = stringResource(R.string.vault_error_empty)
     val errFormat = stringResource(R.string.vault_error_format)
     val errDuplicate = stringResource(R.string.vault_error_duplicate)
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!saving) onDismiss() },
         title = { Text(stringResource(R.string.vault_add)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 AppTextField(
+                    enabled = !saving,
                     value = name,
                     onValueChange = { name = it; error = null },
                     label = stringResource(R.string.vault_name),
@@ -230,6 +234,7 @@ private fun VaultEditDialog(
                     colors = dialogTextFieldColors()
                 )
                 AppTextField(
+                    enabled = !saving,
                     value = value,
                     onValueChange = { value = it; error = null },
                     label = stringResource(R.string.vault_value),
@@ -247,7 +252,7 @@ private fun VaultEditDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = {
+            TextButton(enabled = !saving, onClick = {
                 val normalized = name.trim()
                 error = when {
                     normalized.isEmpty() || value.isEmpty() -> errEmpty
@@ -255,13 +260,20 @@ private fun VaultEditDialog(
                     normalized in existing -> errDuplicate
                     else -> null
                 }
-                if (error == null) onSave(normalized, value)
+                if (error == null && !saving) {
+                    saving = true
+                    scope.launch {
+                        val failure = onSave(normalized, value)
+                        saving = false
+                        if (failure == null) onDismiss() else error = context.getString(failure)
+                    }
+                }
             }) {
                 Text(stringResource(R.string.common_save))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) }
+            TextButton(enabled = !saving, onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) }
         }
     )
 }

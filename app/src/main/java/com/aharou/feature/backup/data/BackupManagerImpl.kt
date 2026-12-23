@@ -586,14 +586,12 @@ class BackupManagerImpl @Inject constructor(
         while (entry != null) {
             when (entry.name) {
                 FILE_LEGACY_SNAPSHOT -> {
-                    val plain = tar.readBytes()
-                    val snapshot = json.decodeFromString(BackupSnapshot.serializer(), String(plain, Charsets.UTF_8))
+                    val snapshot = json.readMetadata(tar, entry.size, BackupSnapshot.serializer())
                     checkVersion(snapshot.schemaVersion)
                     return restoreLegacy(snapshot, providerConflict)
                 }
                 FILE_METADATA -> {
-                    val plain = tar.readBytes()
-                    metadata = json.decodeFromString(BackupMetadata.serializer(), String(plain, Charsets.UTF_8))
+                    metadata = json.readMetadata(tar, entry.size, BackupMetadata.serializer())
                     checkVersion(metadata.schemaVersion)
                 }
                 FILE_SESSIONS -> {

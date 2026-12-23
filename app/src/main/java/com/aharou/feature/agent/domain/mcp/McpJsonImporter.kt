@@ -1,6 +1,7 @@
 package com.aharou.feature.agent.domain.mcp
 
 import com.aharou.core.util.FileLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -19,7 +20,8 @@ enum class McpImportError {
     EMPTY_SERVERS,
 
     /** 有 mcpServers，但没有一条能识别出 url/command 的条目。 */
-    INVALID_ENTRIES
+    INVALID_ENTRIES,
+    WRITE_FAILED
 }
 
 /** 只解析、不写盘的导入预览。 */
@@ -39,8 +41,11 @@ sealed interface McpImportOutcome {
     /** 导入完成：[names] 为已写入的 server，[skipped] 为因名称不合规跳过的 server。 */
     data class Imported(val names: List<String>, val skipped: List<String>) : McpImportOutcome
 
-    /** 解析/结构校验失败。 */
-    data class Failed(val reason: McpImportError) : McpImportOutcome
+    data class Failed(
+        val reason: McpImportError,
+        val imported: List<String> = emptyList(),
+        val failedName: String? = null
+    ) : McpImportOutcome
 }
 
 /**
@@ -89,7 +94,15 @@ class McpJsonImporter @Inject constructor(
         val imported = mutableListOf<String>()
         for (server in parsed) {
             if (!McpServerConfig.isValidName(server.name)) continue
-            upsert(server)
+            val saved = try {
+                upsert(server)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FileLogger.w(TAG, "MCP 导入写入异常：${e.javaClass.simpleName}")
+                false
+            }
+            if (!saved) return McpImportOutcome.Failed(McpImportError.WRITE_FAILED, imported, server.name)
             mcpManager.reloadServer(server.name)
             imported += server.name
         }
@@ -98,7 +111,7 @@ class McpJsonImporter @Inject constructor(
     }
 
     /** 按名合并进 server 所属作用域（新增默认全局），保留既有凭据与用户设置。 */
-    private suspend fun upsert(server: McpServerConfig) {
+    private suspend fun upsert(server: McpServerConfig): Boolean {
         val scope = configRepository.findEntry(server.name)?.scope ?: McpScope.GLOBAL
         val ordered = LinkedHashMap<String, McpServerConfig>()
         scopeServers(scope).forEach { ordered[it.name] = it }
@@ -116,15 +129,14 @@ class McpJsonImporter @Inject constructor(
                 transport = server.transport ?: prev.transport
             )
         }
-        write(scope, ordered.values.toList())
+        return write(scope, ordered.values.toList())
     }
 
     private suspend fun scopeServers(scope: McpScope): List<McpServerConfig> =
         if (scope == McpScope.GLOBAL) configRepository.getGlobalServers()
         else configRepository.getProjectServers()
 
-    private suspend fun write(scope: McpScope, servers: List<McpServerConfig>) {
+    private suspend fun write(scope: McpScope, servers: List<McpServerConfig>): Boolean =
         if (scope == McpScope.GLOBAL) configRepository.setGlobalServers(servers)
         else configRepository.setProjectServers(servers)
-    }
 }

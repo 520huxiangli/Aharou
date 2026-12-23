@@ -19,8 +19,13 @@ import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.net.ssl.SSLException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -28,8 +33,11 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 
@@ -85,6 +93,7 @@ class WebFetchTool : AgentTool {
             OkHttpClient.Builder()
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(15, TimeUnit.SECONDS)
+                .callTimeout(60, TimeUnit.SECONDS)
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .dns(UrlSafetyPolicy.safeDns())
@@ -169,6 +178,9 @@ class WebFetchTool : AgentTool {
         literalBlockedReason(url)?.let { return ToolResult.Error(it) }
 
         val format = args["format"]?.jsonPrimitive?.contentOrNull ?: "text"
+        if (format != "text" && format != "html") {
+            return ToolResult.Error("format 只能为 text 或 html", "INVALID_ARGUMENT")
+        }
 
         return withContext(Dispatchers.IO) {
             try {
@@ -176,7 +188,7 @@ class WebFetchTool : AgentTool {
 
                 // 从顶层捕获非 HTTP 的连接异常（DNS、超时、SSL 等），直接把具体原因回传给 AI，不做兜底猜测
                 val doc = try {
-                    fetchDocument(url)
+                    withTimeout(60_000) { fetchDocument(url) }
                 } catch (e: BlockedHostException) {
                     return@withContext ToolResult.Error(e.reason)
                 } catch (e: FetchException) {
@@ -188,8 +200,11 @@ class WebFetchTool : AgentTool {
                     else -> extractCleanText(doc)
                 }
 
+                currentCoroutineContext().ensureActive()
                 val captured = WebFetchSnapshots.capture(resultText, sessionKey, turnKey, url)
                 respond(captured.id, 0, maxChars, sessionKey, turnKey)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 FileLogger.e(TAG, "抓取网页时发生异常", e)
                 ToolResult.Error("抓取失败: ${e.message}")
@@ -290,7 +305,31 @@ class WebFetchTool : AgentTool {
         return parts.size == 4 && parts.all { it.isNotEmpty() && it.length <= 3 && it.all(Char::isDigit) }
     }
 
-    private fun fetchDocument(url: String): Document {
+    private data class PageBody(val bytes: ByteArray, val charsetName: String?)
+
+    // 不能在收到响应头时就恢复协程，否则阻塞读正文期间取消已无法触达 Call。
+    private suspend fun Call.readResponse(read: (Response) -> PageBody?): PageBody? =
+        suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { cancel() }
+            if (!continuation.isActive) return@suspendCancellableCoroutine
+            enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (continuation.isActive) continuation.resumeWith(Result.failure(e))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = runCatching {
+                        response.use {
+                            continuation.context.ensureActive()
+                            read(it)
+                        }
+                    }
+                    if (continuation.isActive) continuation.resumeWith(result)
+                }
+            })
+        }
+
+    private suspend fun fetchDocument(url: String): Document {
         var current = url
         var redirects = 0
         while (true) {
@@ -317,7 +356,7 @@ class WebFetchTool : AgentTool {
             }
 
             try {
-                httpClient.newCall(request).execute().use { response ->
+                val page = httpClient.newCall(request).readResponse { response ->
                     val status = response.code
                     if (status in 300..399) {
                         val location = response.header("Location")
@@ -333,18 +372,17 @@ class WebFetchTool : AgentTool {
                             throw FetchException("不支持的重定向协议：$current")
                         }
                         literalBlockedReason(current)?.let { throw BlockedHostException(it) }
-                        return@use null
+                        return@readResponse null
                     }
                     if (status >= 400) {
                         FileLogger.e(TAG, "HTTP 状态码异常: $status - $current")
                         throw FetchException("HTTP $status: ${response.message.ifBlank { "无状态描述" }}")
                     }
 
-                    val body = response.body ?: return Jsoup.parse("", current)
-                    val bytes = readBoundedBytes(body.byteStream(), MAX_BODY_BYTES)
-                    val charsetName = body.contentType()?.charset()?.name()
-                    return Jsoup.parse(ByteArrayInputStream(bytes), charsetName, current)
-                }?.let { return it }
+                    val body = response.body ?: return@readResponse PageBody(byteArrayOf(), null)
+                    PageBody(readBoundedBytes(body.byteStream(), MAX_BODY_BYTES), body.contentType()?.charset()?.name())
+                } ?: continue
+                return Jsoup.parse(ByteArrayInputStream(page.bytes), page.charsetName, current)
             } catch (e: BlockedHostException) {
                 throw e
             } catch (e: FetchException) {

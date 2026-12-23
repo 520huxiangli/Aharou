@@ -29,7 +29,7 @@ class RuleFileRepository @Inject constructor(
 
     private val queue = RuleCurateQueue(CoroutineScope(SupervisorJob() + Dispatchers.IO)) { dir ->
         try {
-            ruleCurator.curate(dir)
+            ruleCurator.curate(dir, global = dir == globalDir().canonicalFile)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -48,19 +48,20 @@ class RuleFileRepository @Inject constructor(
         val content: String,
         val exists: Boolean,
         val fragments: List<String> = emptyList(),
-        val displayPath: String = path
+        val displayPath: String = path,
+        val tooLargeBytes: Long? = null,
     )
 
-    fun readGlobal(): RuleDocument = read(containerInstaller.aharouDir, GLOBAL_LABEL)
+    fun readGlobal(forEditor: Boolean = false): RuleDocument = read(containerInstaller.aharouDir, GLOBAL_LABEL, forEditor)
 
-    fun readProject(workspacePath: String): RuleDocument? =
-        workspacePath.takeIf { it.isNotBlank() }?.let { read(File(it), PROJECT_LABEL) }
+    fun readProject(workspacePath: String, forEditor: Boolean = false): RuleDocument? =
+        workspacePath.takeIf { it.isNotBlank() }?.let { read(File(it), PROJECT_LABEL, forEditor) }
 
     fun saveGlobal(content: String): RuleDocument = save(containerInstaller.aharouDir, GLOBAL_LABEL, content)
 
     /** 调用方需保证 [workspacePath] 非空（界面侧没有工作区时不让编辑）。 */
     fun saveProject(workspacePath: String, content: String): RuleDocument =
-        save(File(workspacePath), PROJECT_LABEL, content)
+        save(requireNotNull(projectDir(workspacePath)), PROJECT_LABEL, content)
 
     /** 全局规则目录（`~/.aharou`），片段目录 `rules.d` 就在它下面。 */
     fun globalDir(): File = containerInstaller.aharouDir
@@ -69,13 +70,79 @@ class RuleFileRepository @Inject constructor(
         workspacePath.takeIf { it.isNotBlank() }?.let { File(it) }
 
     fun readFragment(dir: File, name: String): String? = synchronized(RuleFiles) {
-        runCatching { fragment(dir, name).readText() }.getOrNull()
+        runCatching { readFragmentForEdit(dir, name) }.getOrNull()
     }
 
-    fun saveFragment(dir: File, name: String, content: String, previousName: String? = name) {
-        require(isValidFragmentName(name))
+    fun readFragmentForEdit(dir: File, name: String): String = synchronized(RuleFiles) {
+        RuleFiles.editableText(fragment(dir, name))
+    }
+
+    fun editBase(dir: File, main: Boolean, name: String?): EditBase = synchronized(RuleFiles) {
+        val file = if (main) {
+            require(name == null || name in RuleFiles.mainNames)
+            RuleFiles.activeFile(dir).also { if (it?.name != name) throw Conflict() }
+        } else name?.let { fragment(dir, it) }
+        val bytes = file?.let { RuleFiles.editableBytes(it) }
+        EditBase(dir, main, name, bytes?.decodeToString(throwOnInvalidSequence = true), bytes)
+    }
+
+    // 文件名和原字节都取自打开时的版本，不能用整理后重新读到的内容冒充用户看到的版本。
+    data class EditBase(val dir: File, val main: Boolean, val name: String?, val content: String?, val bytes: ByteArray?)
+
+    class Conflict : java.io.IOException()
+
+    fun commitEdit(base: EditBase, name: String, content: String, delete: Boolean = false, validateWorkspace: () -> Unit = {}): EditBase =
+        queue.mutate(base.dir, reschedule = !delete) {
+            validateWorkspace()
+            val source = if (base.main) {
+                val active = RuleFiles.activeFile(base.dir)
+                if (active?.name != base.name) throw Conflict()
+                active
+            } else base.name?.let { fragment(base.dir, it) }
+            val before = if (source == null) {
+                if (base.main && base.name == null && RuleFiles.activeFile(base.dir) != null) throw Conflict()
+                emptyMap()
+            } else {
+                val expected = requireNotNull(base.bytes)
+                if (!source.isFile || !RuleFiles.editableBytes(source).contentEquals(expected)) throw Conflict()
+                mapOf(source to expected)
+            }
+            val target = when {
+                delete -> requireNotNull(source)
+                base.main -> source ?: File(base.dir, RuleFiles.DEFAULT_MAIN)
+                else -> {
+                    require(name == base.name || isValidFragmentName(name))
+                    fragment(base.dir, name).also {
+                        if (it != source && it.exists()) throw java.nio.file.FileAlreadyExistsException(it.path)
+                    }
+                }
+            }
+            val after = if (delete) emptyMap() else mapOf(target to RuleFiles.encodedText(content))
+            RuleFiles.applyChanges(
+                before = before,
+                after = after,
+                beforePublish = {
+                    validateWorkspace()
+                    if (base.main && RuleFiles.activeFile(base.dir) != source) throw Conflict()
+                },
+                validate = {
+                    validateWorkspace()
+                    if (base.main && !delete && RuleFiles.activeFile(base.dir) != target) throw Conflict()
+                    if (!delete && (!target.isFile || !RuleFiles.editableBytes(target).contentEquals(after.getValue(target)))) {
+                        throw Conflict()
+                    }
+                    if (source != null && (delete || source != target) && source.exists()) throw Conflict()
+                }
+            )
+            EditBase(base.dir, base.main, target.name, content, after[target])
+        }
+
+    fun saveFragment(dir: File, name: String, content: String, previousName: String? = null) {
         queue.mutate(dir, reschedule = true) {
-            RuleFiles.save(fragment(dir, name), content, previousName?.let { fragment(dir, it) })
+            val previous = previousName?.let { fragment(dir, it) }
+            require(isValidFragmentName(name) || (name == previousName && previous?.isFile == true))
+            if (previous != null && !previous.isFile) throw Conflict()
+            RuleFiles.save(fragment(dir, name), content, previous)
         }
     }
 
@@ -112,13 +179,22 @@ class RuleFileRepository @Inject constructor(
 
     fun scheduleCurate(dir: File) = queue.mutate(dir, reschedule = true) { Unit }
 
-    private fun read(dir: File, label: String): RuleDocument = synchronized(RuleFiles) {
+    private fun read(dir: File, label: String, forEditor: Boolean): RuleDocument = synchronized(RuleFiles) {
         val active = RuleFiles.activeFile(dir)
         val target = active ?: File(dir, RuleFiles.DEFAULT_MAIN)
+        var tooLarge: Long? = null
+        val text = try {
+            active?.let(RuleFiles::editableText)
+        } catch (e: RuleFiles.TooLarge) {
+            if (!forEditor) throw e
+            tooLarge = e.size
+            null
+        }
         RuleDocument(
             path = target.absolutePath,
             fileName = target.name,
-            content = active?.readText().orEmpty(),
+            content = text.orEmpty(),
+            tooLargeBytes = tooLarge,
             exists = active != null,
             fragments = RuleFiles.fragments(dir).map { it.name },
             displayPath = "$label/${target.name}"

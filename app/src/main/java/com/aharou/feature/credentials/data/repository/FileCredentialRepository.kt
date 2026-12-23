@@ -79,6 +79,23 @@ class FileCredentialRepository @Inject constructor(
         FileLogger.i(TAG, "保存凭据 host=$host user=${credential.username}")
     }
 
+    override suspend fun saveFromEditor(original: GitCredential?, credential: GitCredential): Boolean = mutex.withLock {
+        requireWriteAllowed("保存")
+        val host = credential.host.trim().lowercase()
+        if (host.isEmpty()) return@withLock false
+        val current = _credentials.value
+        val originalHost = original?.host?.trim()?.lowercase()
+        if (originalHost == null && current.any { it.host == host }) return@withLock false
+        if (originalHost != null && current.none { it.host == originalHost }) return@withLock false
+        if (current.any { it.host == host && it.host != originalHost }) return@withLock false
+        val updated = current.filterNot { it.host == originalHost } +
+            GitCredential(id = host, host = host, username = credential.username.trim(), token = credential.token)
+        writeFile(updated)
+        _credentials.value = updated
+        FileLogger.i(TAG, "编辑凭据 host=$host user=${credential.username}")
+        true
+    }
+
     override suspend fun delete(id: String) = mutex.withLock {
         requireWriteAllowed("删除")
         val updated = _credentials.value.filterNot { it.id == id }

@@ -21,6 +21,8 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -34,7 +36,7 @@ import kotlinx.coroutines.launch
  * 两条硬约束（都出过事故）：
  * - 强打断**不能**因为 [SessionRunRegistry.stopping] 已有占位就退出，否则点过一次停止的用户再也强停不了；
  *   叠加时先把旧占位 complete 放行，再挂新的，直接替换引用会让正 await 旧 deferred 的协程永远醒不来。
- * - 收尾里的 join 都不用无限等：job 卡在阻塞读上时，无限等待会让停止占位永不清、后续消息全挂死。
+ * - 批量停止的收尾不能清空新任务的状态，必须按当时捕获的任务和占位判断归属。
  */
 @Singleton
 class SessionStopController @Inject constructor(
@@ -138,37 +140,82 @@ class SessionStopController @Inject constructor(
         setAgentState(sessionId, AgentUIState.Idle)
     }
 
+    private var draining: CompletableDeferred<Unit>? = null
+    val stoppingAll: Boolean get() = draining != null
+
     /**
      * 停止所有正在运行的会话（仅由容器切换 / 重置流程调用）。
      *
      * @param onReleased 最后释放保活等宿主资源，必须在状态清空之后
      */
-    fun stopAll(scope: CoroutineScope, onReleased: () -> Unit) {
-        val jobs = runRegistry.jobs.values.filter { it.isActive }
+    suspend fun stopAll(scope: CoroutineScope, onReleased: () -> Unit) {
+        val jobs = runRegistry.jobs.toMap()
+        val previous = draining
+        val finished = CompletableDeferred<Unit>()
+        draining = finished
         // 先清队列再 cancel：cancel 会触发每个 job 的 invokeOnCompletion，那里会补送队列里的通知；
         // 后清就会在「已停止」之后再冒出一轮 AI。
         agentNotificationCenter.clearAll()
         sessionQueue.clearAll()
         val stoppedRuns = subAgentEventBus.activeSubSessionIds.value.mapNotNull { subAgentEventBus.currentRun(it) }
         stoppedRuns.forEach { runRegistry.suppressedSubAgentStops.add(it.runId) }
-        scope.launch {
-            try {
-                stoppedRuns.forEach { run ->
-                    if (subAgentRunLifecycle.stopRun(run.sessionId, run.parentSessionId, broadcast = false, expectedRun = run)) {
-                        runRegistry.suppressedSubAgentStops.remove(run.runId)
-                    }
-                }
-            } finally {
-                jobs.forEach { it.cancel() }
+        val tools = jobs.keys.associateWith { turnRuntime.runningToolsOf(it) }
+        val pending = jobs.keys.associateWith { sid ->
+            buildList {
+                toolPermissionManager.pendingForSession(sid)?.let { add(it) }
+                toolPermissionManager.pendingBatchForSession(sid)?.items?.let { addAll(it) }
             }
         }
-        runRegistry.jobs.clear()
-        runRegistry.activeSessions.value = emptySet()
+        val gates = (jobs.keys + stoppedRuns.map { it.sessionId }).associateWith { CompletableDeferred<Unit>() }
+        val displaced = gates.mapNotNull { (sid, gate) -> runRegistry.stopping.put(sid, gate) }
+        jobs.values.forEach { it.cancel() }
+        displaced.forEach { it.complete(Unit) }
         runRegistry.runningCommandSessions.value = emptySet()
-        runRegistry.agentStates.value = runRegistry.agentStates.value.mapValues { AgentUIState.Idle }
-        syncRuntimeActive()
-        turnRuntime.clearLiveTurnStates()
-        onReleased()
+        // 界面退出只取消后续切换，清理仍由执行作用域负责。等待失败时不能继续重置容器。
+        scope.async(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                previous?.await()
+                stoppedRuns.forEach { run ->
+                    runCatching {
+                        if (subAgentRunLifecycle.stopRun(run.sessionId, run.parentSessionId, broadcast = false, expectedRun = run)) {
+                            runRegistry.suppressedSubAgentStops.remove(run.runId)
+                        }
+                    }.onFailure { FileLogger.w(TAG, "stopAll: ${run.sessionId}", it) }
+                }
+                jobs.values.forEach { it.join() }
+                for ((sid, job) in jobs) {
+                    if (runRegistry.jobs[sid]?.let { it !== job } == true) continue
+                    if (tools[sid].isNullOrEmpty() && pending[sid].isNullOrEmpty()) continue
+                    runCatching {
+                        settleStoppedTools(sid, tools[sid].orEmpty(), pending[sid].orEmpty(), context.getString(R.string.agent_stopped_by_user))
+                    }.onFailure { FileLogger.w(TAG, "stopAll: $sid", it) }
+                }
+            } finally {
+                for ((sid, gate) in gates) {
+                    if (runRegistry.stopping[sid] !== gate || runRegistry.jobs[sid]?.let { it !== jobs[sid] } == true) continue
+                    runRegistry.jobs.remove(sid)
+                    runRegistry.activeSessions.value -= sid
+                    turnRuntime.clearRunningTools(sid)
+                    turnRuntime.setStreamingText(sid, null)
+                    turnRuntime.setStreamingReasoning(sid, null)
+                    turnRuntime.setCompacting(sid, false)
+                    turnRuntime.setRetryState(sid, null)
+                    setAgentState(sid, AgentUIState.Idle)
+                }
+                try {
+                    if (draining === finished) {
+                        draining = null
+                        if (runRegistry.jobs.values.none { !it.isCompleted }) onReleased()
+                    }
+                } finally {
+                    gates.forEach { (sid, gate) ->
+                        if (runRegistry.stopping[sid] === gate) runRegistry.stopping.remove(sid)
+                        gate.complete(Unit)
+                    }
+                    finished.complete(Unit)
+                }
+            }
+        }.await()
     }
 
     /**

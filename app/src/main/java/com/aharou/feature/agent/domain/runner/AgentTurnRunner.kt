@@ -16,6 +16,7 @@ import com.aharou.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aharou.feature.agent.domain.session.SessionUseCase
 import com.aharou.feature.agent.domain.subagent.AgentDefinition
 import com.aharou.feature.agent.domain.subagent.AgentDefinitionRepository
+import com.aharou.feature.agent.domain.subagent.SubAgentConclusionJudge
 import com.aharou.feature.agent.domain.subagent.SubAgentRun
 import com.aharou.feature.agent.domain.subagent.SubAgentRunLifecycle
 import com.aharou.feature.agent.domain.subagent.SubAgentRunRejectedException
@@ -355,7 +356,7 @@ class AgentTurnRunner @Inject constructor(
             trigger = turn.trigger,
         ).collect { event ->
             // 先转发、后落库：调用方先清流式气泡，落库消息才不会与它同屏并存。
-            emit(event)
+            emit(if (event is AgentEvent.ToolCallFinished && event.cacheImages.isNotEmpty()) event.copy(cacheImages = emptyList()) else event)
             when (event) {
                 is AgentEvent.CompactionFailed -> {
                     // 落库为无配对的 TOOL 消息：界面渲染失败卡片，buildHistory 回放时自动丢弃
@@ -437,6 +438,7 @@ class AgentTurnRunner @Inject constructor(
                         toolArgs = event.argsPreview ?: toolArgsByMsgId[msgId],
                         isError = event.isError,
                         attachments = event.attachments,
+                        toolImages = event.cacheImages,
                     )
                     toolArgsByMsgId.remove(msgId)
                     event.persisted?.complete(Unit)
@@ -487,19 +489,18 @@ class AgentTurnRunner @Inject constructor(
         val result = runCatching {
             SubAgentResultInspector.inspect(sessionId, messagePersistenceUseCase.getMessagesOnce(sessionId))
         }.getOrNull()
-        val runFailed = !error.isNullOrBlank()
+        val outcome = if (type == SubAgentEventType.COMPLETED && !error.isNullOrBlank()) SubAgentEventType.FAILED else type
+        val blocker = SubAgentConclusionJudge.runtimeBlocker(outcome)
+        val checked = result?.withRuntime(blocker)
         val detail = buildString {
             error?.takeIf { it.isNotBlank() }?.let { append(it).append('\n') }
-            // 运行本身失败（模型打转被中断、请求报错）时不能只凭已有消息内容判「已交付」：
-            // 实测出现过「本轮运行未正常结束」却报 DELIVERED 的矛盾输出。
-            if (runFailed) append("终止状态：RUN_FAILED（本轮运行未正常结束，产出不完整）\n")
-            append(result?.renderDetail().orEmpty())
+            append(checked?.renderDetail() ?: "终止状态：${blocker?.termination?.name ?: "UNVERIFIED"}\n交付判定：未交付")
         }
         subAgentRunLifecycle.finishRun(
             run = run,
-            type = type,
+            type = outcome,
             detail = detail,
-            accepted = if (runFailed || type == SubAgentEventType.STOPPED) false else result?.verdict?.accepted,
+            accepted = checked?.verdict?.accepted == true,
         )
     }
 

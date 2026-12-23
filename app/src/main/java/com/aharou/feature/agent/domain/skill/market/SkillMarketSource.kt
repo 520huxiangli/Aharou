@@ -1,6 +1,9 @@
 package com.aharou.feature.agent.domain.skill.market
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
+import java.time.Instant
 
 /** 一份技能目录清单（远端 `data/skills.json` 与内置 assets 兜底一致）。 */
 @Serializable
@@ -64,7 +67,9 @@ data class SkillPackEntry(
     val license: String = "",
     val tags: List<String> = emptyList(),
     /** 技能包（zip）在源仓库里的相对路径。 */
-    val path: String = ""
+    val path: String = "",
+    val updatedAt: JsonElement? = null,
+    val updated_at: JsonElement? = null
 )
 
 /** `search` 型源的检索响应：skills.sh 的 `/api/search` 就是这个形状。 */
@@ -81,8 +86,23 @@ data class SkillSearchItem(
     /** 技能标识，通常就是仓库里的目录名，但不保证。 */
     val skillId: String = "",
     val name: String = "",
-    val installs: Long = 0
+    val installs: Long = 0,
+    val updatedAt: JsonElement? = null,
+    val updated_at: JsonElement? = null
 )
+
+// 部分源只提供安装量，没有更新时间时不能用本地抓取时间代替。
+internal fun marketUpdatedAt(value: JsonElement?): Long {
+    val text = (value as? JsonPrimitive)?.content ?: return 0L
+    val epoch = text.toLongOrNull() ?: return runCatching {
+        Instant.parse(text).toEpochMilli().coerceAtLeast(0L)
+    }.getOrDefault(0L)
+    return when (epoch) {
+        in 1L..9_999_999_999L -> epoch * 1000L
+        in 10_000_000_000L..253_402_300_799_999L -> epoch
+        else -> 0L
+    }
+}
 
 /**
  * 市场上一条可安装的技能：两种源最终统一成这个形状给 UI。
@@ -121,5 +141,6 @@ data class MarketSkill(
      * 安装前的风险提示（附带的脚本、是否要凭据）。
      * 列表页只有补读过 SKILL.md 的技能才带得上；拿不到时为 null，不代表「安全」。
      */
-    val safety: SkillSafety? = null
+    val safety: SkillSafety? = null,
+    val updatedAtMillis: Long = 0L
 )

@@ -123,14 +123,7 @@ class A11yTool @Inject constructor(
         ),
     )
 
-    /**
-     * 命中敏感词的 tap/setText 借用 NON_REMEMBERABLE_CAPABILITIES 里的能力位，让策略引擎把本次调用
-     * 判成「必问、不可记忆」——[com.aharou.feature.agent.domain.tool.AgentTool.effectiveCapabilities]
-     * 是工具侧唯一能影响引擎裁决的既有机制。
-     */
-    override fun effectiveCapabilities(args: Map<String, JsonElement>): Set<ToolCapability> =
-        if (assessArgs(args)?.isSensitive == true) capabilities + ToolCapability.MODIFY_AGENT_CONFIG
-        else capabilities
+    override fun isCallSensitive(args: Map<String, JsonElement>): Boolean = assessArgs(args)?.isSensitive == true
 
     /** 仅对带 label 的动作做语义评估；其余动作没有「手指下是什么」这回事，返回 null。 */
     private fun assessArgs(args: Map<String, JsonElement>): ScreenActionSemantics.Assessment? {
@@ -158,8 +151,6 @@ class A11yTool @Inject constructor(
                 assessment?.warning?.let { append("\n\n").append(it) }
             },
             argsPreview = argsPreview,
-            // 意图声明：真正的「不可记忆」由 effectiveCapabilities 触发的引擎裁决兜住，
-            // 引擎会用自身的 rememberDisabledReason 覆盖这一条（见 PermissionGate）。
             rememberDisabledReason = assessment?.warning?.takeIf { sensitive },
         )
     }

@@ -119,7 +119,8 @@ class MessagePersistenceUseCase @Inject constructor(
         outputTokens: Int = 0,
         cachedInputTokens: Int = 0,
         isCompacted: Boolean = false,
-        isContextExcluded: Boolean = false
+        isContextExcluded: Boolean = false,
+        toolImages: List<com.aharou.feature.agent.domain.model.AgentImage> = emptyList()
     ) {
         val entity = AgentMessageEntity(
             id = id,
@@ -143,6 +144,9 @@ class MessagePersistenceUseCase @Inject constructor(
             isContextExcluded = isContextExcluded
         )
         agentMessageDao.insert(prepareForStorage(entity))
+        if (role == MessageRole.TOOL && toolImages.isNotEmpty() && attachments.none { it.isImage }) {
+            messageArchiveStore.cacheToolImages(entity, toolImages)
+        }
         invalidateHistory(sessionId)
     }
 
@@ -495,7 +499,11 @@ class MessagePersistenceUseCase @Inject constructor(
                                 id = tcId,
                                 messageId = e.id,
                                 toolName = e.toolName ?: "unknown",
-                                result = e.content
+                                result = e.content,
+                                images = e.attachmentsJson?.let {
+                                    runCatching { json.decodeFromString<List<AgentAttachment>>(boundedJsonForParse(it)) }
+                                        .getOrNull()
+                                }.orEmpty().mapNotNull { it.toAgentImage() }.ifEmpty { messageArchiveStore.cachedToolImages(e) }
                             )
                         )
                     }

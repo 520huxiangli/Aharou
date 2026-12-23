@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -37,6 +38,7 @@ import com.aharou.core.ui.AdaptiveModalBottomSheet
 import androidx.compose.material3.Surface
 import com.aharou.core.ui.AppSwitch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -91,6 +93,7 @@ internal fun LogSection(
     onSelectFile: (String) -> Unit,
     onClearFilter: () -> Unit,
     onRefresh: () -> Unit,
+    onSearchChange: (String) -> Unit,
     onClearLog: () -> Unit,
     source: LogSource,
     onSelectSource: (LogSource) -> Unit
@@ -98,12 +101,18 @@ internal fun LogSection(
     val context = LocalContext.current
     var showLevelSheet by remember { mutableStateOf(false) }
     var showFileSheet by remember { mutableStateOf(false) }
-    var query by remember { mutableStateOf("") }
+    var confirmClear by remember { mutableStateOf(false) }
+    val query = state.searchQuery
+    var followLatest by remember { mutableStateOf(true) }
+    LaunchedEffect(followLatest, state.files, state.selectedFileName, state.filterServerName, state.searchQuery) {
+        if (followLatest && state.files.isNotEmpty()) while (true) {
+            delay(3000)
+            onRefresh()
+        }
+    }
 
-    val entries = remember(state.content) { parseLogLines(state.content) }
-    val filtered = remember(entries, query) {
-        if (query.isBlank()) entries
-        else entries.filter { it.raw.contains(query, ignoreCase = true) }
+    val filtered = remember(state.content, state.shownLines) {
+        if (state.shownLines == 0) emptyList() else parseLogLines(state.content)
     }
 
     Column(
@@ -174,15 +183,17 @@ internal fun LogSection(
                         type = "text/plain"
                         putExtra(android.content.Intent.EXTRA_TEXT, state.content)
                     }
-                    context.startActivity(android.content.Intent.createChooser(intent, null))
+                    runCatching { context.startActivity(android.content.Intent.createChooser(intent, null)) }
+                        .onFailure {
+                            android.widget.Toast.makeText(context, R.string.backup_export_failed, android.widget.Toast.LENGTH_LONG).show()
+                        }
                 }
             )
             SettingsDivider()
             SettingsRow(
                 title = stringResource(R.string.log_clear_action),
-                subtitle = stringResource(R.string.log_clear_confirm),
                 enabled = state.files.isNotEmpty(),
-                onClick = onClearLog
+                onClick = { confirmClear = true }
             )
         }
 
@@ -193,7 +204,7 @@ internal fun LogSection(
         ) {
             ModelSearchField(
                 query = query,
-                onQueryChange = { query = it },
+                onQueryChange = onSearchChange,
                 placeholder = stringResource(R.string.log_search_hint),
                 modifier = Modifier.weight(1f)
             )
@@ -247,9 +258,27 @@ internal fun LogSection(
                 state = state,
                 entries = filtered,
                 searchActive = query.isNotBlank(),
-                onRefresh = onRefresh
+                followLatest = followLatest,
+                onFollowLatestChange = { followLatest = it }
             )
         }
+    }
+
+    if (confirmClear) {
+        AlertDialog(
+            onDismissRequest = { confirmClear = false },
+            title = { Text(stringResource(R.string.log_clear_action)) },
+            text = { Text(stringResource(R.string.log_clear_confirm)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmClear = false
+                    onClearLog()
+                }) { Text(stringResource(R.string.common_delete)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClear = false }) { Text(stringResource(R.string.common_cancel)) }
+            }
+        )
     }
 
     if (showLevelSheet) {
@@ -282,7 +311,8 @@ private fun LogContent(
     state: LogViewerUiState,
     entries: List<LogEntry>,
     searchActive: Boolean,
-    onRefresh: () -> Unit
+    followLatest: Boolean,
+    onFollowLatestChange: (Boolean) -> Unit
 ) {
     when {
         state.loading -> Box(
@@ -328,19 +358,8 @@ private fun LogContent(
             val scope = rememberCoroutineScope()
             var copiedIndex by remember { mutableStateOf<Int?>(null) }
             var menuIndex by remember { mutableStateOf<Int?>(null) }
-            var followLatest by remember { mutableStateOf(true) }
 
-            // 实时滚动：开启时每 3 秒静默刷新，跟随最新日志
-            LaunchedEffect(followLatest, state.selectedFileName, state.filterServerName) {
-                if (followLatest) {
-                    while (true) {
-                        delay(3000)
-                        onRefresh()
-                    }
-                }
-            }
-
-            LaunchedEffect(entries.size, state.selectedFileName, state.filterServerName, followLatest) {
+            LaunchedEffect(entries, state.selectedFileName, state.filterServerName, followLatest) {
                 if (followLatest && entries.isNotEmpty()) listState.scrollToItem(entries.lastIndex)
             }
             LaunchedEffect(copiedIndex) {
@@ -359,7 +378,7 @@ private fun LogContent(
             Column(modifier = Modifier.fillMaxSize()) {
                 val context = LocalContext.current
                 val summary = if (searchActive) {
-                    context.getString(R.string.log_search_results, entries.size)
+                    context.getString(R.string.log_search_results, state.totalLines)
                 } else if (state.totalLines > state.shownLines) {
                     context.getString(R.string.log_show_last_lines, entries.size, state.totalLines)
                 } else {
@@ -385,7 +404,7 @@ private fun LogContent(
                     Spacer(Modifier.width(Spacing.xs))
                     AppSwitch(
                         checked = followLatest,
-                        onCheckedChange = { followLatest = it }
+                        onCheckedChange = onFollowLatestChange
                     )
                 }
                 HorizontalDivider(

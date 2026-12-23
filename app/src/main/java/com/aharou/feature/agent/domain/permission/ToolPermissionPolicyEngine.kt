@@ -5,6 +5,7 @@ import com.aharou.feature.agent.domain.tool.ToolCapability
 import com.aharou.feature.settings.data.repository.ToolSafetySettingsRepository
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -160,6 +161,7 @@ class ToolPermissionPolicyEngine @Inject constructor(
         const val READ_FILE_TOOL = "readFile"
         private val PRIVATE_READ_ACTIONS = mapOf(
             MEMORY_TOOL to MEMORY_READ_ACTIONS,
+            "sessions" to setOf("list", "search", "read"),
             PERSONAL_CONTEXT_TOOL to PERSONAL_CONTEXT_READ_ACTIONS,
             DEVICE_TOOL to DEVICE_PRIVATE_READ_ACTIONS
         )
@@ -480,7 +482,8 @@ class ToolPermissionPolicyEngine @Inject constructor(
     /** 该调用是否读取私密数据（读后会把当前会话标记为 tainted）。 */
     private fun isPrivateRead(toolName: String, args: Map<String, JsonElement>): Boolean {
         PRIVATE_READ_ACTIONS[toolName]?.let { actions ->
-            val action = (args["action"] as? JsonPrimitive)?.content?.trim()?.lowercase() ?: return false
+            val action = (args["action"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()
+                ?: return toolName == "sessions" && args["action"] == null
             return action in actions
         }
         if (toolName == READ_FILE_TOOL) {

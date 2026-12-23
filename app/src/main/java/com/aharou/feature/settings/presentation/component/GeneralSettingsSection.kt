@@ -26,6 +26,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -90,10 +92,11 @@ internal fun GeneralSettingsSection(
                 icon = null,
                 title = stringResource(R.string.settings_auto_remove_stale_models),
                 subtitle = stringResource(R.string.settings_auto_remove_stale_models_desc),
+                modifier = Modifier.toggleable(autoRemoveStaleModels, role = Role.Switch, onValueChange = onToggleAutoRemoveStaleModels),
                 trailing = {
                     AppSwitch(
                         checked = autoRemoveStaleModels,
-                        onCheckedChange = onToggleAutoRemoveStaleModels
+                        onCheckedChange = null
                     )
                 }
             )
@@ -164,10 +167,11 @@ internal fun GeneralSettingsSection(
                 icon = null,
                 title = stringResource(R.string.settings_delete_external_workspace_sessions),
                 subtitle = stringResource(R.string.settings_delete_external_workspace_sessions_desc),
+                modifier = Modifier.toggleable(deleteExternalWorkspaceSessions, role = Role.Switch, onValueChange = onToggleDeleteExternalWorkspaceSessions),
                 trailing = {
                     AppSwitch(
                         checked = deleteExternalWorkspaceSessions,
-                        onCheckedChange = onToggleDeleteExternalWorkspaceSessions
+                        onCheckedChange = null
                     )
                 }
             )
@@ -179,10 +183,11 @@ internal fun GeneralSettingsSection(
                 icon = null,
                 title = stringResource(R.string.settings_enter_to_send),
                 subtitle = stringResource(R.string.settings_enter_to_send_desc),
+                modifier = Modifier.toggleable(enterToSend, role = Role.Switch, onValueChange = onToggleEnterToSend),
                 trailing = {
                     AppSwitch(
                         checked = enterToSend,
-                        onCheckedChange = onToggleEnterToSend
+                        onCheckedChange = null
                     )
                 }
             )

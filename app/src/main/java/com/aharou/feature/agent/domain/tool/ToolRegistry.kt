@@ -70,7 +70,7 @@ class ToolRegistry @Inject constructor(
     }
 
     fun getToolNames(): Set<String> {
-        return tools.keys.toSet()
+        return synchronized(tools) { tools.keys.toSet() }
     }
 
     /**
@@ -107,6 +107,12 @@ class ToolRegistry @Inject constructor(
                 active.running--
                 if (active.running == 0 && (scope.session == null || active.deleted || active.order.isEmpty())) {
                     activations.remove(scope)
+                    val id = scope.session
+                    if (id == null) {
+                        guard?.clearAnonymousTurn(context)
+                    } else if (active.deleted && activations.none { it.key.session == id && it.value.running > 0 }) {
+                        guard?.clearSession(id)
+                    }
                 }
             }
         }
@@ -115,12 +121,19 @@ class ToolRegistry @Inject constructor(
     // 删除记录不会取消在途轮次，等最后一个使用者退出，避免迟到的工具搜索重新留下记录。
     internal fun releaseSessions(ids: Set<String>) {
         synchronized(activations) {
+            // 没展开过按需工具的会话也可能有调用历史。
+            val ready = ids.toMutableSet()
             val entries = activations.entries.iterator()
             while (entries.hasNext()) {
                 val (scope, active) = entries.next()
-                if (scope.session == null || scope.session !in ids) continue
-                if (active.running == 0) entries.remove() else active.deleted = true
+                val id = scope.session ?: continue
+                if (id !in ids) continue
+                if (active.running == 0) entries.remove() else {
+                    active.deleted = true
+                    ready.remove(id)
+                }
             }
+            ready.forEach { guard?.clearSession(it) }
         }
     }
 
@@ -150,11 +163,18 @@ class ToolRegistry @Inject constructor(
         }
         val (deferred, eager) = tools.partition { it.deferredLoading }
         val byName = deferred.associateBy { it.name }
-        return (eager.sortedBy { it.name } + names.mapNotNull(byName::get))
-            .filter { runCatching { it.isAvailable() }.getOrDefault(true) }
+        return (eager.sortedBy { it.name } + names.mapNotNull(byName::get)).filter { it.availableForCatalog() }
     }
 
     fun hasTool(name: String): Boolean {
         return tools.containsKey(name)
     }
+}
+
+internal suspend fun AgentTool.availableForCatalog(): Boolean = try {
+    isAvailable()
+} catch (e: kotlinx.coroutines.CancellationException) {
+    throw e
+} catch (_: Exception) {
+    true
 }

@@ -133,8 +133,8 @@ class WebDavBackupStorage(
 
     /** 从 href 里取文件名：解码 URL 编码，去掉尾部 `/`，取最后一段。 */
     private fun fileNameOf(href: String): String {
-        val decoded = runCatching { URLDecoder.decode(href, "UTF-8") }.getOrDefault(href)
-        return decoded.trimEnd('/').substringAfterLast('/')
+        val segment = href.substringBefore('#').substringBefore('?').trimEnd('/').substringAfterLast('/')
+        return runCatching { URLDecoder.decode(segment.replace("+", "%2B"), "UTF-8") }.getOrDefault(segment)
     }
 
     private fun parseRfc1123(raw: String): Long =

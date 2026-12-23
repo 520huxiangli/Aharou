@@ -186,7 +186,7 @@ fun ChatDrawerContent(
     onOpenSearchHit: (ChatSearchHit) -> Unit,
     /** 侧栏顶部的工作区切换；null 表示不展示（远程等场景不传）。 */
     workspaceViewModel: WorkspaceViewModel? = null,
-    onStopCurrentSessions: () -> Unit = {},
+    onStopCurrentSessions: suspend () -> Unit = {},
     /** 插件外部会话的点击；宿主能真正渲染外部会话时传进来，未接入时留空，列表照常展示但点击不切换。 */
     onSelectExternalSession: ((ExternalSessionSummary) -> Unit)? = null,
     modifier: Modifier = Modifier

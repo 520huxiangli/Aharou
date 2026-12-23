@@ -52,7 +52,8 @@ internal fun GitUserIdentityCard(
         AppTextField(
             value = name,
             onValueChange = { name = it },
-            label = "user.name"
+            label = "user.name",
+            placeholder = globalHint.takeIf { it.isNotBlank() }
         )
         AppTextField(
             value = email,

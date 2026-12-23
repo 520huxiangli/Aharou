@@ -22,7 +22,7 @@ class ProjectIndex @Inject constructor(
     fun build(projectRoot: String): String? {
         if (projectRoot.isBlank()) return null
         if (!isIndexedRepo(File(projectRoot))) return null
-        val body = runCatching { promptFileResolver.resolve(INDEX_FILE) }
+        val body = runCatching { promptFileResolver.resolve(INDEX_FILE, projectRoot) }
             .onFailure { FileLogger.w(TAG, "读取项目上下文索引失败: ${it.message}", it) }
             .getOrNull()
             ?.replace(LEADING_COMMENT, "")

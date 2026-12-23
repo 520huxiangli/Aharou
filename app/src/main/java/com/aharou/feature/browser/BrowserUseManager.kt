@@ -203,12 +203,9 @@ class BrowserUseManager(
      */
     var onDownloadStart: ((url: String, userAgent: String?, contentDisposition: String?, mimeType: String?, contentLength: Long) -> Unit)? = null
 
-    /**
-     * Callback delivering the bytes of a blob: download. blob: URLs only exist
-     * inside the page's JS context, so [fetchBlobDownload] reads them via an
-     * injected FileReader and hands the decoded bytes back through the bridge.
-     */
-    var onBlobDownloadData: ((data: ByteArray, filename: String, mimeType: String?) -> Unit)? = null
+    /** Blob download bytes and the workspace captured when the request started. */
+    var onBlobDownloadData: ((data: ByteArray, filename: String, mimeType: String?, workspaceDir: File?) -> Unit)? = null
+    private val blobRequests = BrowserBlobRequests()
 
     /** Deferred for awaiting navigation completion. */
     private var navigationDeferred: CompletableDeferred<Unit>? = null
@@ -218,28 +215,25 @@ class BrowserUseManager(
         File(webView.context.cacheDir, "browser_screenshots").also { it.mkdirs() }
     }
 
-    /** 按递增 requestId 隔离每次异步 JS 桥接调用，避免超时慢 Promise 迟到回调窜入下一次调用。 */
+    /** 迟到的 Promise 回调不能影响后续调用。 */
     private val asyncJsSlots = BrowserAsyncJsSlots()
 
     /** JavaScript interface for async script result callbacks. */
     private val jsBridge = object {
         @JavascriptInterface
-        fun resolve(requestId: Long, result: String) {
+        fun resolve(requestId: String, result: String) {
             asyncJsSlots.resolve(requestId, result)
         }
 
         @JavascriptInterface
-        fun reject(requestId: Long, error: String) {
+        fun reject(requestId: String, error: String) {
             asyncJsSlots.reject(requestId, error)
         }
 
-        /**
-         * Receives a blob: download read as a data URL by [fetchBlobDownload]'s
-         * injected FileReader. Runs on the WebView's JavaBridge thread — file
-         * I/O downstream is fine, but don't touch the WebView from here.
-         */
+        /** Receives decoded blob bytes on the JavaBridge thread. */
         @JavascriptInterface
-        fun saveBlobDownload(dataUrl: String, filename: String) {
+        fun saveBlobDownload(requestId: String, dataUrl: String, filename: String) {
+            val request = blobRequests.take(requestId) ?: return
             val comma = dataUrl.indexOf(',')
             if (comma < 0 || !dataUrl.startsWith("data:")) {
                 Log.w(TAG, "blob download: malformed data URL (len=${dataUrl.length})")
@@ -260,11 +254,12 @@ class BrowserUseManager(
                 return
             }
             Log.i(TAG, "blob download decoded: $filename (${bytes.size} bytes, mime=$mime)")
-            onBlobDownloadData?.invoke(bytes, filename, mime)
+            onBlobDownloadData?.invoke(bytes, filename, mime, request.workspace)
         }
 
         @JavascriptInterface
-        fun blobDownloadError(error: String) {
+        fun blobDownloadError(requestId: String, error: String) {
+            blobRequests.take(requestId) ?: return
             Log.w(TAG, "blob download failed in page JS: $error")
         }
     }
@@ -286,7 +281,8 @@ class BrowserUseManager(
                 // (java.net.URL can't fetch them in the pool's downloader).
                 url.startsWith("data:") -> {
                     val name = android.webkit.URLUtil.guessFileName(url, contentDisposition, mimetype)
-                    jsBridge.saveBlobDownload(url, name)
+                    val requestId = blobRequests.allocate(workspaceDirProvider?.invoke())
+                    jsBridge.saveBlobDownload(requestId, url, name)
                 }
                 else -> onDownloadStart?.invoke(url, userAgent, contentDisposition, mimetype, contentLength)
             }
@@ -310,14 +306,10 @@ class BrowserUseManager(
         }
     }
 
-    /**
-     * Read a blob: URL from inside the page's JS context and deliver its bytes
-     * through the `__aharou__.saveBlobDownload` bridge. blob: object URLs are
-     * scoped to the page — they cannot be fetched from native code, so this
-     * injected fetch + FileReader round-trip is the only way to get the data.
-     */
+    /** Read a page-scoped blob URL through the injected FileReader bridge. */
     private fun fetchBlobDownload(blobUrl: String, contentDisposition: String?, mimeType: String?) {
         val guessedName = android.webkit.URLUtil.guessFileName(blobUrl, contentDisposition, mimeType)
+        val quotedId = JSONObject.quote(blobRequests.allocate(workspaceDirProvider?.invoke()))
         val js = """
             (function() {
                 fetch(${JSONObject.quote(blobUrl)})
@@ -325,12 +317,12 @@ class BrowserUseManager(
                     .then(function(blob) {
                         var reader = new FileReader();
                         reader.onloadend = function() {
-                            __aharou__.saveBlobDownload(reader.result, ${JSONObject.quote(guessedName)});
+                            __aharou__.saveBlobDownload($quotedId, reader.result, ${JSONObject.quote(guessedName)});
                         };
-                        reader.onerror = function() { __aharou__.blobDownloadError('FileReader error'); };
+                        reader.onerror = function() { __aharou__.blobDownloadError($quotedId, 'FileReader error'); };
                         reader.readAsDataURL(blob);
                     })
-                    .catch(function(e) { __aharou__.blobDownloadError(String(e)); });
+                    .catch(function(e) { __aharou__.blobDownloadError($quotedId, String(e)); });
             })();
         """.trimIndent()
         webView.post { webView.evaluateJavascript(js, null) }
@@ -1061,7 +1053,7 @@ class BrowserUseManager(
                     } catch(e) {
                         __aharou__.reject(__id__, e.message || String(e));
                     }
-                })($reqId);
+                })(${JSONObject.quote(reqId)});
             """.trimIndent()
             withContext(Dispatchers.Main) {
                 webView.evaluateJavascript(wrapped, null)
@@ -1190,7 +1182,7 @@ class BrowserUseManager(
                 } catch(e) {
                     __aharou__.reject(__id__, e && e.message ? e.message : String(e));
                 }
-            })($reqId);
+            })(${JSONObject.quote(reqId)});
         """.trimIndent()
         withContext(Dispatchers.Main) {
             webView.evaluateJavascript(wrapped, null)

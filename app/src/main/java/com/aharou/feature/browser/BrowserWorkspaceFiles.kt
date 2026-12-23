@@ -69,19 +69,19 @@ internal object BrowserWorkspaceFiles {
         return if (parent != null && parent.isDirectory && parent.canWrite()) file else null
     }
 
-    /** 生成目录内不重名的目标文件：`name.ext` → `name-1.ext` → `name-2.ext`。 */
+    /** 返回已独占创建的空文件，避免并发下载同时挑中尚未写入的路径。 */
     fun uniqueFile(dir: File, rawName: String): File {
         dir.mkdirs()
         val cleanName = sanitizeFilename(rawName)
         var f = File(dir, cleanName)
-        if (!f.exists()) return f
+        if (f.createNewFile()) return f
         val base = cleanName.substringBeforeLast('.', cleanName)
         val ext = if (cleanName.contains('.')) cleanName.substringAfterLast('.', "") else ""
         var i = 1
-        while (f.exists()) {
+        do {
             f = File(dir, if (ext.isEmpty()) "$base-$i" else "$base-$i.$ext")
             i++
-        }
+        } while (!f.createNewFile())
         return f
     }
 

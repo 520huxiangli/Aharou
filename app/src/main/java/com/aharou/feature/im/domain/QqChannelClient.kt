@@ -457,23 +457,8 @@ class QqChannelClient @Inject constructor(
     override suspend fun downloadAttachment(cfg: ImChannelConfig, attachment: ImAttachment): File? {
         val c = cfg.requireQq()
         val url = attachment.url?.takeIf { it.isNotBlank() } ?: return null
-        val target = File(
-            context.cacheDir,
-            "qq_${System.currentTimeMillis()}_${attachment.fileName.ifBlank { "file" }}"
-        )
-        val request = Request.Builder().url(url).get().build()
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                clientFor(c).newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return@use null
-                    val body = response.body ?: return@use null
-                    target.outputStream().use { out -> body.byteStream().copyTo(out) }
-                    target
-                }
-            }.getOrElse {
-                if (it is CancellationException) throw it
-                null
-            }
+        return downloadImTemp(context.cacheDir, "qq_", attachment.fileName) {
+            clientFor(c).newCall(Request.Builder().url(url).get().build()).execute()
         }
     }
 
@@ -640,12 +625,20 @@ class QqChannelClient @Inject constructor(
     /** 把图片重新编码成 PNG：部分 jpg 的编码/EXIF 不被 QQ 接受，重编码后能正常当图片发。 */
     private fun transcodeToPng(file: File): File? = runCatching {
         val bitmap = android.graphics.BitmapFactory.decodeFile(file.absolutePath) ?: return null
-        val target = File(context.cacheDir, "qq_upload_${System.currentTimeMillis()}.png")
-        target.outputStream().use { out ->
-            bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+        try {
+            val target = File.createTempFile("qq_upload_", ".png", context.cacheDir)
+            try {
+                target.outputStream().use { out ->
+                    check(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out))
+                }
+                target
+            } catch (failure: Throwable) {
+                target.delete()
+                throw failure
+            }
+        } finally {
+            bitmap.recycle()
         }
-        bitmap.recycle()
-        target
     }.getOrNull()
 
     /** 把 [length] 字节从 [offset] 处 PUT 到预签名地址，返回该分片 MD5。 */

@@ -1,6 +1,7 @@
 package com.aharou.feature.agent.domain.workflow
 
 import com.aharou.feature.agent.domain.model.AgentMessage
+import com.aharou.feature.agent.domain.model.AgentMode
 import com.aharou.feature.agent.domain.tool.modelToolResultText
 import java.security.MessageDigest
 import kotlinx.serialization.json.JsonObject
@@ -23,6 +24,23 @@ internal class TurnCache<T> {
     @Synchronized operator fun set(scope: TurnScope, value: T) {
         entries[scope.session] = scope to value
         if (entries.size > 8) entries.remove(entries.keys.first())
+    }
+}
+
+private data class ModeReminderStamp(val mode: AgentMode, val fingerprint: ByteArray)
+
+internal class ModeReminderCache {
+    private val cache = TurnCache<ModeReminderStamp>()
+
+    @Synchronized
+    fun take(session: String?, root: String, mode: AgentMode, text: String?): String? {
+        if (session.isNullOrBlank()) return text
+        val scope = TurnScope(session, root, "mode-reminder")
+        val fingerprint = historyDigest(emptyList(), listOf(text.orEmpty()))
+        val previous = cache[scope]
+        if (previous?.mode == mode && fingerprint.contentEquals(previous.fingerprint)) return null
+        cache[scope] = ModeReminderStamp(mode, fingerprint)
+        return text
     }
 }
 

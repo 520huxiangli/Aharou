@@ -509,20 +509,8 @@ class WeixinIlinkClient @Inject constructor(
     override suspend fun downloadAttachment(cfg: ImChannelConfig, attachment: ImAttachment): File? {
         val c = cfg.requireWeixin()
         val url = attachment.url?.takeIf { it.isNotBlank() } ?: return null
-        val target = File(context.cacheDir, "weixin_${System.currentTimeMillis()}_${attachment.fileName.ifBlank { "file" }}")
-        val request = Request.Builder().url(url).get().build()
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                clientFor(c).newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return@use null
-                    val body = response.body ?: return@use null
-                    target.outputStream().use { out -> body.byteStream().copyTo(out) }
-                    target
-                }
-            }.getOrElse {
-                if (it is CancellationException) throw it
-                null
-            }
+        return downloadImTemp(context.cacheDir, "weixin_", attachment.fileName) {
+            clientFor(c).newCall(Request.Builder().url(url).get().build()).execute()
         }
     }
 

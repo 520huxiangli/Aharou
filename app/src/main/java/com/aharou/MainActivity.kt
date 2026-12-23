@@ -1000,6 +1000,7 @@ fun AppNavigation(
                         // 大屏返回聊天页后侧栏本就常驻，不再弹 modal 抽屉。
                         if (!expanded) scope.launch { drawerState.open() }
                     },
+                    onRestartOnboarding = { navController.popBackStack("chat", false); onboardingCoordinator.resetAndStart() },
                     onStopAllAndCloseTerminal = { agentViewModel.stopAllAndCloseTerminal() },
                     onboardingStep = onboardingUiState.step.takeIf { onboardingUiState.active },
                     onOnboardingModelAdded = {
@@ -1265,6 +1266,7 @@ fun AppNavigation(
 
     // 首次启动引导覆层（覆盖所有路由之上，全程常驻顶层，页面切换平滑过渡绝不闪烁）。
     if (onboardingUiState.active) {
+        androidx.activity.compose.BackHandler { onboardingCoordinator.skip() }
         OnboardingOverlay(
             stateHolder = onboardingStateHolder,
             coordinator = onboardingCoordinator,

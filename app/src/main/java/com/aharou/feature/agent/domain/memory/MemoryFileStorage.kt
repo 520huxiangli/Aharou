@@ -65,7 +65,7 @@ internal object MemoryFileStorage {
      * 归档、恢复归档这类「内容原样搬运」的写入不传版本，走无条件分支。
      */
     fun write(file: File, content: String, expectedVersion: String? = null): Boolean = synchronized(lock) {
-        if (isSoulFile(file)) return@synchronized false
+        if (Files.isSymbolicLink(file.toPath()) || isSoulFile(file)) return@synchronized false
         if (expectedVersion != null) {
             val current = runCatching { if (file.isFile) file.readText() else null }.getOrNull()
             if (conflictOf(file.nameWithoutExtension, expectedVersion, current) != null) {
@@ -103,9 +103,11 @@ internal object MemoryFileStorage {
     }
 
     fun merge(
-        group: List<Memory>, name: String, description: String, content: String
+        group: List<Memory>, name: String, description: String, content: String, type: MemoryType? = null
     ): Boolean = synchronized(lock) {
-        if (group.size < 2 || group.any { it.pending || it.file == null }) return@synchronized false
+        if (type == MemoryType.DIGEST || group.size < 2 ||
+            group.any { it.pending || it.file == null || it.type == MemoryType.DIGEST }
+        ) return@synchronized false
         val first = group.first()
         if (group.any { it.scope != first.scope || it.type != first.type || it.expiresAt != first.expiresAt }) {
             return@synchronized false
@@ -116,22 +118,16 @@ internal object MemoryFileStorage {
         if (files.any { it.parentFile != root } || files.distinct().size != files.size) return@synchronized false
         // 组员在读取后是否被改过：重新解析（含版本）与调用方手里的比对，不一致就整簇放弃。
         if (group.any { MemoryParser.parse(it.file!!, it.scope) != it }) return@synchronized false
-        val target = MemorySource.resolveMemoryFile(root, name)
-        if (isSoulFile(target)) return@synchronized false
-        val outsideGroup = root.listFiles()?.any {
-            it !in files && (it.name.equals(target.name, ignoreCase = true) ||
-                (it.isFile && it.extension == "md" &&
-                    MemoryParser.parse(it, first.scope)?.name.equals(name, ignoreCase = true)))
-        } ?: return@synchronized false
-        if (outsideGroup) return@synchronized false
-        for (file in files) {
-            if (MemorySource.archiveExistingFile(root, file.nameWithoutExtension) == null) return@synchronized false
+        val target = MemorySource.writableTarget(root, name, first.scope) ?: return@synchronized false
+        if (target.exists() && target !in files) return@synchronized false
+        for (member in group) {
+            if (MemorySource.archiveFile(root, member.file!!, member.name, member.version) == null) return@synchronized false
         }
         val payload = MemoryParser.format(
             name,
             description,
             content,
-            first.type,
+            type ?: first.type,
             group.flatMap { it.keywords }.distinct(),
             first.expiresAt,
             avoid = group.any { it.avoid }
@@ -144,7 +140,7 @@ internal object MemoryFileStorage {
         deleted
     }
 
-    private val syncMarker = Regex("\\s*\\[待确认 \\d{4}-\\d{2}-\\d{2}，与(?:本机|远端)版本冲突\\]\\s*$")
+    private val syncMarker = MemoryConflictSide.trailingMarker
 
     private fun remoteArchive(file: File) =
         File(File(file.parentFile, MemorySource.ARCHIVE_DIR), "remote-${file.name}")
@@ -167,7 +163,7 @@ internal object MemoryFileStorage {
             val root = file.parentFile ?: return@synchronized MemoryWriteResult.Failure("SAVE_FAILED", "记忆目录不可用")
             val archive = remoteArchive(file)
             if (isSoulFile(file) || Files.isSymbolicLink(file.toPath()) || archive.isLinkedArchive() ||
-                MemorySource.resolveMemoryFile(root, file.nameWithoutExtension) != file
+                MemorySource.writableTarget(root, local.name, local.scope) != file
             ) return@synchronized MemoryWriteResult.Failure("PROTECTED_FILE", "记忆路径不可用")
 
             val current = MemoryParser.parse(file, local.scope)
@@ -197,9 +193,10 @@ internal object MemoryFileStorage {
             // 选边是整条替换；普通保存的 null 表示沿用本机值，不能拿它表达远端没有过期时间。
             val payload = MemoryParser.format(
                 current.name, chosen.description, chosen.content,
-                chosen.type, chosen.keywords, chosen.expiresAt, pending = false, avoid = chosen.avoid
+                chosen.type, chosen.keywords.filterNot { it.startsWith("conflict:") }, chosen.expiresAt,
+                pending = false, avoid = chosen.avoid
             )
-            commit(file, payload, archiveCurrent = true)
+            commit(file, payload, current)
         }
 
     fun save(
@@ -233,53 +230,56 @@ internal object MemoryFileStorage {
         expiresAt: Long?,
         pending: Boolean?,
         keywords: List<String>?,
-        expectedVersion: String?
+        expectedVersion: String?,
+        internalDigest: Boolean = false
     ): MemoryWriteResult = synchronized(lock) {
         try {
-            val file = MemorySource.resolveMemoryFile(root, name)
-            if (isSoulFile(file)) {
+            if (isSoulFile(name) || isSoulFile(MemorySource.resolveMemoryFile(root, name))) {
                 return@synchronized MemoryWriteResult.Failure(
                     "PROTECTED_FILE",
                     "SOUL.md 是人格文件，frontmatter 用 icon/style/lang；用记忆格式写会抹掉头像与风格。改人格请直接写文件或在设置里改"
                 )
             }
+            val file = MemorySource.writableTarget(root, name, scope)
+                ?: return@synchronized MemoryWriteResult.Failure("PROTECTED_FILE", "记忆路径不可用")
             val currentText = if (file.isFile) file.readText() else null
             conflictOf(name, expectedVersion, currentText)?.let { return@synchronized it }
             val existing = if (currentText != null) {
-                MemoryParser.parse(file, scope)
-                    ?: return@synchronized MemoryWriteResult.Failure("SAVE_FAILED", "已有记忆文件解析失败，未覆盖")
+                MemoryParser.parse(file, scope)?.also { parsed ->
+                    if (parsed.version != MemoryFileStorage.versionOf(currentText)) {
+                        return@synchronized MemoryWriteResult.VersionConflict(name, parsed.version, parsed.content)
+                    }
+                } ?: return@synchronized MemoryWriteResult.Failure("SAVE_FAILED", "已有记忆文件解析失败，未覆盖")
             } else {
                 null
             }
-            // 摘要（digest）是压缩留档，正文只能由 [MemoryDigestWriter] 写入；普通保存把它的 type
-            // 改成别的类型，那段被压掉的历史就会以「现行知识」的身份重新进注入清单，等于把留档
-            // 当知识用。改内容不改类型则放行：人工编辑、摘要二次整理走这条。
-            if (existing?.type == MemoryType.DIGEST && type != null && type != MemoryType.DIGEST) {
-                return@synchronized MemoryWriteResult.Failure(
-                    "DIGEST_PROTECTED", "「${existing.name}」是上下文压缩摘要，不能改成其它类型"
-                )
-            }
+            if (existing?.type == MemoryType.DIGEST ||
+                (type == MemoryType.DIGEST && !(internalDigest && expectedVersion == MemorySource.VERSION_NEW))
+            ) return@synchronized MemoryWriteResult.Failure("DIGEST_PROTECTED", "DIGEST_PROTECTED")
+            val confirming = existing?.pending == true && pending == false
+            val tags = keywords ?: existing?.keywords
             val payload = MemoryParser.format(
-                MemorySource.sanitizeName(name), description, content,
+                existing?.name ?: MemorySource.sanitizeName(name),
+                if (confirming) description.replace(syncMarker, "") else description, content,
                 type ?: existing?.type,
-                keywords ?: existing?.keywords,
+                if (confirming) tags?.filterNot { it.startsWith("conflict:") } else tags,
                 expiresAt ?: existing?.expiresAt,
                 pending ?: existing?.pending ?: false,
                 avoid = existing?.avoid ?: false
             )
             if (currentText == payload) return@synchronized MemoryWriteResult.Success
-            commit(file, payload, archiveCurrent = currentText != null)
+            commit(file, payload, existing)
         } catch (e: Exception) {
             FileLogger.w("MemoryFileStorage", "保存记忆失败: $name", e)
             MemoryWriteResult.Failure("SAVE_FAILED", "保存记忆失败: ${e.message}")
         }
     }
 
-    private fun commit(file: File, payload: String, archiveCurrent: Boolean): MemoryWriteResult {
-        if (archiveCurrent && MemorySource.archiveExistingFile(file.parentFile!!, file.nameWithoutExtension) == null) {
+    private fun commit(file: File, payload: String, current: Memory?): MemoryWriteResult {
+        if (current != null && MemorySource.archiveFile(file.parentFile!!, file, current.name, current.version) == null) {
             return MemoryWriteResult.Failure("SAVE_ARCHIVE_FAILED", "归档旧版记忆失败，原文未修改")
         }
-        return if (write(file, payload)) MemoryWriteResult.Success
+        return if (write(file, payload, current?.version ?: MemorySource.VERSION_NEW)) MemoryWriteResult.Success
         else MemoryWriteResult.Failure("SAVE_WRITE_FAILED", "写入记忆文件失败，原文未修改")
     }
 }

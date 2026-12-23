@@ -177,12 +177,13 @@ class AnthropicAdapter @Inject constructor(
         }
 
         val url = resolveApiUrl()
-        val (thinking, outputConfig) = buildThinkingConfig(reasoningEffort)
+        val limit = maxOutputTokens?.takeIf { it > 0 } ?: DEFAULT_MAX_TOKENS
+        val (thinking, outputConfig) = buildThinkingConfig(reasoningEffort, limit)
         val request = AnthropicMessageRequest(
             model = model,
             messages = anthropicMessages,
             system = buildSystemPayload(systemPrompt),
-            max_tokens = resolveMaxTokens(thinking),
+            max_tokens = limit,
             temperature = if (thinking != null) null else temperature,
             thinking = thinking,
             output_config = outputConfig,
@@ -271,12 +272,13 @@ class AnthropicAdapter @Inject constructor(
         }
 
         val url = resolveApiUrl()
-        val (thinking, outputConfig) = buildThinkingConfig(reasoningEffort)
+        val limit = maxOutputTokens?.takeIf { it > 0 } ?: DEFAULT_MAX_TOKENS
+        val (thinking, outputConfig) = buildThinkingConfig(reasoningEffort, limit)
         val request = AnthropicMessageRequest(
             model = model,
             messages = anthropicMessages,
             system = buildSystemPayload(systemPrompt),
-            max_tokens = resolveMaxTokens(thinking),
+            max_tokens = limit,
             temperature = if (thinking != null) null else temperature,
             thinking = thinking,
             output_config = outputConfig,
@@ -359,9 +361,11 @@ class AnthropicAdapter @Inject constructor(
                         try {
                             when (obj.get("type")?.asString) {
                                 "error" -> {
-                                    val errObj = obj.getAsJsonObject("error")
-                                    val code = errObj?.get("type")?.takeIf { !it.isJsonNull }?.asString
-                                    val msg = errObj?.get("message")?.takeIf { !it.isJsonNull }?.asString ?: "未知错误"
+                                    val error = obj.get("error")
+                                    val errObj = error?.takeIf { it.isJsonObject }?.asJsonObject
+                                    val code = errObj?.get("type")?.takeIf { it.isJsonPrimitive }?.asString
+                                    val msg = errObj?.get("message")?.takeIf { it.isJsonPrimitive }?.asString
+                                        ?: error?.takeIf { it.isJsonPrimitive }?.asString ?: "未知错误"
                                     throw StreamApiException(code, msg)
                                 }
                                 "message_start" -> {
@@ -489,6 +493,8 @@ class AnthropicAdapter @Inject constructor(
                             }
                         } catch (e: CancellationException) {
                             throw e
+                        } catch (e: StreamApiException) {
+                            throw e
                         } catch (e: Exception) {
                             coroutineContext.ensureActive()
                             // 该行 SSE 解析失败，跳过；不影响已累积文本与后续行。
@@ -541,16 +547,6 @@ class AnthropicAdapter @Inject constructor(
         )
     }
 
-    /**
-     * 最大输出 token：优先用模型元数据的输出上限，缺失时回退 [DEFAULT_MAX_TOKENS]。
-     * 开启 thinking 时思考预算计入 max_tokens，须留出正文空间，故不得低于预算 + [MIN_CONTENT_TOKENS]。
-     */
-    private fun resolveMaxTokens(thinking: AnthropicThinkingConfig?): Int {
-        val limit = maxOutputTokens?.takeIf { it > 0 } ?: DEFAULT_MAX_TOKENS
-        val budget = thinking?.budget_tokens ?: return limit
-        return maxOf(limit, budget + MIN_CONTENT_TOKENS)
-    }
-
     /** thinking / redacted_thinking 块原样序列化为快照；无块时 null。 */
     private fun encodeThinkingBlocks(blocks: List<AnthropicContentBlock>): String? =
         blocks.takeIf { it.isNotEmpty() }?.let { gson.toJson(it) }
@@ -570,7 +566,7 @@ class AnthropicAdapter @Inject constructor(
      * - 旧模型（4.5 及更早，仅 budget_tokens）：low/medium/high 映射 1024/4096/8192（须小于 max_tokens），
      *   xhigh/max 归一到 high。
      */
-    private fun buildThinkingConfig(reasoningEffort: String?): Pair<AnthropicThinkingConfig?, AnthropicOutputConfig?> {
+    private fun buildThinkingConfig(reasoningEffort: String?, limit: Int): Pair<AnthropicThinkingConfig?, AnthropicOutputConfig?> {
         if (reasoningEffort == null) return null to null
         if (supportsAdaptiveThinking()) {
             if (reasoningEffort == "none") {
@@ -579,12 +575,15 @@ class AnthropicAdapter @Inject constructor(
             return AnthropicThinkingConfig(type = "adaptive", display = "summarized") to AnthropicOutputConfig(effort = reasoningEffort)
         }
         val budget = when (reasoningEffort) {
-            "low" -> 1024
+            "low" -> MIN_THINKING_TOKENS
             "medium" -> 4096
             "high", "xhigh", "max" -> 8192
             else -> return null to null
         }
-        return AnthropicThinkingConfig(type = "enabled", budget_tokens = budget) to null
+        // 思考也计入输出上限；短输出模型留一半给正文，放不下最低思考预算时省略。
+        val available = limit - minOf(CONTENT_RESERVE, limit / 2)
+        if (available < MIN_THINKING_TOKENS) return null to null
+        return AnthropicThinkingConfig(type = "enabled", budget_tokens = minOf(budget, available)) to null
     }
 
     /** 是否支持 adaptive thinking：4.6+ 及 5 系（claude-<family>-4-6/4-7/4-8 或主版本 5）。 */
@@ -816,8 +815,8 @@ class AnthropicAdapter @Inject constructor(
         /** 模型元数据缺输出上限时的兜底最大输出 token。 */
         const val DEFAULT_MAX_TOKENS = 16384
 
-        /** 开启 thinking 时为正文预留的最小 token 数（max_tokens 必须大于思考预算）。 */
-        const val MIN_CONTENT_TOKENS = 4096
+        const val CONTENT_RESERVE = 4096
+        const val MIN_THINKING_TOKENS = 1024
 
         /** OAuth 登录凭据要求的 anthropic-beta 条目（Claude Code 同款）。 */
         const val OAUTH_BETA = "oauth-2025-04-20"

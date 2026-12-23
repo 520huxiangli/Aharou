@@ -7,6 +7,9 @@ import com.aharou.feature.agent.data.local.dao.ChatSessionDao
 import com.aharou.feature.agent.data.local.entity.AgentMessageEntity
 import com.aharou.feature.agent.data.local.entity.AgentTaskEntity
 import com.aharou.feature.agent.data.local.entity.AgentTaskStatus
+import com.aharou.feature.agent.domain.subagent.SubAgentConclusionJudge
+import com.aharou.feature.agent.domain.subagent.SubAgentTermination
+import com.aharou.feature.agent.domain.subagent.SubAgentVerdict
 import com.aharou.feature.agent.domain.subagent.SubAgentEvent
 import com.aharou.feature.agent.domain.subagent.SubAgentEventBus
 import com.aharou.feature.agent.domain.subagent.SubAgentEventType
@@ -58,6 +61,27 @@ class SubAgentTaskTracker @Inject constructor(
             } catch (error: Throwable) {
                 ready.completeExceptionally(error)
                 FileLogger.e(TAG, "断点恢复失败", error)
+            }
+        }
+    }
+
+    override suspend fun deliveryBlocker(sessionId: String): SubAgentVerdict? {
+        ready.await()
+        return lock(sessionId).withLock {
+            if (eventBus.currentRun(sessionId) != null) {
+                return@withLock SubAgentConclusionJudge.runtimeBlocker(SubAgentEventType.RUN_STARTED)
+            }
+            val event = eventBus.terminalEvent(sessionId)
+            if (event != null) {
+                return@withLock SubAgentConclusionJudge.runtimeBlocker(event.type)
+                    ?: if (event.accepted == false) SubAgentVerdict(SubAgentTermination.UNVERIFIED, false, "本轮未通过交付判定") else null
+            }
+            when (agentTaskDao.getById(sessionId)?.status) {
+                AgentTaskStatus.FAILED.name -> SubAgentConclusionJudge.runtimeBlocker(SubAgentEventType.FAILED)
+                AgentTaskStatus.CANCELLED.name -> SubAgentConclusionJudge.runtimeBlocker(SubAgentEventType.STOPPED)
+                AgentTaskStatus.RUNNING.name -> SubAgentConclusionJudge.runtimeBlocker(SubAgentEventType.RUN_STARTED)
+                AgentTaskStatus.INTERRUPTED.name -> SubAgentVerdict(SubAgentTermination.INTERRUPTED, false, INTERRUPTED_RESULT)
+                else -> null
             }
         }
     }

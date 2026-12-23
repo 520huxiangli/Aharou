@@ -7,6 +7,8 @@ package com.aharou.feature.agent.domain.subagent
  * 事实（结论是否为空、写入有没有被拦或最终失败、是否自述未完成）落成明确的终止原因。
  */
 enum class SubAgentTermination {
+    RUNNING, RUN_FAILED, STOPPED, INTERRUPTED, UNVERIFIED,
+
     /** 有可交付结论，且没有未落盘的写入。 */
     DELIVERED,
 
@@ -41,6 +43,15 @@ data class SubAgentEvidence(
 )
 
 object SubAgentConclusionJudge {
+    fun runtimeBlocker(type: SubAgentEventType): SubAgentVerdict? = when (type) {
+        SubAgentEventType.SPAWNED, SubAgentEventType.RUN_STARTED ->
+            SubAgentVerdict(SubAgentTermination.RUNNING, false, "本轮仍在执行")
+        SubAgentEventType.FAILED -> SubAgentVerdict(SubAgentTermination.RUN_FAILED, false, "本轮运行失败，产出待核对")
+        SubAgentEventType.STOPPED, SubAgentEventType.DELETED ->
+            SubAgentVerdict(SubAgentTermination.STOPPED, false, "本轮已停止")
+        else -> null
+    }
+
 
     /**
      * 只收第一人称交接 / 未完成语义。刻意不收「写入失败」「需要审批」这类现象描述词——
@@ -54,10 +65,10 @@ object SubAgentConclusionJudge {
     )
 
     fun judge(conclusion: String, evidence: SubAgentEvidence, claimDowngraded: Boolean): SubAgentVerdict {
-        if (conclusion.isBlank()) {
+        if (conclusion.isBlank() || conclusion.trim().trimEnd('。', '.', '！', '!').lowercase() in setOf("已完成", "完成", "done", "completed")) {
             return SubAgentVerdict(
                 SubAgentTermination.EMPTY_CONCLUSION, false,
-                "没有产出结论文本，不能据此判定任务完成"
+                "没有可核对的结论正文，不能据此判定任务完成"
             )
         }
         if (evidence.blockedWrites.isNotEmpty()) {

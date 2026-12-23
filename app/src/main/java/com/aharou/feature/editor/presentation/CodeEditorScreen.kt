@@ -518,7 +518,17 @@ fun CodeEditorScreen(
                 // 有语言服务器（Lua 等）时换上挂着 LSP 的编辑器语言，TextMate 继续负责着色；
                 // 没装服务器 / 非收录语言则不上，保持原语言。
                 val lspEditor = editorRef.value
-                LaunchedEffect(lspEditor, activePath, surfaceState.scopeName) {
+                LaunchedEffect(lspEditor, activePath) {
+                    val attachedEditor = lspEditor ?: return@LaunchedEffect
+                    try {
+                        kotlinx.coroutines.awaitCancellation()
+                    } finally {
+                        viewModel.detachLsp(attachedEditor, activePath)
+                    }
+                }
+                val lspRevision by viewModel.lspRevision.collectAsStateWithLifecycle()
+                LaunchedEffect(lspEditor, activePath, surfaceState.scopeName, lspRevision) {
+                    lspAttached = false
                     val editor = lspEditor ?: return@LaunchedEffect
                     val scope = surfaceState.scopeName ?: return@LaunchedEffect
                     lspAttached = viewModel.attachLsp(editor, TextMateLanguage.create(scope, false))

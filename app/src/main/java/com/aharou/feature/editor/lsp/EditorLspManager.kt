@@ -14,9 +14,13 @@ import io.github.rosemoe.sora.lang.Language
 import io.github.rosemoe.sora.lsp.editor.LspEditor
 import io.github.rosemoe.sora.lsp.editor.LspProject
 import io.github.rosemoe.sora.widget.CodeEditor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
@@ -82,6 +86,8 @@ class EditorLspManager @Inject constructor(
      * 第二次再抢必然失败并把第一次的成功结果覆盖成 false（2026-10-07 实测：顶栏箭头不出现）。
      */
     private val attachLock = Mutex()
+    private val revision = kotlinx.coroutines.flow.MutableStateFlow(0L)
+    val serverRevision: kotlinx.coroutines.flow.StateFlow<Long> = revision
 
     /** 已挂到语言服务器上的文件：容器内绝对路径 → 编辑器实例，供主动请求（如查定义）复用同一条连接。 */
     private val editors = ConcurrentHashMap<String, LspEditor>()
@@ -187,24 +193,52 @@ class EditorLspManager @Inject constructor(
         }
         val absolutePath = pathHomeResolver.expandHome(containerFilePath)
         return attachLock.withLock {
-            // 已经挂上就直接算成功：重复触发不能再抢名额，也不能把已有连接推翻。
-            editors[absolutePath]?.takeIf { it.isConnected }?.let { return@withLock true }
-            runCatching {
+            currentCoroutineContext().ensureActive()
+            editors[absolutePath]?.let { attached ->
+                if (attached.editor === editor && attached.isConnected) return@withLock true
+                releaseLocked(absolutePath, attached)
+            }
+            var connected = false
+            try {
                 val lspEditor = withContext(Dispatchers.Main) {
-                    project().getOrCreateEditor(absolutePath).also { lspEditor ->
-                        lspEditor.wrapperLanguage = wrapper
-                        lspEditor.editor = editor
-                        editors[absolutePath] = lspEditor
+                    project().createEditor(absolutePath).also { created ->
+                        // 主线程绑定中途失败或返回前被取消时，finally 仍需找到本次创建的实例。
+                        editors[absolutePath] = created
+                        created.wrapperLanguage = wrapper
+                        created.editor = editor
                     }
                 }
-                lspEditor.connect(throwException = false).also { ok ->
-                    // connect 失败是静默的（不抛异常也不返回原因），这里补上，否则挂不上时无从查起。
-                    if (!ok) FileLogger.w(TAG, "挂载 LSP 未成功（connect 返回 false）: $containerFilePath")
-                }
-            }.getOrElse { e ->
+                val ok = lspEditor.connect(throwException = false)
+                currentCoroutineContext().ensureActive()
+                if (!ok) FileLogger.w(TAG, "挂载 LSP 未成功（connect 返回 false）: $containerFilePath")
+                connected = ok
+                ok
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
                 FileLogger.w(TAG, "挂载 LSP 失败: $containerFilePath", e)
                 false
+            } finally {
+                if (!connected) editors[absolutePath]?.let { releaseLocked(absolutePath, it) }
             }
+        }
+    }
+
+    // 页面在已取消的 LaunchedEffect 的 finally 里解绑，等待挂载锁也要免于取消。
+    suspend fun detach(editor: CodeEditor, containerFilePath: String) = withContext(NonCancellable) {
+        val absolutePath = pathHomeResolver.expandHome(containerFilePath)
+        attachLock.withLock {
+            val attached = editors[absolutePath] ?: return@withLock
+            if (attached.editor === editor) releaseLocked(absolutePath, attached)
+        }
+    }
+
+    private suspend fun releaseLocked(absolutePath: String, attached: LspEditor) {
+        if (!editors.remove(absolutePath, attached)) return
+        // dispose 会从所属项目按 URI 移除编辑器，须等旧实例释放完才能创建同路径的新实例。
+        withContext(NonCancellable) {
+            runCatching { attached.disposeAsync() }
+                .onFailure { FileLogger.w(TAG, "释放 LSP 编辑器失败: $absolutePath", it) }
         }
     }
 
@@ -275,12 +309,14 @@ class EditorLspManager @Inject constructor(
     }
 
     /** 停掉所有语言服务器（容器 profile 变化、工作区切换时调用，避免旧进程钉在旧 rootfs 上）。 */
-    fun closeAll() {
+    private suspend fun closeAll() = attachLock.withLock {
         projects.values.forEach { runCatching { it.closeAllEditors() } }
         projects.clear()
         editors.clear()
+        revision.value++
         // 正常关闭后扫一遍残留：closeAllEditors 走 killProcessTree，个别子进程可能漏网。
         scope.launch { runCatching { reapOrphanServers() } }
+        Unit
     }
 
     /**

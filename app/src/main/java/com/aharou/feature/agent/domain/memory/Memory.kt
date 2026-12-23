@@ -46,6 +46,15 @@ enum class MemoryScope {
     GLOBAL, PROJECT
 }
 
+private val projectUsageScopes = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+internal fun Memory.usageScopeKey(): String {
+    if (scope == MemoryScope.GLOBAL) return scope.name
+    val dir = file?.parentFile?.absolutePath ?: return scope.name
+    // 用量表会把键转小写，按实际目录取指纹，隔开不同工作区和仅大小写不同的路径。
+    return projectUsageScopes.computeIfAbsent(dir) { "PROJECT:${MemoryFileStorage.versionOf(it)}" }
+}
+
 /**
  * 记忆分类。决定条目「值不值得常驻提示词」——这是清单瘦身的主要手段：
  * 跨会话仍然成立的知识进清单，一次性事件只留文件供按需读取。

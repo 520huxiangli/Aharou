@@ -1,0 +1,14 @@
+<resources>
+    <string name="about_restart_onboarding">Restart the tutorial</string>
+    <string name="settings_category_data_diagnostics">Data and diagnostics</string>
+    <string name="remote_ask_ai_disabled">Remote AI questions are currently disabled on this device. Use send_message to contact the local user, or ask them to enable this option in cross-device collaboration settings.</string>
+    <string name="knowledge_workspace_title">Workspace knowledge base</string>
+    <string name="knowledge_publish_missing">The current workspace has no knowledge directory.</string>
+    <string name="knowledge_publish_clone_failed">Could not clone the community repository: %1$s</string>
+    <string name="knowledge_publish_unpack_failed">Could not unpack the knowledge base: %1$s</string>
+    <string name="knowledge_publish_push_failed">Could not push the knowledge base: %1$s</string>
+    <string name="knowledge_publish_denied">You do not have write access to the community repository. Set up your cnb.cool account in Credentials and identity in Settings.</string>
+    <string name="knowledge_publish_auth_failed">Git credentials are missing or invalid. Check your account in Credentials and identity in Settings.</string>
+    <string name="knowledge_publish_failed">Could not upload the knowledge base</string>
+    <string name="knowledge_publish_success">Uploaded %1$s</string>
+</resources>

@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -78,7 +77,13 @@ import sh.calvin.reorderable.rememberReorderableLazyListState
  * - [number] = null：新建一条编号片段
  * - 非 null：编辑该编号最终生效的片段
  */
-internal data class PromptEditTarget(val number: Int? = null)
+internal data class PromptEditTarget(
+    val number: Int? = null,
+    val token: Long = System.nanoTime(),
+    val projectRoot: String? = null,
+    val rootCaptured: Boolean = false,
+    val fragment: PromptFragment? = null
+)
 
 /**
  * 提示词页：顶部是「完全禁用内置提示词」开关与「重置自定义提示词」，下面是按编号列出的生效片段。
@@ -90,7 +95,6 @@ internal data class PromptEditTarget(val number: Int? = null)
 internal fun PromptsSection(
     state: PromptsUiState,
     onOpenFragment: (PromptFragment) -> Unit,
-    onDeleteFragment: (Int) -> Unit,
     onReorder: (List<PromptFragment>) -> Unit,
     onToggleBuiltinDisabled: (Boolean) -> Unit,
     onToggleFragment: (Int, Boolean) -> Unit,
@@ -100,16 +104,26 @@ internal fun PromptsSection(
 ) {
     // 只有项目层与全局层可删；没有自定义片段时重置入口置灰。
     val customCount = state.fragments.count { it.editable }
-    var showResetConfirm by remember { mutableStateOf(false) }
-    val selection = rememberListSelectionState()
+    var showResetConfirm by remember(state.projectRoot) { mutableStateOf(false) }
+    var resetRoot by remember(state.projectRoot) { mutableStateOf(state.projectRoot) }
+    var resetTargets by remember(state.projectRoot) { mutableStateOf(emptyList<PromptFragment>()) }
+    val selection = androidx.compose.runtime.key(state.projectRoot) { rememberListSelectionState() }
     // 内置片段不可删，不在多选候选里：全选也只选可删的那些
     val selectionIds = state.fragments.filter { it.editable }.map { it.number.toString() }
     LaunchedEffect(selectionIds) { selection.retain(selectionIds) }
-    var showBatchDelete by remember { mutableStateOf(false) }
+    var batchTargets by remember(state.projectRoot) { mutableStateOf<List<PromptFragment>?>(null) }
     // 正在编辑的按需片段（底栏里改正文）
     var editingAux by remember { mutableStateOf<PromptAuxFragment?>(null) }
 
     Column(modifier = Modifier.fillMaxSize()) {
+        state.operationError?.let {
+            Text(
+                text = stringResource(if (it == "read") R.string.editor_load_failed else R.string.editor_save_failed),
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(horizontal = Spacing.lg, vertical = Spacing.xs)
+            )
+        }
         if (selection.selectionMode) {
             SelectionActionBar(
                 selectedCount = selection.selectedCount,
@@ -123,7 +137,9 @@ internal fun PromptsSection(
                     SelectionAction(
                         icon = FeatherIcons.Trash2,
                         label = stringResource(R.string.common_delete),
-                        onClick = { showBatchDelete = true },
+                        onClick = {
+                            batchTargets = state.fragments.filter { it.editable && it.number.toString() in selection.selectedIds }
+                        },
                         destructive = true
                     )
                 )
@@ -148,7 +164,11 @@ internal fun PromptsSection(
                     title = stringResource(R.string.prompts_reset_custom),
                     subtitle = stringResource(R.string.prompts_reset_custom_hint),
                     enabled = customCount > 0,
-                    onClick = { showResetConfirm = true }
+                    onClick = {
+                        resetRoot = state.projectRoot
+                        resetTargets = state.resetTargets
+                        showResetConfirm = true
+                    }
                 )
             }
             // 长按已被拖拽排序占用，多选入口只能放在列表上方
@@ -182,12 +202,13 @@ internal fun PromptsSection(
         } else {
             PromptList(
                 fragments = state.fragments,
+                orderRevision = state.orderRevision,
                 auxFragments = state.auxFragments,
                 blocks = state.blocks,
                 selection = selection,
                 builtinDisabled = state.builtinDisabled,
                 onOpenFragment = onOpenFragment,
-                onDeleteFragment = onDeleteFragment,
+                onDeleteFragment = { promptsViewModel.deleteFragments(state.projectRoot, listOf(it)) },
                 onReorder = onReorder,
                 onToggleFragment = onToggleFragment,
                 onToggleBlock = { block, enabled -> promptsViewModel.setBlockEnabled(block, enabled) },
@@ -197,17 +218,15 @@ internal fun PromptsSection(
         }
     }
 
-    if (showBatchDelete) {
-        val numbers = selection.selectedIds.mapNotNull { it.toIntOrNull() }
+    batchTargets?.let { targets ->
         BatchDeleteConfirmDialog(
             title = stringResource(R.string.common_delete),
-            message = stringResource(R.string.common_batch_delete_confirm, numbers.size),
+            message = stringResource(R.string.common_batch_delete_confirm, targets.size),
             onConfirm = {
-                showBatchDelete = false
-                selection.exit()
-                promptsViewModel.deleteFragments(numbers)
+                batchTargets = null
+                promptsViewModel.deleteFragments(state.projectRoot, targets) { saved -> if (saved) selection.exit() }
             },
-            onDismiss = { showBatchDelete = false }
+            onDismiss = { batchTargets = null }
         )
     }
 
@@ -219,7 +238,7 @@ internal fun PromptsSection(
             confirmButton = {
                 TextButton(onClick = {
                     showResetConfirm = false
-                    promptsViewModel.resetCustomFragments()
+                    promptsViewModel.deleteFragments(resetRoot, resetTargets, reset = true)
                 }) { Text(stringResource(R.string.common_delete)) }
             },
             dismissButton = {
@@ -231,15 +250,27 @@ internal fun PromptsSection(
     }
 
     editingAux?.let { aux ->
+        val root = remember(aux) { state.projectRoot }
+        var busy by remember(aux) { mutableStateOf(false) }
+        var failed by remember(aux) { mutableStateOf(false) }
         TextContentEditorSheet(
             key = aux.name,
             title = aux.name,
             hint = stringResource(R.string.prompts_aux_editor_hint),
             initialContent = aux.content,
-            onDismiss = { editingAux = null },
+            busy = busy,
+            failed = failed,
+            onDismiss = { if (!busy) editingAux = null },
             onSave = { content ->
-                promptsViewModel.saveAuxFragment(aux.name, content)
-                editingAux = null
+                if (!busy) {
+                    busy = true
+                    failed = false
+                    promptsViewModel.saveAuxFragment(aux.name, content, aux, root) { saved ->
+                        busy = false
+                        failed = !saved
+                        if (saved) editingAux = null
+                    }
+                }
             }
         )
     }
@@ -252,24 +283,29 @@ internal fun PromptsSection(
 @Composable
 private fun PromptList(
     fragments: List<PromptFragment>,
+    orderRevision: Long,
     auxFragments: List<PromptAuxFragment>,
     blocks: List<InjectionBlockState>,
     selection: ListSelectionState,
     builtinDisabled: Boolean,
     onOpenFragment: (PromptFragment) -> Unit,
-    onDeleteFragment: (Int) -> Unit,
+    onDeleteFragment: (PromptFragment) -> Unit,
     onReorder: (List<PromptFragment>) -> Unit,
     onToggleFragment: (Int, Boolean) -> Unit,
     onToggleBlock: (InjectionBlock, Boolean) -> Unit,
     onToggleAux: (PromptAuxFragment, Boolean) -> Unit,
     onOpenAux: (PromptAuxFragment) -> Unit
 ) {
-    var localFragments by remember { mutableStateOf(fragments) }
-    LaunchedEffect(fragments) { localFragments = fragments }
+    var localFragments by remember(orderRevision, fragments) { mutableStateOf(fragments) }
 
     val listState = rememberLazyListState()
     val reorderableState = rememberReorderableLazyListState(listState) { from, to ->
-        localFragments = localFragments.toMutableList().apply { add(to.index, removeAt(from.index)) }
+        // 列表下标包含区块标题和开关，不能直接用来移动片段。
+        val source = localFragments.indexOfFirst { it.stableReorderKey == from.key }
+        val target = localFragments.indexOfFirst { it.stableReorderKey == to.key }
+        if (source >= 0 && target >= 0 && source != target) {
+            localFragments = localFragments.toMutableList().apply { add(target, removeAt(source)) }
+        }
     }
     val hapticFeedback = LocalHapticFeedback.current
 
@@ -296,14 +332,8 @@ private fun PromptList(
                 SettingsGroupHeader(text = stringResource(R.string.prompts_fragments_title))
             }
         }
-        itemsIndexed(
-            items = localFragments,
-            key = { index, fragment ->
-                "${fragment.stableReorderKey}:${localFragments.take(index).count { it.stableReorderKey == fragment.stableReorderKey }}"
-            }
-        ) { index, fragment ->
-            val rowKey = "${fragment.stableReorderKey}:${localFragments.take(index).count { it.stableReorderKey == fragment.stableReorderKey }}"
-            ReorderableItem(state = reorderableState, key = rowKey) { isDragging ->
+        items(items = localFragments, key = { it.stableReorderKey }) { fragment ->
+            ReorderableItem(state = reorderableState, key = fragment.stableReorderKey) { isDragging ->
                 val dragScale by animateFloatAsState(
                     targetValue = if (isDragging) 0.97f else 1f,
                     animationSpec = tween(durationMillis = if (isDragging) 120 else 220),
@@ -329,7 +359,7 @@ private fun PromptList(
                     PromptRow(
                         fragment = fragment,
                         onClick = { onOpenFragment(fragment) },
-                        onDelete = { onDeleteFragment(fragment.number) },
+                        onDelete = { onDeleteFragment(fragment) },
                         deleteEnabled = fragment.editable,
                         // 「完全禁用内置提示词」开着时，内置/本地的单片段开关不再生效，置灰避免无反应
                         toggleEnabled = !builtinDisabled || fragment.custom,
@@ -344,13 +374,7 @@ private fun PromptList(
                             },
                             onDragStopped = {
                                 hapticFeedback.performHapticFeedback(HapticFeedbackType.GestureEnd)
-                                // 立即重编号（槽化），与落盘后的编号一致，避免 key 变化引起列表跳动
-                                val numbers = localFragments.map { it.number }.sorted()
-                                val renumbered = localFragments.mapIndexed { index, item ->
-                                    item.copy(number = numbers[index])
-                                }
-                                localFragments = renumbered
-                                onReorder(renumbered)
+                                if (localFragments != fragments) onReorder(localFragments)
                             }
                         )
                     )

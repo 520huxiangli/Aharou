@@ -250,7 +250,7 @@ fun CredentialScreen(
         CredentialEditorSheet(
             initial = editing,
             onDismiss = { editingCredential = null },
-            onSave = { viewModel.saveCredential(it); editingCredential = null }
+            onSave = { viewModel.saveCredential(editing, it) { editingCredential = null } }
         )
     }
 
@@ -258,7 +258,7 @@ fun CredentialScreen(
         CredentialEditorSheet(
             initial = null,
             onDismiss = { isAddingCredential = false },
-            onSave = { viewModel.saveCredential(it); isAddingCredential = false }
+            onSave = { viewModel.saveCredential(null, it) { isAddingCredential = false } }
         )
     }
 

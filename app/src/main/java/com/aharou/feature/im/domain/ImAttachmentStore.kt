@@ -9,6 +9,34 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
+internal fun imTempSuffix(name: String): String {
+    val leaf = name.substringAfterLast('/').substringAfterLast('\\').substringBefore('?')
+    return "_" + leaf.takeLast(64).replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "file" }
+}
+
+internal suspend fun downloadImTemp(
+    directory: File?, prefix: String, name: String, request: () -> okhttp3.Response
+): File? {
+    var created: File? = null
+    return try {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            request().use { response ->
+                if (!response.isSuccessful) return@use null
+                val body = response.body ?: return@use null
+                val target = File.createTempFile(prefix, imTempSuffix(name), directory)
+                created = target
+                target.outputStream().use { out -> body.byteStream().copyTo(out) }
+                currentCoroutineContext().ensureActive()
+                target
+            }
+        }
+    } catch (failure: Throwable) {
+        created?.delete()
+        if (failure is CancellationException) throw failure
+        null
+    }
+}
+
 private const val MAX_IM_FILES_COUNT = 200
 private const val MAX_IM_FILE_AGE_MS = 7L * 24 * 60 * 60 * 1000L
 
@@ -35,7 +63,12 @@ internal suspend fun materializeImAttachments(
     val dir = File(filesDir, "aharou/im_files").apply { mkdirs() }
     attachments.forEachIndexed { index, att ->
         val file = try {
-            channel.downloadAttachment(cfg, att).also { currentCoroutineContext().ensureActive() }
+            channel.downloadAttachment(cfg, att).also {
+                try { currentCoroutineContext().ensureActive() } catch (e: CancellationException) {
+                    it?.delete()
+                    throw e
+                }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -52,12 +85,15 @@ internal suspend fun materializeImAttachments(
             failed.add(name)
             return@forEachIndexed
         }
-        val target = File(dir, "${System.currentTimeMillis()}-$name")
         val moved = runCatching {
-            if (file.absolutePath != target.absolutePath) {
-                file.copyTo(target, overwrite = true)
-                file.delete()
+            val target = File.createTempFile("im_", imTempSuffix(name), dir)
+            try {
+                file.inputStream().use { input -> target.outputStream().use { input.copyTo(it) } }
+            } catch (failure: Throwable) {
+                target.delete()
+                throw failure
             }
+            file.delete()
             target
         }.getOrElse { file }
         inputs.add(

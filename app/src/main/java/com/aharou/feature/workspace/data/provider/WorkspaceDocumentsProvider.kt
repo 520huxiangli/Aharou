@@ -174,13 +174,17 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
     }
 
     override fun deleteDocument(documentId: String) {
-        val file = fileForDocId(documentId)
-        // 根 docId 就是 filesDir 本身，不拦的话一次 deleteRecursively 会连数据库、
-        // rootfs、凭据一起清掉。
-        if (file.canonicalFile == rootDir()) {
-            throw FileNotFoundException("Cannot delete the root directory")
-        }
-        if (!file.deleteRecursively()) {
+        val file = File(documentId)
+        val root = rootDir()
+        val parent = file.parentFile?.canonicalFile ?: throw FileNotFoundException("Invalid document id: $documentId")
+        // 先校验父目录仍在暴露根内，再按原路径删末级条目，避免删除挂载根或跟随链接。
+        if (file.name in listOf("", ".", "..") || !isWithinExposedRoots(parent) ||
+            exposedRootNames().none { parent.path == File(root, it).canonicalPath || parent.path.startsWith(File(root, it).canonicalPath + File.separator) } ||
+            !java.nio.file.Files.exists(file.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+        ) throw FileNotFoundException("Invalid document id: $documentId")
+        try {
+            com.aharou.feature.workspace.domain.deleteTree(file)
+        } catch (e: IOException) {
             throw FileNotFoundException("Failed to delete document: $documentId")
         }
     }
@@ -271,7 +275,7 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
 
     private fun docIdForFile(file: File): String =
         try {
-            file.canonicalPath
+            if (java.nio.file.Files.isSymbolicLink(file.toPath())) file.absolutePath else file.canonicalPath
         } catch (e: IOException) {
             file.absolutePath
         }
@@ -291,9 +295,10 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
         val resolvedDocId = docId ?: docIdForFile(resolvedFile)
 
         var flags = 0
-        val isExposedRoot = resolvedFile.canonicalFile == rootDir()
+        val isExposedRoot = resolvedFile.canonicalFile == rootDir() ||
+            exposedRootNames().any { resolvedFile == File(rootDir(), it) }
         if (resolvedFile.isDirectory) {
-            if (!isExposedRoot && resolvedFile.canWrite()) flags = flags or Document.FLAG_DIR_SUPPORTS_CREATE
+            if (resolvedFile.canonicalFile != rootDir() && resolvedFile.canWrite()) flags = flags or Document.FLAG_DIR_SUPPORTS_CREATE
         } else if (resolvedFile.canWrite()) {
             flags = flags or Document.FLAG_SUPPORTS_WRITE
         }

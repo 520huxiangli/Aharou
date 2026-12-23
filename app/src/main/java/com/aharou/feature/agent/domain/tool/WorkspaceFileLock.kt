@@ -2,9 +2,7 @@ package com.aharou.feature.agent.domain.tool
 
 import com.aharou.core.util.FileLogger
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -48,11 +46,8 @@ private const val TAG = "WorkspaceFileLock"
 @Singleton
 class WorkspaceFileLock @Inject constructor() {
 
-    /** 逻辑路径 → 该路径的锁。仅有持锁者或等待者时存在。 */
-    private val locks = ConcurrentHashMap<String, Mutex>()
-
-    /** 逻辑路径 → 正在持有或等待该锁的协程数。归零即回收 [locks] 中的条目。 */
-    private val waiters = ConcurrentHashMap<String, AtomicInteger>()
+    private class Entry(val mutex: Mutex = Mutex(), var refs: Int = 0)
+    private val locks = ConcurrentHashMap<String, Entry>()
 
     /**
      * 在指定逻辑路径的互斥保护下执行 [block]。
@@ -75,7 +70,12 @@ class WorkspaceFileLock @Inject constructor() {
         try {
             for (key in ordered) {
                 val mutex = acquireRef(key)
-                mutex.lock()
+                try {
+                    mutex.lock()
+                } catch (failure: Throwable) {
+                    releaseRef(key)
+                    throw failure
+                }
                 acquired.add(mutex)
             }
             logIfSuspicious()
@@ -96,18 +96,15 @@ class WorkspaceFileLock @Inject constructor() {
     /** 当前活跃的锁条目数，供测试与诊断使用。 */
     fun trackedKeyCount(): Int = locks.size
 
-    private fun acquireRef(key: String): Mutex {
-        waiters.computeIfAbsent(key) { AtomicInteger(0) }.incrementAndGet()
-        return locks.computeIfAbsent(key) { Mutex() }
-    }
+    // 计数和条目必须同时变更，否则最后一次释放与新等待者会拿到两把锁。
+    private fun acquireRef(key: String): Mutex = locks.compute(key) { _, entry ->
+        (entry ?: Entry()).also { it.refs++ }
+    }!!.mutex
 
     private fun releaseRef(key: String) {
-        val counter = waiters[key] ?: return
-        if (counter.decrementAndGet() <= 0) {
-            // 计数归零：无人持有也无人等待，移除条目避免无界增长。先清 waiters 再清 locks，且只在
-            // 计数仍为 0 时移除——若此刻有新的 acquireRef 插入，它会重新建立条目，不会拿到被移除的旧 Mutex。
-            waiters.remove(key, counter)
-            if (counter.get() <= 0) locks.remove(key)
+        locks.computeIfPresent(key) { _, entry ->
+            entry.refs--
+            entry.takeIf { it.refs > 0 }
         }
     }
 

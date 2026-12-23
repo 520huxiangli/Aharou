@@ -6,18 +6,13 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
 /**
- * 同一批工具调用里的「读/命令等写」依赖计划。
- *
- * 模型常在同一个响应里先 writeFile/editFile 再 readFile 验证或 Bash 跑测试，
- * 并行执行会读到旧盘内容。规则：
- * 1) 同路径的读等它前面同路径的写完成；
- * 2) Bash 命令等它前面所有写文件完成（命令读写的文件集合无法静态枚举，等前序写完最稳妥）；
- * 不同路径的读写、不同文件写之间、以及其它工具照常并行，不做全局串行。
+ * 命令的读写范围不确定，必须与前后文件操作及其它命令保序；后台命令只等工具返回，不等进程退出。
+ * 同路径只读和不同路径的操作仍可并行。
  */
 internal class BatchToolOrdering(
-    /** 每个写类调用一个信号，执行结束（含失败与重复跳过）即 complete；非写为 null。 */
+    /** 参与依赖的调用结束（含失败与重复跳过）即放行。 */
     val writeSignals: Array<CompletableDeferred<Unit>?>,
-    /** 每个读类调用要等的前序同路径写信号，按批内顺序排列。 */
+    /** 只依赖前序调用，避免循环等待。 */
     val waitsForWrites: Array<List<CompletableDeferred<Unit>>>
 ) {
     fun signal(index: Int): CompletableDeferred<Unit>? = writeSignals.getOrNull(index)
@@ -38,7 +33,7 @@ internal class BatchToolOrdering(
 internal object BatchToolOrder {
     private val WRITER_TOOLS = setOf("writeFile", "editFile", "deleteFile", "delete")
     private val READER_TOOLS = setOf("readFile", "list", "search", "git_blame", "diagnostics")
-    private val BARRIER_AFTER_WRITES_TOOLS = setOf("Bash")
+    private val COMMAND_TOOLS = setOf("Bash", "terminal")
 
     /**
      * @param normalizePath 把调用里的 raw path 归一成可比较的键（调用方用 FileAccessProvider.toDisplayPath，
@@ -51,28 +46,24 @@ internal object BatchToolOrder {
 
         val pathKeys = toolCalls.map { call -> call.batchPath(normalizePath) }
         toolCalls.forEachIndexed { index, call ->
-            if (call.name in WRITER_TOOLS) writeSignals[index] = CompletableDeferred()
-        }
-        toolCalls.forEachIndexed { index, call ->
-            if (call.name in BARRIER_AFTER_WRITES_TOOLS) {
-                val deps = ArrayList<CompletableDeferred<Unit>>()
+            val name = call.name
+            if (name !in WRITER_TOOLS && name !in READER_TOOLS && name !in COMMAND_TOOLS) return@forEachIndexed
+            writeSignals[index] = CompletableDeferred()
+            waitsForWrites[index] = buildList {
                 for (before in 0 until index) {
-                    if (toolCalls[before].name in WRITER_TOOLS) {
-                        writeSignals[before]?.let { deps.add(it) }
+                    val signal = writeSignals[before] ?: continue
+                    val prior = toolCalls[before].name
+                    if (name in COMMAND_TOOLS || prior in COMMAND_TOOLS) {
+                        add(signal)
+                    } else if (name in WRITER_TOOLS || prior in WRITER_TOOLS) {
+                        val path = pathKeys[index]
+                        val previous = pathKeys[before]
+                        // list/search 的 args 不一定有可提取的单一路径，不能当作无依赖。
+                        if (path == null || previous == null || path == previous ||
+                            path.startsWith("$previous/") || previous.startsWith("$path/")) add(signal)
                     }
                 }
-                waitsForWrites[index] = deps
-                return@forEachIndexed
             }
-            if (call.name !in READER_TOOLS) return@forEachIndexed
-            val path = pathKeys[index] ?: return@forEachIndexed
-            val deps = ArrayList<CompletableDeferred<Unit>>()
-            for (before in 0 until index) {
-                if (toolCalls[before].name in WRITER_TOOLS && pathKeys[before] == path) {
-                    writeSignals[before]?.let { deps.add(it) }
-                }
-            }
-            waitsForWrites[index] = deps
         }
         return BatchToolOrdering(writeSignals, waitsForWrites)
     }

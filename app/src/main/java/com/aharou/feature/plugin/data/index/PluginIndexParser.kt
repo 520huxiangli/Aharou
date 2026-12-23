@@ -3,6 +3,7 @@ package com.aharou.feature.plugin.data.index
 import com.aharou.feature.plugin.domain.LocalizedText
 import com.aharou.feature.plugin.domain.PluginManifestParser
 import com.aharou.feature.plugin.domain.SemVer
+import com.aharou.core.util.FileLogger
 import kotlinx.serialization.decodeFromString
 
 /** 索引静态校验；不依赖 Android，便于单元测试。 */
@@ -33,9 +34,10 @@ internal object PluginIndexParser {
                 validateLocalized(plugin.id, "author_display", it, MAX_NAME, allowNewlines = false)
             }
             val repository = runCatching { java.net.URI(plugin.repository) }.getOrNull()
-            if (repository?.scheme != "https" || repository.host != "github.com") {
+            if (repository?.host?.equals("github.com", ignoreCase = true) != true) {
                 throw PluginIndexException("${plugin.id} 的 repository 不是 GitHub 地址")
             }
+            if (repository.scheme != "https") FileLogger.w("PluginIndex", "插件仓库地址未使用 HTTPS")
             plugin.version?.let { version ->
                 if (version.startsWith("v") || SemVer.parse(version) == null) {
                     throw PluginIndexException("${plugin.id} 的 version 非法")
@@ -88,7 +90,7 @@ internal object PluginIndexParser {
         text.any { it.isISOControl() && !(allowNewlines && it == '\n') }
 
     private fun requireHttps(url: String, field: String) {
-        if (!url.startsWith("https://")) throw PluginIndexException("$field 必须是 https 地址")
+        if (!url.startsWith("https://", ignoreCase = true)) FileLogger.w("PluginIndex", "$field 未使用 HTTPS")
     }
 
     private const val MAX_INDEX_BYTES = 2 * 1024 * 1024

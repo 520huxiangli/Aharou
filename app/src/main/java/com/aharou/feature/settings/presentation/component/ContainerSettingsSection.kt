@@ -73,7 +73,7 @@ internal fun ContainerSection(
     onSaveCustom: (ContainerProfile) -> Unit,
     onEditCustom: (ContainerProfile) -> Unit,
     onDeleteProfile: (ContainerProfile) -> Unit,
-    onSwitchConfirmed: () -> Unit = {},
+    onStopAllAndCloseTerminal: suspend () -> Unit = {},
     onResetProfile: (ContainerProfile) -> Unit = {},
     /** 非 null 说明正在重置，界面弹不可取消的进度框直到删完。 */
     resetState: ContainerResetUiState? = null,
@@ -89,6 +89,19 @@ internal fun ContainerSection(
     var deletingProfile by remember { mutableStateOf<ContainerProfile?>(null) }
     var pendingSwitch by remember { mutableStateOf<ContainerProfile?>(null) }
     var pendingReset by remember { mutableStateOf<ContainerProfile?>(null) }
+    var stopping by remember { mutableStateOf(false) }
+    fun afterStop(action: () -> Unit) {
+        if (stopping) return
+        stopping = true
+        scope.launch {
+            try {
+                onStopAllAndCloseTerminal()
+                action()
+            } finally {
+                stopping = false
+            }
+        }
+    }
 
     if (profiles.isEmpty()) {
         Column(
@@ -202,11 +215,14 @@ internal fun ContainerSection(
             title = { Text(stringResource(R.string.container_delete_config)) },
             text = { Text(stringResource(R.string.container_delete_confirm, deleting.name, deleteHint(context, deleting))) },
             confirmButton = {
-                TextButton(onClick = {
+                TextButton(enabled = !stopping, onClick = {
                     val target = deleting
                     deletingProfile = null
-                    scope.launch(Dispatchers.IO) { deleteImageCopy(target) }
-                    onDeleteProfile(target)
+                    fun remove() {
+                        scope.launch(Dispatchers.IO) { deleteImageCopy(target) }
+                        onDeleteProfile(target)
+                    }
+                    if (target.id == activeProfileId) afterStop(::remove) else remove()
                 }) { Text(stringResource(R.string.common_delete)) }
             },
             dismissButton = { TextButton(onClick = { deletingProfile = null }) { Text(stringResource(R.string.common_cancel)) } }
@@ -219,10 +235,9 @@ internal fun ContainerSection(
             title = { Text(stringResource(R.string.container_switch_image)) },
             text = { Text(stringResource(R.string.container_switch_confirm, target.name)) },
             confirmButton = {
-                TextButton(onClick = {
-                    onSwitchConfirmed()
-                    onSelect(target.id)
+                TextButton(enabled = !stopping, onClick = {
                     pendingSwitch = null
+                    afterStop { onSelect(target.id) }
                 }) { Text(stringResource(R.string.common_switch)) }
             },
             dismissButton = { TextButton(onClick = { pendingSwitch = null }) { Text(stringResource(R.string.common_cancel)) } }
@@ -235,10 +250,10 @@ internal fun ContainerSection(
             title = { Text(stringResource(R.string.container_reset_title)) },
             text = { Text(stringResource(R.string.container_reset_confirm, target.name)) },
             confirmButton = {
-                TextButton(onClick = {
-                    onResetProfile(target)
+                TextButton(enabled = !stopping, onClick = {
                     pendingReset = null
                     if (editingProfile?.id == target.id) editingProfile = null
+                    afterStop { onResetProfile(target) }
                 }) { Text(stringResource(R.string.container_reset)) }
             },
             dismissButton = { TextButton(onClick = { pendingReset = null }) { Text(stringResource(R.string.common_cancel)) } }

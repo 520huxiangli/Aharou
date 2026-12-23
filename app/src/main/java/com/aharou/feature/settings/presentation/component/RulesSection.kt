@@ -1,5 +1,6 @@
 package com.aharou.feature.settings.presentation.component
 
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -14,13 +15,15 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.activity.compose.BackHandler
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -43,10 +46,17 @@ import compose.icons.feathericons.ArrowLeft
 import compose.icons.feathericons.FileText
 import compose.icons.feathericons.Plus
 import compose.icons.feathericons.Trash2
-import kotlinx.coroutines.delay
 
-/** 停笔多久后写盘：太短会在打字过程中反复写文件，太长又容易没等到就退出页面。 */
-private const val AUTO_SAVE_MS = 600L
+private val FragmentError.messageRes: Int get() = when (this) {
+    FragmentError.INVALID_NAME -> R.string.rules_fragment_error_name
+    FragmentError.DUPLICATE -> R.string.rules_fragment_error_duplicate
+    FragmentError.IO -> R.string.rules_fragment_error_io
+    FragmentError.CONFLICT -> R.string.editor_save_conflict_title
+}
+
+@Composable
+private fun readFailure(bytes: Long?): String = if (bytes == null) stringResource(R.string.editor_load_failed)
+    else stringResource(R.string.editor_file_too_large, bytes / (1024 * 1024))
 
 /**
  * 规则页：列表列出全局 / 项目两份主规则与各自的 `rules.d` 片段，点任一条进详情页编辑。
@@ -59,24 +69,37 @@ internal fun RulesSection(
     state: RulesUiState,
     viewModel: RulesViewModel = hiltViewModel()
 ) {
+    var scopeTab by rememberSaveable { mutableStateOf(0) }
     val editing = state.editing
+    BackHandler(enabled = editing != null, onBack = viewModel::closeEdit)
     if (editing != null) {
+        val app = LocalContext.current.applicationContext
+        DisposableEffect(viewModel) {
+            viewModel.onEditorAttached()
+            onDispose {
+                viewModel.onEditorDetached { error ->
+                    Toast.makeText(app, error.messageRes, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
         RuleEditorPane(
             target = editing,
             document = if (editing.scope == RuleScope.GLOBAL) state.global else state.project,
-            initialName = state.editingName,
-            initialContent = state.editingContent,
-            saving = state.saving,
+            name = state.editingName,
+            content = state.editingContent,
+            closing = state.closing,
             error = state.fragmentError,
-            failed = state.failedScope == editing.scope,
             onBack = viewModel::closeEdit,
-            onSave = viewModel::saveEditing,
+            onDiscard = viewModel::discardDraft,
+            onName = { viewModel.updateDraft(name = it) },
+            onContent = { viewModel.updateDraft(content = it) },
             onDelete = viewModel::deleteEditing
         )
         return
     }
 
-    var scopeTab by rememberSaveable { mutableStateOf(0) }
+    var busy by remember { mutableStateOf(false) }
+    var builtinError by remember { mutableStateOf<FragmentError?>(null) }
     // 正在编辑正文的按需规则块（底栏里改）
     var editingBuiltin by remember { mutableStateOf<RuleRepository.RuleEntry?>(null) }
     // 新建按需规则：先问名字再建空文件，建完在列表里点进去写正文。
@@ -105,26 +128,38 @@ internal fun RulesSection(
                 .padding(top = Spacing.sm)
         )
         Spacer(Modifier.height(Spacing.md))
-        RuleListGroup(
-            document = document,
-            enabled = enabled,
-            onOpenRule = { viewModel.openRule(scope) },
-            onOpenFragment = { name -> viewModel.openFragment(scope, name) },
-            onNewFragment = { viewModel.startNewFragment(scope) }
-        )
-        if (scopeTab == 1 && !state.hasWorkspace) {
+        if (!state.loading && scopeTab == 1 && !state.hasWorkspace) {
             Text(
                 text = stringResource(R.string.rules_no_workspace),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.semanticColors.warning,
                 modifier = Modifier.padding(horizontal = Spacing.lg).padding(top = Spacing.sm)
             )
+        } else if (document == null && !state.loading) {
+            Text(readFailure(null), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(Spacing.lg))
+        } else {
+            RuleListGroup(
+                document = document,
+                enabled = enabled,
+                onOpenRule = { viewModel.openRule(scope) },
+                onOpenFragment = { name -> viewModel.openFragment(scope, name) },
+                onNewFragment = { viewModel.startNewFragment(scope) }
+            )
+            if (state.openFailed) {
+                Text(readFailure(state.largeFragment), color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(Spacing.lg))
+            }
+        }
+        if (state.builtinFailed) {
+            Text(stringResource(R.string.rules_save_failed), color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(Spacing.lg))
         }
         BuiltinRuleGroup(
             rules = state.builtin,
             onToggle = viewModel::setBuiltinEnabled,
-            onOpen = { entry -> editingBuiltin = entry },
+            onOpen = { entry -> builtinError = null; editingBuiltin = entry },
             onNew = {
+                builtinError = null
                 newBuiltinName = ""
                 creatingBuiltin = true
             }
@@ -133,7 +168,7 @@ internal fun RulesSection(
 
     if (creatingBuiltin) {
         AlertDialog(
-            onDismissRequest = { creatingBuiltin = false },
+            onDismissRequest = { if (!busy) creatingBuiltin = false },
             title = { Text(stringResource(R.string.rules_builtin_new)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
@@ -144,23 +179,40 @@ internal fun RulesSection(
                     )
                     AppTextField(
                         value = newBuiltinName,
-                        onValueChange = { newBuiltinName = it },
+                        onValueChange = {
+                            newBuiltinName = it
+                            builtinError = viewModel.builtinNameError(it)
+                        },
+                        enabled = !busy,
+                        isError = builtinError != null,
                         singleLine = true,
                         label = stringResource(R.string.rules_builtin_name)
                     )
+                    builtinError?.let {
+                        val message = when (it) {
+                            FragmentError.INVALID_NAME -> R.string.mcp_name_invalid
+                            FragmentError.DUPLICATE -> R.string.file_browser_paste_conflict_title
+                            else -> R.string.rules_save_failed
+                        }
+                        Text(stringResource(message), color = MaterialTheme.colorScheme.error)
+                    }
                 }
             },
             confirmButton = {
                 TextButton(
-                    enabled = newBuiltinName.isNotBlank(),
+                    enabled = !busy && newBuiltinName.isNotBlank() && builtinError == null,
                     onClick = {
-                        viewModel.createBuiltinRule(newBuiltinName, "")
-                        creatingBuiltin = false
+                        busy = true
+                        viewModel.createBuiltinRule(newBuiltinName) { error ->
+                            busy = false
+                            builtinError = error
+                            if (error == null) creatingBuiltin = false
+                        }
                     }
                 ) { Text(stringResource(R.string.common_save)) }
             },
             dismissButton = {
-                TextButton(onClick = { creatingBuiltin = false }) {
+                TextButton(enabled = !busy, onClick = { creatingBuiltin = false }) {
                     Text(stringResource(R.string.common_cancel))
                 }
             }
@@ -168,20 +220,29 @@ internal fun RulesSection(
     }
 
     editingBuiltin?.let { entry ->
+        val done: (Boolean) -> Unit = { success ->
+            busy = false
+            if (success) editingBuiltin = null else builtinError = FragmentError.IO
+        }
         TextContentEditorSheet(
             key = entry.name,
             title = entry.name,
-            hint = stringResource(R.string.rules_builtin_editor_hint),
+            hint = stringResource(if (builtinError == null) R.string.rules_builtin_editor_hint else R.string.rules_save_failed),
             initialContent = entry.content,
-            onDismiss = { editingBuiltin = null },
+            busy = busy,
+            onDismiss = { if (!busy) editingBuiltin = null },
             onSave = { content ->
-                viewModel.saveBuiltinOverride(entry.name, content)
-                editingBuiltin = null
+                if (!busy) {
+                    busy = true
+                    viewModel.saveBuiltinOverride(entry.name, content, done)
+                }
             },
             onDelete = if (entry.overridden || entry.userDefined) {
                 {
-                    viewModel.deleteBuiltinRule(entry.name)
-                    editingBuiltin = null
+                    if (!busy) {
+                        busy = true
+                        viewModel.deleteBuiltinRule(entry.name, done)
+                    }
                 }
             } else null,
             deleteLabel = if (entry.overridden) {
@@ -201,7 +262,6 @@ private fun BuiltinRuleGroup(
     onOpen: (RuleRepository.RuleEntry) -> Unit,
     onNew: () -> Unit
 ) {
-    if (rules.isEmpty()) return
     Spacer(Modifier.height(Spacing.lg))
     SettingsGroupHeader(text = stringResource(R.string.rules_builtin_title))
     SettingsGroup(modifier = Modifier.padding(horizontal = Spacing.lg)) {
@@ -210,8 +270,9 @@ private fun BuiltinRuleGroup(
             SettingsRow(
                 icon = FeatherIcons.FileText,
                 title = entry.name,
-                subtitle = entry.description.ifBlank { stringResource(R.string.rules_builtin_subtitle) },
-                onClick = { onOpen(entry) },
+                subtitle = if (entry.unreadable) readFailure(entry.tooLargeBytes)
+                    else entry.description.ifBlank { stringResource(R.string.rules_builtin_subtitle) },
+                onClick = if (entry.unreadable) null else ({ onOpen(entry) }),
                 trailing = {
                     AppSwitch(checked = entry.enabled, onCheckedChange = { onToggle(entry.name, it) })
                 }
@@ -241,7 +302,7 @@ private fun RuleListGroup(
             icon = FeatherIcons.FileText,
             title = document?.fileName ?: stringResource(R.string.rules_open_rule),
             subtitle = ruleSummary(document),
-            enabled = enabled,
+            enabled = enabled && document?.tooLargeBytes == null,
             onClick = onOpenRule
         )
         val fragments = document?.fragments.orEmpty()
@@ -269,6 +330,7 @@ private fun RuleListGroup(
 @Composable
 private fun ruleSummary(document: RuleFileRepository.RuleDocument?): String {
     if (document == null) return stringResource(R.string.rules_loading)
+    if (document.tooLargeBytes != null) return readFailure(document.tooLargeBytes)
     val chars = document.content.trim().length
     if (chars == 0 && document.fragments.isEmpty()) return stringResource(R.string.rules_summary_none)
     return stringResource(R.string.rules_file_path, document.displayPath)
@@ -279,30 +341,18 @@ private fun ruleSummary(document: RuleFileRepository.RuleDocument?): String {
 private fun RuleEditorPane(
     target: RuleEditTarget,
     document: RuleFileRepository.RuleDocument?,
-    initialName: String,
-    initialContent: String,
-    saving: Boolean,
+    name: String,
+    content: String,
+    closing: Boolean,
     error: FragmentError?,
-    failed: Boolean,
     onBack: () -> Unit,
-    onSave: (String, String) -> Unit,
+    onDiscard: () -> Unit,
+    onName: (String) -> Unit,
+    onContent: (String) -> Unit,
     onDelete: () -> Unit
 ) {
     val isFragment = target.isNew || target.fragment != null
-    var name by remember(target, initialName) { mutableStateOf(initialName) }
-    var content by remember(target, initialContent) { mutableStateOf(initialContent) }
     var confirmDelete by remember { mutableStateOf(false) }
-    // 自动保存的基准：只有内容真的变了才写盘，避免刚打开页面就把原内容重复写一遍
-    var saved by remember(target, initialName) { mutableStateOf(initialName to initialContent) }
-
-    LaunchedEffect(name, content) {
-        if ((name to content) == saved) return@LaunchedEffect
-        // 片段还没填文件名时不自动写，否则会拿空名去写盘
-        if (isFragment && name.isBlank()) return@LaunchedEffect
-        delay(AUTO_SAVE_MS)
-        saved = name to content
-        onSave(name, content)
-    }
 
     val title = when {
         target.isNew -> stringResource(R.string.rules_fragment_new)
@@ -323,12 +373,12 @@ private fun RuleEditorPane(
                 title = stringResource(R.string.rules_back),
                 onClick = onBack
             )
-            if (!target.isNew) {
+            if (!target.isNew && (isFragment || document?.exists == true || content.isNotEmpty())) {
                 SettingsDivider()
                 SettingsRow(
                     icon = FeatherIcons.Trash2,
                     title = stringResource(R.string.common_delete),
-                    enabled = !saving,
+                    enabled = !closing,
                     onClick = { confirmDelete = true }
                 )
             }
@@ -348,42 +398,29 @@ private fun RuleEditorPane(
                 if (isFragment) {
                     AppTextField(
                         value = name,
-                        onValueChange = { name = it },
+                        onValueChange = onName,
                         label = stringResource(R.string.rules_fragment_name),
-                        enabled = !saving,
+                        enabled = !closing,
                         supportingText = { Text(stringResource(R.string.rules_fragment_name_hint)) }
                     )
                     Spacer(Modifier.height(Spacing.sm))
                 }
                 AppTextField(
                     value = content,
-                    onValueChange = { content = it },
+                    onValueChange = onContent,
                     label = stringResource(R.string.rules_fragment_content),
                     singleLine = false,
                     maxLines = 30,
-                    enabled = !saving
+                    enabled = !closing
                 )
                 if (error != null) {
                     Spacer(Modifier.height(Spacing.sm))
                     Text(
-                        text = stringResource(
-                            when (error) {
-                                FragmentError.INVALID_NAME -> R.string.rules_fragment_error_name
-                                FragmentError.DUPLICATE -> R.string.rules_fragment_error_duplicate
-                                FragmentError.IO -> R.string.rules_fragment_error_io
-                            }
-                        ),
+                        text = stringResource(error.messageRes),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error
                     )
-                }
-                if (failed) {
-                    Spacer(Modifier.height(Spacing.sm))
-                    Text(
-                        text = stringResource(R.string.rules_save_failed),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
+                    TextButton(onClick = onDiscard) { Text(stringResource(R.string.editor_close_tab_discard)) }
                 } else {
                     Spacer(Modifier.height(Spacing.sm))
                     Text(
@@ -398,7 +435,7 @@ private fun RuleEditorPane(
 
     if (confirmDelete) {
         AlertDialog(
-            onDismissRequest = { confirmDelete = false },
+            onDismissRequest = { if (!closing) confirmDelete = false },
             title = { Text(stringResource(R.string.rules_delete_title)) },
             text = {
                 Text(
@@ -410,7 +447,7 @@ private fun RuleEditorPane(
                 )
             },
             confirmButton = {
-                TextButton(onClick = {
+                TextButton(enabled = !closing, onClick = {
                     confirmDelete = false
                     onDelete()
                 }) {

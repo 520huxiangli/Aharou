@@ -21,9 +21,11 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 @Singleton
-class MessageArchiveStore internal constructor(private val root: File) {
+class MessageArchiveStore internal constructor(private val root: File, private val imageRoot: File? = null) {
     @Inject
-    constructor(@ApplicationContext context: Context) : this(File(context.filesDir, "message-archive"))
+    constructor(@ApplicationContext context: Context) : this(
+        File(context.filesDir, "message-archive"), File(context.cacheDir, "tool-images")
+    )
 
     private val mutex = Mutex()
 
@@ -178,16 +180,72 @@ class MessageArchiveStore internal constructor(private val root: File) {
     suspend fun restoreAll(entities: List<AgentMessageEntity>): List<AgentMessageEntity> =
         entities.map { restore(it) }
 
+    private fun cacheDirectory(base: File, sessionId: String, messageId: String): File =
+        safeChild(safeChild(base, hash(sessionId.toByteArray())), hash(messageId.toByteArray()))
+
+    internal suspend fun cacheToolImages(entity: AgentMessageEntity, images: List<com.aharou.feature.agent.domain.model.AgentImage>) {
+        val base = imageRoot ?: return
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                try {
+                    val dir = cacheDirectory(base, entity.sessionId, entity.id)
+                    images.forEachIndexed { index, image ->
+                        val encoded = image.base64Data
+                        if (encoded.isBlank() || !image.mimeType.startsWith("image/")) return@forEachIndexed
+                        val mime = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(image.mimeType.toByteArray())
+                        writeAtomically(safeChild(dir, "${entity.timestamp}.$index.$mime"), encoded.toByteArray(Charsets.US_ASCII))
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    FileLogger.w(TAG, "工具图片缓存失败，保留文字结果", e)
+                }
+            }
+        }
+    }
+
+    internal fun cachedToolImages(entity: AgentMessageEntity): List<com.aharou.feature.agent.domain.model.AgentImage> {
+        val base = imageRoot ?: return emptyList()
+        val dir = runCatching { cacheDirectory(base, entity.sessionId, entity.id) }.getOrNull() ?: return emptyList()
+        return dir.listFiles().orEmpty().mapNotNull { file ->
+            val parts = file.name.split('.')
+            if (parts.size != 3 || parts[0] != entity.timestamp.toString() || !file.isFile || Files.isSymbolicLink(file.toPath())) return@mapNotNull null
+            val index = parts[1].toIntOrNull() ?: return@mapNotNull null
+            val mime = runCatching { String(java.util.Base64.getUrlDecoder().decode(parts[2]), Charsets.UTF_8) }.getOrNull() ?: return@mapNotNull null
+            index to com.aharou.feature.agent.domain.model.AgentImage.lazy(mime) {
+                runCatching { file.readText(Charsets.US_ASCII) }.getOrDefault("")
+            }
+        }.sortedBy { it.first }.map { it.second }
+    }
+
+    private suspend fun clearImages(directory: (File) -> File) {
+        val base = imageRoot ?: return
+        try {
+            deleteDirectory(directory(base), base)
+        } catch (e: IOException) {
+            FileLogger.w(TAG, "临时图片清理失败，继续清理消息归档", e)
+        }
+    }
+
     suspend fun deleteMessage(sessionId: String, messageId: String) = withContext(Dispatchers.IO) {
-        mutex.withLock { deleteDirectory(messageDirectory(sessionId, messageId)) }
+        mutex.withLock {
+            clearImages { cacheDirectory(it, sessionId, messageId) }
+            deleteDirectory(messageDirectory(sessionId, messageId))
+        }
     }
 
     suspend fun deleteSession(sessionId: String) = withContext(Dispatchers.IO) {
-        mutex.withLock { deleteDirectory(safeChild(root, hash(sessionId.toByteArray()))) }
+        mutex.withLock {
+            clearImages { safeChild(it, hash(sessionId.toByteArray())) }
+            deleteDirectory(safeChild(root, hash(sessionId.toByteArray())))
+        }
     }
 
     suspend fun clear() = withContext(Dispatchers.IO) {
-        mutex.withLock { deleteDirectory(root) }
+        mutex.withLock {
+            clearImages { it }
+            deleteDirectory(root)
+        }
     }
 
     private suspend fun transform(
@@ -259,14 +317,14 @@ class MessageArchiveStore internal constructor(private val root: File) {
         return output.toByteArray()
     }
 
-    private suspend fun deleteDirectory(directory: File) {
+    private suspend fun deleteDirectory(directory: File, base: File = root) {
         if (!directory.exists()) return
-        if (!directory.canonicalFile.toPath().startsWith(root.canonicalFile.toPath())) {
+        if (Files.isSymbolicLink(directory.toPath()) || !directory.canonicalFile.toPath().startsWith(base.canonicalFile.toPath())) {
             throw IOException("Invalid archive deletion path")
         }
         directory.listFiles()?.forEach { child ->
             currentCoroutineContext().ensureActive()
-            if (child.isDirectory) deleteDirectory(child)
+            if (child.isDirectory && !Files.isSymbolicLink(child.toPath())) deleteDirectory(child, base)
             else if (!child.delete()) throw IOException("Cannot delete message archive")
         }
         if (!directory.delete()) throw IOException("Cannot delete message archive directory")

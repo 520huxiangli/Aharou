@@ -66,7 +66,7 @@ private val PENDING_LINE = Regex("(?im)^pending:\\s*true\\s*\$")
  * @param success 是否成功。
  * @param message 给用户看的一句话（成功时含收集数、补回数、冲突数、疑似删除数）。
  * @param collected 本轮收进仓库的本地文件数（**新增与更新合并计数**）。
- * @param conflicts 本轮两侧都改过、已按「保留本机 + 归档远端 + 新条目标待确认」处理的条目数。
+ * @param conflicts 本轮已处理的冲突数，含一侧删除、另一侧修改的冲突。
  * @param pendingDeletions 上次提交里存在、本机仍在且未改动、但远端已不存在的条目（仓库相对路径），
  *   疑似在其他设备被删除；**仅报告，不执行任何删除**，删不删由用户决定。
  * @param collectedFiles 本轮实际写盘的文件（仓库相对路径，新增与更新合并），供 `memory sync` 列出明细。
@@ -164,6 +164,7 @@ class MemorySyncManager private constructor(
         var collectDetail = CollectDetail()
         var distributeDetail = DistributeDetail()
         var conflicts = 0
+        var archivedRemote = 0
         try {
             val repoDir = files.directory(repoDir())
             files.checked(repoDir, GLOBAL_DIR)
@@ -251,6 +252,7 @@ class MemorySyncManager private constructor(
                     }
                     val resolution = resolveRebaseConflicts(repoDir, locallyModified, collectDetail)
                     conflicts = resolution.conflicts
+                    archivedRemote = resolution.archivedRemote
                     val failure = resolution.failure
                     if (failure != null) {
                         return@withContext finish(outcomeOf(false, failure, collectDetail, distributeDetail, conflicts))
@@ -288,7 +290,7 @@ class MemorySyncManager private constructor(
             } else {
                 emptyList()
             }
-            val message = successMessage(collectedCount, restored, conflicts, pending.size)
+            val message = successMessage(collectedCount, restored, conflicts, archivedRemote, pending.size)
             finish(outcomeOf(true, message, collectDetail, distributeDetail, conflicts, pending))
         } catch (e: Exception) {
             FileLogger.w(TAG, "记忆同步失败: ${e.message}", e)
@@ -329,10 +331,12 @@ class MemorySyncManager private constructor(
     }
 
     /** 给用户看的那句话：把收集数、补回数、冲突数、疑似删除数都摊开。 */
-    private fun successMessage(collected: Int, restored: Int, conflicts: Int, pendingDeletions: Int): String {
+    private fun successMessage(collected: Int, restored: Int, conflicts: Int, archivedRemote: Int, pendingDeletions: Int): String {
         val parts = mutableListOf("收上 $collected 个文件")
         if (restored > 0) parts += "补回本机 $restored 个文件"
-        if (conflicts > 0) parts += "冲突 $conflicts 条（双方已标待确认，远端版本存进 archive/）"
+        if (conflicts > 0) parts += "冲突 $conflicts 条待确认"
+        if (archivedRemote > 0) parts += "其中 $archivedRemote 条保留本机版本，远端版本已存进 archive/"
+        if (conflicts > archivedRemote) parts += "单边冲突 ${conflicts - archivedRemote} 条，保留仍存在的版本"
         if (pendingDeletions > 0) parts += "疑似被其他设备删除 $pendingDeletions 条"
         return "已同步到记忆仓库（${parts.joinToString("，")}）"
     }
@@ -475,21 +479,29 @@ class MemorySyncManager private constructor(
         collected: CollectDetail,
     ): RebaseResolution {
         var conflicts = 0
+        var archivedRemote = 0
         var rounds = 0
         while (rebaseInProgress(repoDir) && rounds++ < MAX_REBASE_ROUNDS) {
             try {
                 val stages = conflictStages()
                 if (stages.isEmpty()) throw IOException("缺少冲突索引记录")
                 for ((path, sides) in stages) {
-                    if (3 !in sides) throw IOException("缺少本机冲突版本")
-                    val archived = if (2 in sides) archiveRemoteVersion(repoDir, path) else null
-                    val checkout = run("git --literal-pathspecs checkout --theirs -- ${quote(path)}")
-                    if (checkout.exitCode != 0) throw IOException("无法保留本机版本")
-                    // 必须在 git add 之前打标：待确认标记要跟着这次 rebase 提交一起进仓库。
-                    markConflictPending(repoDir, path, archived, collected)
+                    val localPresent = 3 in sides
+                    if (!localPresent && 2 !in sides) throw IOException("缺少本机冲突版本")
+                    val archived = if (localPresent && 2 in sides) archiveRemoteVersion(repoDir, path) else null
+                    val side = if (localPresent) "--theirs" else "--ours"
+                    val checkout = run("git --literal-pathspecs checkout $side -- ${quote(path)}")
+                    if (checkout.exitCode != 0) throw IOException("冲突处理失败")
+                    if (localPresent) {
+                        markConflictPending(repoDir, path, archived, collected)
+                    } else {
+                        // 本机删除时只剩远端版本；不能标成本机生效，补回也必须遵守采集时的空快照。
+                        markPending(files.checked(repoDir, path), MemoryConflictSide.REMOTE)
+                    }
                     if (run("git --literal-pathspecs add -- ${quote(path)}").exitCode != 0) throw IOException("冲突暂存失败")
-                    locallyModified += path
+                    if (localPresent) locallyModified += path else locallyModified -= path
                     conflicts++
+                    if (archived != null) archivedRemote++
                 }
                 val next = run(
                     "GIT_EDITOR=true git -c user.name=$GIT_AUTHOR_NAME -c user.email=$GIT_AUTHOR_EMAIL rebase --continue"
@@ -499,14 +511,14 @@ class MemorySyncManager private constructor(
                 }
             } catch (e: IOException) {
                 if (rebaseInProgress(repoDir)) run("git rebase --abort")
-                return RebaseResolution(conflicts, "冲突处理失败：${e.message}")
+                return RebaseResolution(conflicts, archivedRemote, "冲突处理失败：${e.message}")
             }
         }
         if (rebaseInProgress(repoDir)) {
             run("git rebase --abort")
-            return RebaseResolution(conflicts, "拉取冲突无法自动处理，已中止（本机改动未动，可稍后重试）")
+            return RebaseResolution(conflicts, archivedRemote, "拉取冲突无法自动处理，已中止（本机改动未动，可稍后重试）")
         }
-        return RebaseResolution(conflicts, null)
+        return RebaseResolution(conflicts, archivedRemote, null)
     }
 
     private suspend fun archiveRemoteVersion(repoDir: File, path: String): String {
@@ -540,7 +552,7 @@ class MemorySyncManager private constructor(
     /**
      * 给一条记忆打待确认：frontmatter 补 `pending: true`，description 追加冲突说明。
      *
-     * 已带 `pending: true` 的条目直接跳过，避免反复同步把同一件事标成多条冲突。
+     * 已有待确认条目只纠正反向同步标记；普通待确认不能被误标为本机生效。
      * [side] 同时决定说明文案与它代表的那一侧，文案由 [MemoryConflictSide] 统一给出，
      * 渲染端按同一份文案把这一侧认回来。
      */
@@ -551,12 +563,21 @@ class MemorySyncManager private constructor(
         val normalized = text.replace("\r\n", "\n")
         val headEnd = if (normalized.startsWith("---\n")) normalized.indexOf("\n---", startIndex = 4) else -1
         val head = if (headEnd >= 0) normalized.substring(4, headEnd) else ""
-        if (PENDING_LINE.containsMatchIn(head)) return
-        val date = SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(Date())
-        val marker = side.marker(date)
         val lines = if (head.isEmpty()) mutableListOf<String>() else head.split("\n").toMutableList()
         val descIndex = lines.indexOfFirst { it.trimStart().startsWith("description:") }
-        if (descIndex >= 0) lines[descIndex] = appendMarkerToLine(lines[descIndex], marker)
+        val description = lines.getOrNull(descIndex).orEmpty().trimEnd(' ', '\'', '"')
+        val previous = MemoryConflictSide.trailingMarker.find(description)?.value
+        if (previous != null) {
+            val oldSide = MemoryConflictSide.fromDescription(previous) ?: return
+            if (oldSide == side && PENDING_LINE.containsMatchIn(head)) return
+            lines[descIndex] = lines[descIndex].replace(previous, previous.replace(oldSide.markerSuffix, side.markerSuffix))
+        } else {
+            if (PENDING_LINE.containsMatchIn(head)) return
+            val marker = side.marker(SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(Date()))
+            if (descIndex >= 0) lines[descIndex] = appendMarkerToLine(lines[descIndex], marker)
+            else lines.add("description: \"$marker\"")
+        }
+        lines.removeAll { it.startsWith("pending:") }
         lines.add("pending: true")
         val body = if (headEnd >= 0) normalized.substring(headEnd) else "\n---\n$normalized"
         val bytes = "---\n${lines.joinToString("\n")}$body".toByteArray()
@@ -789,7 +810,7 @@ class MemorySyncManager private constructor(
         SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
 
     /** 一次 rebase 冲突处理的结果：处理了几条，以及是否已干净中止。 */
-    private data class RebaseResolution(val conflicts: Int, val failure: String?)
+    private data class RebaseResolution(val conflicts: Int, val archivedRemote: Int, val failure: String?)
 
     private companion object {
         /** 单条 git 命令的超时：推送要联网，给足时间但仍设上限，避免卡住界面。 */

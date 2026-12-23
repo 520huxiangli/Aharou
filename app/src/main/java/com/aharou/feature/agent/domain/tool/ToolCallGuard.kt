@@ -16,6 +16,8 @@ import kotlinx.serialization.json.JsonObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -63,7 +65,11 @@ class ToolCallGuard @Inject constructor(
 
         /** 同名同参的判定与工作流里的批内去重保持一致：工具名 + 规范化后的参数对象。 */
         private fun signatureOf(toolName: String, args: Map<String, JsonElement>): String =
-            toolName + "\u0000" + JsonObject(args.filterKeys { it != DISPLAY_ONLY_ARG }).toString()
+            Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").run {
+                update(toolName.toByteArray())
+                update(0.toByte())
+                digest(JsonObject(args.filterKeys { it != DISPLAY_ONLY_ARG }).toString().toByteArray())
+            })
 
         /**
          * 只用于展示、不参与「是否同一次调用」判定的参数。
@@ -80,7 +86,8 @@ class ToolCallGuard @Inject constructor(
     )
 
     /** 按会话隔离：同一进程常有多个会话并行跑工具，历史串台会误拦别的会话。 */
-    private val histories = ConcurrentHashMap<String, ArrayDeque<Attempt>>()
+    private data class HistoryKey(val session: String?, val workspace: String? = null, val turn: String? = null)
+    private val histories = ConcurrentHashMap<HistoryKey, ArrayDeque<Attempt>>()
 
     /**
      * 执行前的判定；返回非空表示本次调用应被拦下，内容就是回给模型的反思提示。
@@ -90,8 +97,9 @@ class ToolCallGuard @Inject constructor(
         args: Map<String, JsonElement>,
         context: AgentContext?,
     ): String? {
+        val history = histories[historyKey(context)] ?: return null
         val signature = signatureOf(toolName, args)
-        val recent = synchronized(historyOf(context)) { historyOf(context).toList() }
+        val recent = synchronized(history) { history.toList() }
         val streak = recent.takeLastWhile { it.signature == signature }
         if (streak.isEmpty()) return null
 
@@ -116,15 +124,30 @@ class ToolCallGuard @Inject constructor(
         isError: Boolean,
         resultText: String,
     ) {
-        val deque = historyOf(context)
-        synchronized(deque) {
-            deque.addLast(Attempt(signatureOf(toolName, args), isError, resultText.hashCode()))
-            while (deque.size > HISTORY_LIMIT) deque.removeFirst()
+        val attempt = Attempt(signatureOf(toolName, args), isError, resultText.hashCode())
+        histories.compute(historyKey(context)) { _, existing ->
+            val deque = existing ?: ArrayDeque<Attempt>()
+            synchronized(deque) {
+                deque.addLast(attempt)
+                while (deque.size > HISTORY_LIMIT) deque.removeFirst()
+            }
+            deque
         }
     }
 
-    private fun historyOf(context: AgentContext?): ArrayDeque<Attempt> =
-        histories.getOrPut(context?.sessionId ?: "no-session") { ArrayDeque() }
+    private fun historyKey(context: AgentContext?): HistoryKey {
+        val session = context?.sessionId?.takeIf { it.isNotBlank() }
+        return if (session != null) HistoryKey(session)
+        else HistoryKey(null, context?.projectRoot?.trim(), context?.inputMessageId)
+    }
+
+    fun clearSession(sessionId: String) {
+        histories.remove(HistoryKey(sessionId))
+    }
+
+    internal fun clearAnonymousTurn(context: AgentContext) {
+        if (context.sessionId.isNullOrBlank()) histories.remove(historyKey(context))
+    }
 
     /**
      * 把这次执行落成一条回执。回执是旁路记录：写不进去只影响活动面板，不能连累工具结果，
@@ -223,6 +246,8 @@ class ToolCallGuard @Inject constructor(
         override val capabilities: Set<ToolCapability> get() = delegate.capabilities
         override val acceptsSecrets: Boolean get() = delegate.acceptsSecrets
         override val deferredLoading: Boolean get() = delegate.deferredLoading
+        override suspend fun isAvailable(): Boolean = delegate.isAvailable()
+        override fun argumentError(args: Map<String, JsonElement>): String? = delegate.argumentError(args)
         // 必须转发：MCP 工具的 toJsonSchema 覆写为直接透传 server 的 inputSchema，而它的 parameters 恒为空。
         // 不转发就回落到基类「从 parameters 生成」的实现，远端工具的参数全丢，只剩 tool_title
         // （2026-11-04 实测：远端 shell / ask_ai 报缺少必填参数）。
@@ -242,6 +267,12 @@ class ToolCallGuard @Inject constructor(
             args: Map<String, JsonElement>,
             argsPreview: String,
         ): PendingToolPermission = delegate.buildPermissionRequest(callId, args, argsPreview)
+
+        override suspend fun buildPermissionPreview(
+            callId: String,
+            args: Map<String, JsonElement>,
+            context: AgentContext,
+        ): PendingToolPermission? = delegate.buildPermissionPreview(callId, args, context)
 
         override suspend fun execute(args: Map<String, JsonElement>): ToolResult =
             runGuarded(null, args) { delegate.execute(args) }
@@ -285,6 +316,8 @@ class ToolCallGuard @Inject constructor(
         override val capabilities: Set<ToolCapability> get() = delegate.capabilities
         override val acceptsSecrets: Boolean get() = delegate.acceptsSecrets
         override val deferredLoading: Boolean get() = delegate.deferredLoading
+        override suspend fun isAvailable(): Boolean = delegate.isAvailable()
+        override fun argumentError(args: Map<String, JsonElement>): String? = delegate.argumentError(args)
         // 必须转发：MCP 工具的 toJsonSchema 覆写为直接透传 server 的 inputSchema，而它的 parameters 恒为空。
         // 不转发就回落到基类「从 parameters 生成」的实现，远端工具的参数全丢，只剩 tool_title
         // （2026-11-04 实测：远端 shell / ask_ai 报缺少必填参数）。
@@ -304,6 +337,12 @@ class ToolCallGuard @Inject constructor(
             args: Map<String, JsonElement>,
             argsPreview: String,
         ): PendingToolPermission = delegate.buildPermissionRequest(callId, args, argsPreview)
+
+        override suspend fun buildPermissionPreview(
+            callId: String,
+            args: Map<String, JsonElement>,
+            context: AgentContext,
+        ): PendingToolPermission? = delegate.buildPermissionPreview(callId, args, context)
 
         override suspend fun execute(args: Map<String, JsonElement>): ToolResult =
             runGuarded(null, args) { delegate.execute(args) }

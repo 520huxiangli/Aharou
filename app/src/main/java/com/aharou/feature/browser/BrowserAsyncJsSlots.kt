@@ -1,13 +1,14 @@
 package com.aharou.feature.browser
 
+import java.io.File
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 /**
- * WebView 异步 JS 桥接回调复用槽（按递增 `requestId` 精确对号入座）。
+ * 网页也能访问桥，不能让下一次调用的标识从前一次推算出来。
  *
  * 为什么要给每次 Promise 执行绑定独立 `requestId`：
  * 旧实现共用单个 `asyncJsDeferred`，当上一条慢脚本在 30s 超时返回后，页面里的异步任务仍在跑；
@@ -15,24 +16,23 @@ import org.json.JSONObject
  */
 internal class BrowserAsyncJsSlots {
 
-    private val nextId = AtomicLong(1L)
-    private val pending = ConcurrentHashMap<Long, CompletableDeferred<String>>()
+    private val pending = ConcurrentHashMap<String, CompletableDeferred<String>>()
 
-    fun allocate(): Pair<Long, CompletableDeferred<String>> {
-        val id = nextId.getAndIncrement()
+    fun allocate(): Pair<String, CompletableDeferred<String>> {
+        val id = UUID.randomUUID().toString()
         val deferred = CompletableDeferred<String>()
         pending[id] = deferred
         return id to deferred
     }
 
-    fun resolve(requestId: Long, value: String): Boolean =
+    fun resolve(requestId: String, value: String): Boolean =
         pending.remove(requestId)?.complete(value) ?: false
 
-    fun reject(requestId: Long, error: String): Boolean =
+    fun reject(requestId: String, error: String): Boolean =
         pending.remove(requestId)?.complete("{\"error\":${JSONObject.quote(error)}}") ?: false
 
     suspend fun awaitAndClear(
-        requestId: Long,
+        requestId: String,
         deferred: CompletableDeferred<String>,
         timeoutMs: Long,
     ): String? {
@@ -44,4 +44,16 @@ internal class BrowserAsyncJsSlots {
     }
 
     fun activeCount(): Int = pending.size
+}
+
+internal class BrowserBlobRequests {
+    // 未绑定工作区也是合法下载，不能和找不到请求混为一谈。
+    class Request(val workspace: File?)
+    private val pending = ConcurrentHashMap<String, Request>()
+
+    fun allocate(workspace: File?): String = UUID.randomUUID().toString().also {
+        pending[it] = Request(workspace)
+    }
+
+    fun take(requestId: String): Request? = pending.remove(requestId)
 }

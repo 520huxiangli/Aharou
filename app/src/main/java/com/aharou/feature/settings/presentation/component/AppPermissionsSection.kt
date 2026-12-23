@@ -33,6 +33,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.core.content.ContextCompat
@@ -129,9 +131,19 @@ internal fun AppPermissionsSection(
             permsTick++
             onPauseOrDispose { }
         }
+        var denied by remember { mutableStateOf(emptySet<String>()) }
         val runtimePermLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.RequestMultiplePermissions()
-        ) { permsTick++ }
+        ) { result ->
+            denied = (denied - result.keys) + result.filterValues { !it }.keys
+            permsTick++
+        }
+        fun request(permissions: List<String>) {
+            val fine = Manifest.permission.ACCESS_FINE_LOCATION
+            val coarse = Manifest.permission.ACCESS_COARSE_LOCATION
+            val batch = if (fine in permissions) permissions + coarse else permissions
+            runtimePermLauncher.launch(batch.toTypedArray())
+        }
         fun permGranted(permission: String): Boolean =
             ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
 
@@ -157,7 +169,11 @@ internal fun AppPermissionsSection(
                     subtitle = stringResource(row.descRes),
                     onClick = {
                         if (!grantedNow) {
-                            if (!shouldShowRationale(context, row.permission)) {
+                            if (runtimePermissionAction(
+                                    deniedBefore = row.permission in denied,
+                                    shouldShowRationale = shouldShowRationale(context, row.permission)
+                                ) == RuntimePermissionAction.OPEN_SETTINGS
+                            ) {
                                 runCatching {
                                     context.startActivity(
                                         Intent(
@@ -167,7 +183,7 @@ internal fun AppPermissionsSection(
                                     )
                                 }
                             } else {
-                                runtimePermLauncher.launch(arrayOf(row.permission))
+                                request(listOf(row.permission))
                             }
                         }
                     },
@@ -180,7 +196,7 @@ internal fun AppPermissionsSection(
                 title = stringResource(R.string.permissions_grant_all),
                 onClick = {
                     val missing = runtimePermRows.map { it.permission }.filter { !permGranted(it) }
-                    if (missing.isNotEmpty()) runtimePermLauncher.launch(missing.toTypedArray())
+                    if (missing.isNotEmpty()) request(missing)
                 }
             )
         }
@@ -542,40 +558,28 @@ internal fun BackgroundRunSection(
                     keepaliveRunning -> stringResource(R.string.settings_keepalive_running)
                     else -> stringResource(R.string.settings_keepalive_waiting)
                 },
-                trailing = {
-                    AppSwitch(
-                        checked = keepaliveEnabled,
-                        onCheckedChange = { enabled ->
-                            toggleWithNotificationPermission(onToggleKeepalive, enabled)
-                        }
-                    )
-                }
+                modifier = Modifier.toggleable(keepaliveEnabled, role = Role.Switch) { enabled ->
+                    toggleWithNotificationPermission(onToggleKeepalive, enabled)
+                },
+                trailing = { AppSwitch(checked = keepaliveEnabled, onCheckedChange = null) }
             )
             SettingsDivider()
             SettingsRow(
                 icon = FeatherIcons.Sun,
                 title = stringResource(R.string.settings_screen_on_title),
                 subtitle = stringResource(R.string.settings_screen_on_subtitle),
-                trailing = {
-                    AppSwitch(
-                        checked = screenOnEnabled,
-                        onCheckedChange = onToggleScreenOn
-                    )
-                }
+                modifier = Modifier.toggleable(screenOnEnabled, role = Role.Switch, onValueChange = onToggleScreenOn),
+                trailing = { AppSwitch(checked = screenOnEnabled, onCheckedChange = null) }
             )
             SettingsDivider()
             SettingsRow(
                 icon = FeatherIcons.Bell,
                 title = stringResource(R.string.settings_agent_sound_title),
                 subtitle = stringResource(R.string.settings_agent_sound_subtitle),
-                trailing = {
-                    AppSwitch(
-                        checked = agentSoundEnabled,
-                        onCheckedChange = { enabled ->
-                            toggleWithNotificationPermission(onToggleAgentSound, enabled)
-                        }
-                    )
-                }
+                modifier = Modifier.toggleable(agentSoundEnabled, role = Role.Switch) { enabled ->
+                    toggleWithNotificationPermission(onToggleAgentSound, enabled)
+                },
+                trailing = { AppSwitch(checked = agentSoundEnabled, onCheckedChange = null) }
             )
             SettingsDivider()
             SettingsRow(
@@ -657,13 +661,19 @@ private fun PermissionDeniedDialog(
     )
 }
 
+internal enum class RuntimePermissionAction { REQUEST, OPEN_SETTINGS }
+
+internal fun runtimePermissionAction(deniedBefore: Boolean, shouldShowRationale: Boolean) =
+    if (deniedBefore && !shouldShowRationale) RuntimePermissionAction.OPEN_SETTINGS
+    else RuntimePermissionAction.REQUEST
+
 /** Android 13+ 需通知权限；更低版本无需。 */
 private fun notificationsGranted(context: android.content.Context): Boolean =
     Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
         PackageManager.PERMISSION_GRANTED
 
-/** 系统是否还会为权限弹授权框（false 且未授予即永久拒绝）。 */
+/** 首次申请前系统也返回 false，不能仅据此跳转设置。 */
 private fun shouldShowRationale(context: android.content.Context, permission: String): Boolean =
     (context as? android.app.Activity)?.shouldShowRequestPermissionRationale(permission) ?: false
 

@@ -126,7 +126,7 @@ internal fun KnowledgeBaseSection(
                 Text(
                     text = stringResource(R.string.knowledge_base_invalid_repo),
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.semanticColors.subtleText
+                    color = MaterialTheme.colorScheme.error
                 )
             }
 
@@ -177,6 +177,7 @@ internal fun KnowledgeBaseSection(
                         docCount = source.docCount,
                         installed = source.installed,
                         hasUpdate = source.hasUpdate,
+                        failed = viewModel.failedId == source.id,
                         working = busyId == source.id,
                         blocked = busyId != null && busyId != source.id,
                         custom = source.custom,
@@ -203,6 +204,7 @@ private fun KnowledgeRow(
     docCount: Int,
     installed: Boolean,
     hasUpdate: Boolean,
+    failed: Boolean,
     working: Boolean,
     blocked: Boolean,
     custom: Boolean,
@@ -227,6 +229,13 @@ private fun KnowledgeRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            if (failed) {
+                Text(
+                    text = stringResource(R.string.about_download_failed),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
             if (description.isNotBlank()) {
                 Text(
                     text = description,

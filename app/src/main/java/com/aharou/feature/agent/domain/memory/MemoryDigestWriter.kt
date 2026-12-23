@@ -68,14 +68,12 @@ class MemoryDigestWriter @Inject constructor(
             // 用「要求文件不存在」的版本语义抢名字：两次压缩撞在同一秒时后一次拿到冲突、换序号重试，
             // 而不是覆盖前一次——摘要一旦被顶掉就没有第二份可回滚。
             if (sessionMemoryPolicy.effectiveMode(sessionId) != SessionMemoryMode.NORMAL) return null
-            val result = memoryRepository.writeMemory(
+            val result = memoryRepository.createDigest(
                 name = name,
                 description = describe(content),
                 content = content,
                 scope = scope,
-                projectRoot = projectRoot,
-                type = MemoryType.DIGEST,
-                expectedVersion = MemorySource.VERSION_NEW
+                projectRoot = projectRoot
             )
             when (result) {
                 MemoryWriteResult.Success -> return memoryRepository.findMemory(name, projectRoot, scope)

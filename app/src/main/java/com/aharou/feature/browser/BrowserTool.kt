@@ -173,7 +173,12 @@ class BrowserTool @Inject constructor(
         return withContext(Dispatchers.IO) {
             val wsDir = tabPool.resolveEffectiveWorkspaceDir(explicitWorkspaceRoot)
             val dest = BrowserWorkspaceFiles.uniqueFile(wsDir, rawName)
-            dest.writeBytes(bytes)
+            try {
+                dest.writeBytes(bytes)
+            } catch (e: Exception) {
+                dest.delete()
+                throw e
+            }
             val agentPath = BrowserWorkspaceFiles.formatAgentReadablePath(dest, wsDir)
             val updatedText = buildString {
                 val replaced = if (result.text.contains("  Filename: $rawName")) {

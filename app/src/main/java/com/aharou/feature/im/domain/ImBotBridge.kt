@@ -41,9 +41,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.sync.withPermit
 
 /**
  * 机器人接入的公共编排层：长轮询 → 配对校验 → 跑一轮 agent → 把流式结果回写。
@@ -100,9 +98,11 @@ class ImBotBridge (
     private val chatOfApproval = ConcurrentHashMap<String, ApprovalOrigin>()
 
     /** 无按钮平台（微信/QQ）的待批审批：chatId → 请求，用户回「允许/拒绝」时消化。 */
-    private val pendingApprovals = ConcurrentHashMap<String, PendingApproval>()
+    private val pendingApprovals = ConcurrentHashMap<String, List<PendingApproval>>()
+    private val lastReplies = ConcurrentHashMap<String, String>()
+    private data class Control(val update: ImUpdate, val approvalId: String?)
 
-    private data class PendingApproval(val id: String, val single: Boolean, val sessionId: String)
+    private data class PendingApproval(val id: String, val single: Boolean, val sessionId: String, val prompt: String = "")
     private data class ApprovalOrigin(val chatId: String, val pending: PendingApproval)
     private data class SessionOrigin(val chatId: String, val cfg: ImChannelConfig)
 
@@ -143,6 +143,7 @@ class ImBotBridge (
                     chatOfSession.clear()
                     chatOfApproval.clear()
                     pendingApprovals.clear()
+                    lastReplies.clear()
                     askedApprovals.clear()
                     pendingUpdates.clear()
                     seenUpdateIds.clear()
@@ -176,8 +177,8 @@ class ImBotBridge (
     private suspend fun runConnection(cfg: ImChannelConfig) = coroutineScope {
         telegramInbox = null
         activeConfig = cfg
-        val inbox = Channel<ImUpdate>(Channel.UNLIMITED)
-        val controls = Channel<ImUpdate>(Channel.UNLIMITED)
+        val inbox = ImDeliveryQueue(this, MAX_CONCURRENT_CHATS, context.cacheDir) { processUpdateWithRetry(cfg, it) }
+        val controls = Channel<Control>(Channel.BUFFERED)
         try {
             launch {
                 toolPermissionManager.pendingRequest.collect { request ->
@@ -192,11 +193,11 @@ class ImBotBridge (
                     }
                 }
             }
-                    launch { consumeInbox(cfg, inbox, this) }
-                    launch { consumeSerial(cfg, controls) }
-                    pollLoop(cfg, inbox, controls)
+            launch {
+                for (control in controls) processUpdateWithRetry(cfg, control.update, control.approvalId)
+            }
+            pollLoop(cfg, inbox, controls)
         } finally {
-            inbox.close()
             controls.close()
             activeConfig = null
         }
@@ -326,7 +327,7 @@ class ImBotBridge (
         chatOfApproval.values.forEach { resolveApproval(it.pending, PermissionChoice.REJECT) }
     }
 
-    private suspend fun pollLoop(cfg: ImChannelConfig, inbox: Channel<ImUpdate>, controls: Channel<ImUpdate>) {
+    private suspend fun pollLoop(cfg: ImChannelConfig, inbox: ImDeliveryQueue, controls: Channel<Control>) {
         cursor = settings.lastCursor().toLongOrNull() ?: 0L
         primed = cursor > 0L
         var delayMs = RETRY_MIN_MS
@@ -339,9 +340,11 @@ class ImBotBridge (
                             TelegramInbox(File(context.filesDir, "aharou/telegram_inbox"), me.id)
                         }
                     }
-                    val recovered = telegramInbox?.pending().orEmpty()
-                    channel.prepare(cfg, dropHistory = !primed && recovered.isEmpty())
-                    recovered.forEach { enqueue(it, inbox, controls, recovered = true) }
+                    val durable = telegramInbox
+                    channel.prepare(cfg, dropHistory = !primed && durable?.hasPending != true)
+                    if (durable != null) withContext(Dispatchers.IO) {
+                        durable.replay { enqueue(it, inbox, controls, recovered = true) }
+                    }
                     identity = me.username.ifBlank { me.id.toString() }
                     primed = true
                 }
@@ -349,6 +352,7 @@ class ImBotBridge (
                     _state.value = ImChannelState.Connected(identity)
                 }
                 val timeout = if (channelId == "weixin") WEIXIN_POLL_TIMEOUT_S else TELEGRAM_POLL_TIMEOUT_S
+                inbox.beforePoll()
                 val fetchOffset = telegramInbox?.nextOffset?.coerceAtLeast(cursor) ?: cursor
                 val updates = channel.poll(cfg, fetchOffset, timeout)
                 currentCoroutineContext().ensureActive()
@@ -377,61 +381,30 @@ class ImBotBridge (
         }
     }
 
-    private suspend fun enqueue(update: ImUpdate, inbox: Channel<ImUpdate>, controls: Channel<ImUpdate>, recovered: Boolean = false) {
+    private suspend fun enqueue(update: ImUpdate, inbox: ImDeliveryQueue, controls: Channel<Control>, recovered: Boolean = false) {
         val fresh = deliveryLock.withLock {
             flushCursor()
             if ((!recovered && channelId == "telegram" && update.updateId < cursor) || update.updateId in seenUpdateIds ||
                 pendingUpdates.containsKey(update.updateId)) false
             else { pendingUpdates[update.updateId] = false; true }
         }
-        if (fresh) (if (isImmediateControl(update)) controls else inbox).send(update)
+        if (!fresh) return
+        val control = immediateControl(update)
+        if (control == null) inbox.add(chatIdOf(update), update) else controls.send(control)
     }
 
-    private suspend fun handleUpdate(cfg: ImChannelConfig, update: ImUpdate): Boolean =
+    private suspend fun handleUpdate(cfg: ImChannelConfig, update: ImUpdate, approvalId: String?): Boolean =
         when (update) {
-            is ImUpdate.Message -> handleMessage(cfg, update.msg)
+            is ImUpdate.Message -> handleMessage(cfg, update.msg, approvalId)
             is ImUpdate.Callback -> handleCallback(cfg, update.callback)
         }
 
-    /**
-     * 按聊天分桶并发消费普通消息，消除跨群聊队头阻塞；同一聊天内保持入站顺序串行，
-     * 并用渠道级信号量限制同时活跃的聊天数，防止百群洪泛打爆资源；完成游标仅推进连续已完成前缀。
-     */
-    private suspend fun consumeInbox(cfg: ImChannelConfig, inbox: Channel<ImUpdate>, connectionScope: CoroutineScope) {
-        val chatChannels = HashMap<String, Channel<ImUpdate>>()
-        val concurrency = Semaphore(MAX_CONCURRENT_CHATS)
-        try {
-            for (update in inbox) {
-                val chatId = chatIdOf(update)
-                val queue = chatChannels.getOrPut(chatId) {
-                    Channel<ImUpdate>(Channel.UNLIMITED).also { ch ->
-                        connectionScope.launch {
-                            for (item in ch) {
-                                concurrency.withPermit { processUpdateWithRetry(cfg, item) }
-                            }
-                        }
-                    }
-                }
-                queue.send(update)
-            }
-        } finally {
-            chatChannels.values.forEach { it.close() }
-        }
-    }
-
-    /** 紧急控制通道（审批回复与 `/stop` 软打断）：独立于普通队列且不抢 `chatLock`，秒级生效。 */
-    private suspend fun consumeSerial(cfg: ImChannelConfig, controls: Channel<ImUpdate>) {
-        for (update in controls) {
-            processUpdateWithRetry(cfg, update)
-        }
-    }
-
-    private suspend fun processUpdateWithRetry(cfg: ImChannelConfig, update: ImUpdate) {
+    private suspend fun processUpdateWithRetry(cfg: ImChannelConfig, update: ImUpdate, approvalId: String? = null) {
         val updateId = update.updateId
         var attempt = 0
         var delivered = false
         while (!delivered && attempt < MAX_DELIVERY_ATTEMPTS) {
-            delivered = runCatching { handleUpdate(cfg, update) }.getOrElse { e ->
+            delivered = runCatching { handleUpdate(cfg, update, approvalId) }.getOrElse { e ->
                 if (e is CancellationException) throw e
                 FileLogger.w(
                     TAG,
@@ -490,22 +463,25 @@ class ImBotBridge (
         else -> null
     }
 
-    private fun isImmediateControl(update: ImUpdate): Boolean = when (update) {
-        is ImUpdate.Callback -> callbackParts(update.callback.data)?.let { parts ->
-            chatOfApproval[parts[2]]?.let { origin ->
-                origin.chatId == update.callback.chatId && origin.pending.single == (parts[0] == "a")
-            }
-        } == true
-        is ImUpdate.Message -> update.msg.attachments.isEmpty() && activeConfig?.let { cfg ->
-            policy.accepts(cfg, update.msg) && policy.directed(cfg, update.msg) && (
-                (pendingApprovals.containsKey(update.msg.chatId) &&
-                    approvalChoice(stripMention(update.msg.text)) != null) ||
-                    parseSlashCommand(stripMention(update.msg.text)) == "/stop"
-                )
-        } == true
+    private fun immediateControl(update: ImUpdate): Control? {
+        if (update is ImUpdate.Callback) {
+            val parts = callbackParts(update.callback.data) ?: return null
+            val origin = chatOfApproval[parts[2]] ?: return null
+            return Control(update, null).takeIf { origin.chatId == update.callback.chatId && origin.pending.single == (parts[0] == "a") }
+        }
+        val msg = (update as ImUpdate.Message).msg
+        val cfg = activeConfig ?: return null
+        if (msg.attachments.isNotEmpty() || !policy.accepts(cfg, msg) || !policy.directed(cfg, msg)) return null
+        val text = stripMention(msg.text).trim().lowercase()
+        if (parseSlashCommand(text) == "/stop") return Control(update, null)
+        if (approvalChoice(text) == null) return null
+        // 入队时固定审批单，避免排队或重试中的旧回复批准下一张卡。
+        val id = pendingApprovals[msg.chatId]?.firstOrNull()?.id
+            ?: if (lastReplies[msg.chatId] == text) "" else return null
+        return Control(update, id)
     }
 
-    private suspend fun handleMessage(cfg: ImChannelConfig, msg: ImInboundMessage): Boolean {
+    private suspend fun handleMessage(cfg: ImChannelConfig, msg: ImInboundMessage, approvalId: String?): Boolean {
         val result = runCatching {
             // 日常模式：消息由 MaiBot 处理，这里只推进游标不跑 agent
             if (botMode.handedToMaiBot) {
@@ -536,10 +512,12 @@ class ImBotBridge (
             // 记下最近活跃聊天，sendFile 这类无 chatId 的调用要靠它
             lastActiveChat = msg.chatId
             // 无按钮平台的审批回复：先当审批处理，不是审批词再走正常对话
-            if (!attachmentOnly && msg.attachments.isEmpty() && consumeApprovalReply(cfg, msg.chatId, text)) return@runCatching
+            if (approvalId != null) {
+                consumeApprovalReply(cfg, msg.chatId, text, approvalId)
+                return@runCatching
+            }
             // 斜杠命令在 runTurn 之前拦下：当成普通消息发给模型会白白跑一轮
             if (!attachmentOnly && msg.attachments.isEmpty() && handleSlashCommand(cfg, msg.chatId, text)) return@runCatching
-            pendingApprovals.remove(msg.chatId)
             runTurn(cfg, msg, text)
         }
         return result.onFailure { e ->
@@ -554,14 +532,22 @@ class ImBotBridge (
      * Telegram 点按钮直接走 callback；微信/QQ 没有内联按钮，只能让用户回一个字。
      * 只在该聊天确实有待批请求、且文本命中肯定/否定词时才消化，否则交回正常对话。
      */
-    private suspend fun consumeApprovalReply(cfg: ImChannelConfig, chatId: String, text: String): Boolean {
-        val pending = pendingApprovals[chatId] ?: return false
-        val choice = approvalChoice(text) ?: return false
-        val origin = chatOfApproval[pending.id] ?: return false
-        if (origin.chatId != chatId || pending.sessionId != sessionIdFor(chatId)) return false
+    private suspend fun consumeApprovalReply(cfg: ImChannelConfig, chatId: String, text: String, id: String) {
+        val choice = approvalChoice(text) ?: return
+        val pending = pendingApprovals[chatId]?.firstOrNull()
+        if (pending == null || pending.id != id || chatOfApproval[id]?.chatId != chatId || pending.sessionId != sessionIdFor(chatId)) {
+            notifyApproval(cfg, chatId, choice, false)
+            return
+        }
+        lastReplies[chatId] = text.trim().lowercase()
         val resolved = resolveApproval(pending, choice)
+        var next: PendingApproval? = null
+        pendingApprovals.computeIfPresent(chatId) { _, queue ->
+            if (queue.firstOrNull() != pending) queue else queue.drop(1).also { next = it.firstOrNull() }.ifEmpty { null }
+        }
+        chatOfApproval.remove(id)
         notifyApproval(cfg, chatId, choice, resolved)
-        return true
+        next?.let { logSendFailure("发送审批", sendSafely(cfg, chatId, it.prompt)) }
     }
 
     /**
@@ -727,8 +713,15 @@ class ImBotBridge (
                     listOf(listOf(allow to "$prefix:y:$id", deny to "$prefix:n:$id"))
                 )
             } else {
-                pendingApprovals[chatId] = pending
-                logSendFailure("发送审批", sendSafely(cfg, chatId, prompt + "\n\n" + imText("im_approval_reply_hint")))
+                val queued = pending.copy(prompt = prompt + "\n\n" + imText("im_approval_reply_hint"))
+                val queue = pendingApprovals.compute(chatId) { _, old ->
+                    val live = old.orEmpty().filter { item ->
+                        if (item.single) toolPermissionManager.pendingForSession(item.sessionId)?.id == item.id
+                        else toolPermissionManager.pendingBatchForSession(item.sessionId)?.id == item.id
+                    }
+                    live + queued
+                }
+                if (queue?.firstOrNull() == queued) logSendFailure("发送审批", sendSafely(cfg, chatId, queued.prompt))
             }
         } catch (e: CancellationException) {
             throw e
@@ -781,6 +774,8 @@ class ImBotBridge (
                 streamTurn(cfg, message, sessionId, text)
             } finally {
                 activeSessions.remove(chatId, sessionId)
+                lastReplies.remove(chatId)
+                pendingApprovals.remove(chatId)?.forEach { chatOfApproval.remove(it.id) }
             }
         }
     }

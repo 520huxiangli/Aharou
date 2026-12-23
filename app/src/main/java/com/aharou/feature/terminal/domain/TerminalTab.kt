@@ -109,7 +109,9 @@ data class TabInfo(
     val command: String?,
     val workspacePath: String? = null,
     val startedAt: Long = 0L,
-    val ownerPluginId: String? = null
+    val ownerPluginId: String? = null,
+    val createdByAgent: Boolean? = null,
+    val sourceSessionId: String? = null
 )
 
 /** 标签的运行状态快照；[exitCode] 仅在已结束时非空。 */
@@ -127,7 +129,9 @@ fun TerminalTab.toTabInfo(): TabInfo = TabInfo(
     command = command,
     workspacePath = workspacePath,
     startedAt = startedAt,
-    ownerPluginId = ownerPluginId
+    ownerPluginId = ownerPluginId,
+    createdByAgent = createdByAgent,
+    sourceSessionId = sourceSessionId
 )
 
 /**

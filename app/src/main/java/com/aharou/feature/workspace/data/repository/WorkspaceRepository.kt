@@ -328,16 +328,13 @@ class WorkspaceRepository @Inject constructor(
         }
         val wsRoot = pathHomeResolver.expandHome(cfg.remoteWorkspacePath.trimEnd('/'))
         return runCatching {
-            // 逐个目录输出完整路径：`ls -d */ | xargs -n1 basename` 会按空白把含空格的目录名
-            // （如 `new api`）拆成两条，列表里就会出现两个指向不存在路径的假工作区。
+            // 列表中的路径直接用于删除；按行切分或 trim 会让含换行、尾空格的目录指向其他目标。
             val output = execRemote(
-                "for d in ${shellQuote(wsRoot)}/*/; do [ -d \"\$d\" ] && printf '%s\\n' \"\${d%/}\"; done 2>/dev/null"
+                "for d in ${shellQuote(wsRoot)}/*/; do [ -d \"\$d\" ] && printf '%s\\000' \"\${d%/}\"; done 2>/dev/null"
             )
-            if (output.isBlank()) emptyList()
-            else output.lines().filter { it.isNotBlank() }
+            output.split('\u0000').dropLast(1).filter { it.substringBeforeLast('/', "") == wsRoot && it.isNotEmpty() }
                 .sortedBy { it.substringAfterLast('/').lowercase() }
-                .map {
-                    val path = it.trim()
+                .map { path ->
                     Workspace(name = path.substringAfterLast('/'), path = path, type = WorkspaceType.REMOTE)
                 }
         }.getOrElse {
@@ -365,11 +362,13 @@ class WorkspaceRepository @Inject constructor(
         withContext(Dispatchers.IO) {
             val session = remoteSshConnection.startExecSession(command)
             try {
-                java.io.BufferedReader(java.io.InputStreamReader(session.inputStream)).readText()
-                runCatching { session.close() }
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                while (session.inputStream.read(buffer) != -1) Unit
+                session.close()
                 session.exitStatus ?: -1
             } catch (e: Exception) {
                 runCatching { session.close() }
+                if (e is kotlinx.coroutines.CancellationException) throw e
                 -1
             }
         }
@@ -551,9 +550,7 @@ class WorkspaceRepository @Inject constructor(
             FileLogger.i(TAG, "移除外部工作区关联: $name")
         } else if (target.type == WorkspaceType.INTERNAL) {
             val dir = File(projectsRoot, name)
-            // deleteRecursively 碰到只读文件会返回 false 而目录原封不动。不检查的话，
-            // 下次启动扫描 projects/ 又把它列成工作区，看着像「删了又回来」。
-            if (!dir.deleteRecursively() && dir.exists()) {
+            if (runCatching { com.aharou.feature.workspace.domain.deleteTree(dir) }.isFailure) {
                 FileLogger.w(TAG, "删除工作区目录失败，目录仍在: ${dir.absolutePath}")
                 _addError.value = context.getString(R.string.workspace_delete_failed, name)
                 return@withContext
@@ -561,12 +558,22 @@ class WorkspaceRepository @Inject constructor(
             target?.let { sessionUseCase.deleteSessionsByWorkspace(it.path) }
         } else {
             val cfg = remoteSshConnection.config
-            if (cfg != null) {
-                val remotePath = "${pathHomeResolver.expandHome(cfg.remoteWorkspacePath).trimEnd('/')}/$name"
-                runCatching { execRemoteExit("rm -rf ${shellQuote(remotePath)}") }
-                    .onFailure { FileLogger.e(TAG, "远程删除工作区失败: $remotePath", it) }
+            val deleted = try {
+                val root = cfg?.let { pathHomeResolver.expandHome(it.remoteWorkspacePath.trimEnd('/')) }
+                root != null && name.isNotEmpty() && name != "." && name != ".." && '/' !in name &&
+                    target.path == "$root/$name" &&
+                    execRemoteExit("rm -rf -- ${shellQuote(target.path)} 2>&1") == 0
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FileLogger.e(TAG, "远程删除工作区失败", e)
+                false
             }
-            target?.let { sessionUseCase.deleteSessionsByWorkspace(it.path) }
+            if (!deleted) {
+                _addError.value = context.getString(R.string.workspace_delete_failed, name)
+                return@withContext
+            }
+            sessionUseCase.deleteSessionsByWorkspace(target.path)
         }
         refreshWorkspaces()
         FileLogger.i(TAG, "删除工作区: $name")

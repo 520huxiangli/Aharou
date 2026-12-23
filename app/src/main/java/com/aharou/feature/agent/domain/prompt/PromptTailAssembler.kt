@@ -12,6 +12,26 @@ internal object PromptVars {
     const val WORKSPACE_VAR = "{{AICODE_WORKSPACE}}"
     const val DATE_VAR = "{{AICODE_DATE}}"
     const val RULES_VAR = "{{AICODE_RULES}}"
+
+    private val token = Regex("""(\\*)(\{\{AICODE_[A-Z_]+}})""")
+
+    fun references(text: String): Set<String> = token.findAll(text)
+        .filter { it.groupValues[1].length % 2 == 0 }
+        .map { it.groupValues[2] }.toSet()
+
+    // 单次扫描原文，替换内容里的示例不再二次展开。奇数根反斜线代表字面量。
+    fun expand(text: String, values: Map<String, String?>): String {
+        val seen = mutableSetOf<String>()
+        return token.replace(text) { match ->
+            val (slashes, key) = match.destructured
+            if (key !in values) return@replace match.value
+            slashes.take(slashes.length / 2) + when {
+                slashes.length % 2 != 0 -> key
+                !seen.add(key) -> ""
+                else -> values[key].orEmpty()
+            }
+        }
+    }
 }
 
 /**
@@ -70,6 +90,7 @@ internal object PromptTailAssembler {
      *   某个占位符已经出现在里面，说明调用方已就近取回该段，此处不再重复追加。
      */
     fun render(rawText: String, tail: PromptTail): String = buildString {
+        val references = PromptVars.references(rawText)
         fun add(text: String?) {
             if (!text.isNullOrBlank()) {
                 append("\n\n")
@@ -81,20 +102,20 @@ internal object PromptTailAssembler {
         // 静态基线 → projectRules → projectIndex → workspaceType → skills → subAgents → teams
         // → memories(纪律) → soul → archive(稳定核心) → workspace → rules(仅静态清单)
         // → remoteMode → modelIdentity → time → workspaceChange（inbox 移至当轮 user 前缀；保留兼容字段末尾兜底）。
-        if (PromptVars.PROJECT_RULES_VAR !in rawText) add(tail.projectRules)
+        if (PromptVars.PROJECT_RULES_VAR !in references) add(tail.projectRules)
         add(tail.projectIndex)
         add(tail.workspaceType)
-        if (PromptVars.SKILLS_VAR !in rawText) add(tail.skills)
-        if (PromptVars.SUBAGENTS_VAR !in rawText) add(tail.subAgents)
+        if (PromptVars.SKILLS_VAR !in references) add(tail.skills)
+        if (PromptVars.SUBAGENTS_VAR !in references) add(tail.subAgents)
         add(tail.teams)
-        if (PromptVars.MEMORY_VAR !in rawText) add(tail.memories)
+        if (PromptVars.MEMORY_VAR !in references) add(tail.memories)
         add(tail.soul)
         add(tail.archive)
-        if (PromptVars.WORKSPACE_VAR !in rawText) add(tail.workspace)
-        if (PromptVars.RULES_VAR !in rawText) add(tail.rules)
+        if (PromptVars.WORKSPACE_VAR !in references) add(tail.workspace)
+        if (PromptVars.RULES_VAR !in references) add(tail.rules)
         add(tail.remoteMode)
         add(tail.modelIdentity)
-        if (PromptVars.DATE_VAR !in rawText) add(tail.time)
+        if (PromptVars.DATE_VAR !in references) add(tail.time)
         add(tail.workspaceChange)
         add(tail.inbox)
     }

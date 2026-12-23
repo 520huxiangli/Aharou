@@ -5,6 +5,7 @@ import com.aharou.feature.agent.domain.prompt.PromptFileResolver
 import com.aharou.feature.agent.domain.provider.OneShotProviderFactory
 import com.aharou.feature.agent.domain.model.AgentMessage
 import java.io.File
+import java.nio.file.FileAlreadyExistsException
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
@@ -36,7 +37,8 @@ class RuleCurator @Inject constructor(
     @Serializable
     private data class CuratorPayload(
         val main: String,
-        val fragments: List<FragmentPayload> = emptyList(),
+        val fragments: List<FragmentPayload>,
+        val mergedInto: Map<String, String> = emptyMap(),
         val notes: List<String> = emptyList(),
     )
 
@@ -51,10 +53,10 @@ class RuleCurator @Inject constructor(
      * 整理 [dir] 下的规则文件。没有任何规则文件、内容过小或模型不可用时直接返回，
      * 不改动磁盘。失败一律静默返回 [Result.error]，由调用方决定要不要提示。
      */
-    suspend fun curate(dir: File): Result = withContext(Dispatchers.IO) {
+    suspend fun curate(dir: File, global: Boolean = false): Result = withContext(Dispatchers.IO) {
         val context = currentCoroutineContext()
         val original = try {
-            synchronized(RuleFiles) { RuleFiles.snapshot(dir) }
+            synchronized(RuleFiles) { RuleFiles.snapshot(dir, MAX_INPUT_CHARS * 4) }
         } catch (e: Exception) {
             FileLogger.w(TAG, "规则读取失败，放弃本次整理", e)
             return@withContext Result(changed = false, error = "读取失败，未改动")
@@ -95,7 +97,7 @@ class RuleCurator @Inject constructor(
             return@withContext Result(changed = false, error = "整理结果格式不对，未改动")
         }
         val fragments = payload.fragments.associateBy { it.name }
-        val invalidName = fragments.keys.any { !RuleFiles.fragmentPattern.matches(it) || it in RuleFiles.mainNames }
+        val invalidName = fragments.keys.any { it !in original.fragments && !RuleFiles.fragmentPattern.matches(it) }
         if (fragments.size != payload.fragments.size || invalidName) {
             return@withContext Result(changed = false, error = "片段名称无效，未改动")
         }
@@ -107,12 +109,27 @@ class RuleCurator @Inject constructor(
         ) return@withContext Result(changed = false)
 
         val target = mainFile ?: File(dir, RuleFiles.DEFAULT_MAIN)
+        if (mainFile == null && target.exists()) return@withContext Result(changed = false, error = "规则主文件刚发生变化，未改动")
         val fragmentDir = File(dir, RuleFiles.FRAGMENT_DIR)
         val updated = linkedMapOf(target to (mainText + "\n").toByteArray())
         fragments.forEach { (name, fragment) ->
             updated[File(fragmentDir, name)] = (fragment.content.trimEnd() + "\n").toByteArray()
         }
         val expected = RuleSnapshot(target, updated)
+        // 普通约定未必含有命令或步骤，不能只靠操作校验来判断漏项。
+        val missing = original.fragments.keys - fragments.keys
+        if (!payload.mergedInto.keys.containsAll(missing) || original.fragments.any { (name, file) ->
+                val previous = original.text(file).trim()
+                if (name in fragments) {
+                    previous.isNotEmpty() && fragments.getValue(name).content.isBlank()
+                } else {
+                    val destination = payload.mergedInto[name] ?: return@any true
+                    val retained = if (destination == target.name) mainText else fragments[destination]?.content
+                    previous.isEmpty() || retained == null || !retained.lineSequence().joinToString("\n")
+                        .contains(previous.lineSequence().joinToString("\n"))
+                }
+            }
+        ) return@withContext Result(changed = false, error = "RULE_FRAGMENTS_MISSING")
         if (!RuleOperationRetention.preserves(original, expected)) {
             // 规则可能含私有参数，日志和返回值都不带原文。
             FileLogger.w(TAG, "整理稿未保留操作示例或步骤，保留原规则")
@@ -123,7 +140,7 @@ class RuleCurator @Inject constructor(
                 context.ensureActive()
                 if (!original.matches(RuleFiles.snapshot(dir))) return@withContext Result(changed = false)
                 val backupRoot = try {
-                    RuleFiles.backup(dir, original)
+                    RuleFiles.backup(dir, original, global)
                 } catch (e: Exception) {
                     FileLogger.w(TAG, "规则备份失败，放弃本次整理", e)
                     return@withContext Result(changed = false, error = "备份失败，未改动")
@@ -141,7 +158,8 @@ class RuleCurator @Inject constructor(
             throw e
         } catch (e: Exception) {
             FileLogger.e(TAG, "写入整理结果失败", e)
-            Result(changed = false, error = "写入失败：${e.message ?: "未知错误"}")
+            Result(changed = false, error = if (e is FileAlreadyExistsException) "整理目标已存在，未覆盖"
+                else "写入失败：${e.message ?: "未知错误"}")
         }
     }
 

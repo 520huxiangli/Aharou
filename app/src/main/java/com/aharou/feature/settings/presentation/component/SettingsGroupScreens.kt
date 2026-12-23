@@ -9,11 +9,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dagger.hilt.android.EntryPointAccessors
 import com.aharou.R
 import com.aharou.core.theme.AppThemePreset
 import com.aharou.core.theme.Spacing
@@ -242,6 +245,12 @@ internal fun SettingsGeneralGroupScreen(
     cleanupViewModel: TerminalCleanupSettingsViewModel = hiltViewModel()
 ) {
     val autoCloseAgentTabs by cleanupViewModel.autoCloseFinishedAgentTabs.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val themeRepository = remember(context) {
+        EntryPointAccessors.fromApplication(context, ThemeSkinEntryPoint::class.java).themeSettingsRepository()
+    }
+    val customSkins by themeRepository.customSkinsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val activePreset = AppThemePreset.findById(themePresetId, customSkins)
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -265,7 +274,7 @@ internal fun SettingsGeneralGroupScreen(
                     val colorLabel = if (dynamicColorEnabled && isDynamicColorSupported) {
                         stringResource(R.string.theme_dynamic_color)
                     } else {
-                        stringResource(AppThemePreset.findById(themePresetId).nameRes)
+                        activePreset.customName ?: stringResource(activePreset.nameRes)
                     }
                     Text(
                         text = "${stringResource(themeMode.labelRes)} · $colorLabel",
@@ -414,8 +423,7 @@ internal fun SettingsMoreGroupScreen(onOpen: (SettingsSection) -> Unit) {
                 onClick = { onOpen(SettingsSection.SubAgents) }
             )
         }
-        // 数据与诊断
-        SettingsGroupHeader(text = stringResource(R.string.settings_storage))
+        SettingsGroupHeader(text = stringResource(R.string.settings_category_data_diagnostics))
         SettingsGroup {
             SettingsRow(
                 icon = FeatherIcons.PieChart,

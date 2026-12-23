@@ -3,6 +3,7 @@ package com.aharou.feature.agent.domain.memory
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.common.Frontmatter
 import java.io.File
+import java.nio.file.Files
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -123,12 +124,13 @@ interface MemorySource {
         edits: List<MemoryEdit>,
         expectedVersion: String? = null
     ): MemoryEditResult = synchronized(MemoryFileStorage.lock) {
-        val memory = listMemories().firstOrNull { it.name.equals(name, ignoreCase = true) }
+        val memory = listMemories().singleOrNull { it.name.equals(name, ignoreCase = true) }
             ?: return MemoryEditResult.NotFound(name)
         val file = memory.file ?: return MemoryEditResult.NotFound(name)
         if (isSoulFile(file)) {
             return MemoryEditResult.Error("SOUL_PROTECTED", "人格文件不能用记忆格式编辑，请到设置的人格分区修改")
         }
+        if (memory.type == MemoryType.DIGEST) return MemoryEditResult.Error("DIGEST_PROTECTED", "DIGEST_PROTECTED")
         if (expectedVersion != null && expectedVersion != memory.version) {
             return MemoryEditResult.VersionConflict(memory.name, memory.version, memory.content)
         }
@@ -162,15 +164,17 @@ interface MemorySource {
         }
 
         return try {
-            val directory = file.parentFile ?: return MemoryEditResult.NotFound(name)
-            if (archiveExistingFile(directory, file.nameWithoutExtension) == null) {
+            val directory = root ?: return MemoryEditResult.NotFound(name)
+            if (writableTarget(directory, memory.name, memory.scope) != file ||
+                archiveFile(directory, file, memory.name, memory.version) == null
+            ) {
                 return MemoryEditResult.Error("EDIT_ARCHIVE_FAILED", "归档旧版记忆失败，原文未修改")
             }
             val payload = MemoryParser.format(
                 memory.name, memory.description, content, memory.type, memory.keywords,
                 memory.expiresAt, memory.pending, memory.avoid
             )
-            if (MemoryFileStorage.write(file, payload)) MemoryEditResult.Success
+            if (MemoryFileStorage.write(file, payload, memory.version)) MemoryEditResult.Success
             else MemoryEditResult.Error("EDIT_WRITE_FAILED", "写入记忆文件失败，原文未修改")
         } catch (e: Exception) {
             FileLogger.e("MemorySource", "Failed to edit memory: $name", e)
@@ -214,15 +218,15 @@ interface MemorySource {
     fun restoreArchive(fileName: String): Boolean = synchronized(MemoryFileStorage.lock) {
         if (fileName.contains('/') || fileName.contains('\\') || fileName.contains("..")) return false
         val directory = root ?: return false
-        val file = File(File(directory, ARCHIVE_DIR), fileName)
-        if (!file.isFile) return false
+        val file = File(archiveDir(directory) ?: return false, fileName)
+        if (!file.isFile || Files.isSymbolicLink(file.toPath())) return false
         val text = runCatching { file.readText() }.getOrNull() ?: return false
         val (frontmatter, _) = Frontmatter.splitAndParse(text, "MemorySource", "解析归档失败")
         val name = frontmatter["name"]?.toString()?.takeIf { it.isNotBlank() }
             ?: fileName.removeSuffix(".md").replace(Regex("-\\d{8}-\\d{6}(?:-\\d+)?$"), "")
-        val target = resolveMemoryFile(directory, name)
-        if (isSoulFile(file) || isSoulFile(target)) return false
-        if (target.exists() && archiveExistingFile(directory, name) == null) return false
+        val target = writableTarget(directory, name) ?: return false
+        if (isSoulFile(file)) return false
+        if (target.exists() && archiveFile(directory, target, name) == null) return false
         if (!MemoryFileStorage.write(target, text)) return false
         return file.delete()
     }
@@ -277,6 +281,31 @@ interface MemorySource {
             return File(root, "$safe.md")
         }
 
+        internal fun named(memories: List<Memory>, name: String): List<Memory> =
+            memories.filter { it.name.equals(name, ignoreCase = true) && !it.name.startsWith("LOG-") }
+
+        // 规范名只用于新建和冲突检测，不能把读不到的名字当作另一条已有记忆的别名。
+        internal fun writableTarget(
+            root: File, name: String, scope: MemoryScope = MemoryScope.GLOBAL, requireExisting: Boolean = false
+        ): File? {
+            if (isSoulFile(name) || Files.isSymbolicLink(root.toPath())) return null
+            val memories = MemoryFileCache.listMemories(root, scope)
+            val matches = named(memories, name)
+            if (matches.size > 1) return null
+            val existing = matches.singleOrNull()?.file
+            val target = existing ?: run {
+                if (requireExisting) return null
+                val proposed = resolveMemoryFile(root, name)
+                val entries = if (root.exists()) root.listFiles() ?: return null else emptyArray()
+                if (entries.any { it.name.equals(proposed.name, true) } ||
+                    memories.any { it.name.equals(proposed.nameWithoutExtension, true) }
+                ) return null
+                proposed
+            }
+            if (target.parentFile != root || Files.isSymbolicLink(target.toPath()) || isSoulFile(target)) return null
+            return target.takeIf { it.canonicalFile.parentFile == root.canonicalFile }
+        }
+
         /** 归档子目录名。放在记忆根目录下，天然被 [listMemories] 的顶层扫描排除。 */
         const val ARCHIVE_DIR = "archive"
 
@@ -302,6 +331,7 @@ interface MemorySource {
         /** 归档目录；[mkdirs] 为 true 时尝试创建，创建失败返回 null。 */
         private fun archiveDir(root: File, mkdirs: Boolean = false): File? {
             val dir = File(root, ARCHIVE_DIR)
+            if (Files.isSymbolicLink(root.toPath()) || Files.isSymbolicLink(dir.toPath())) return null
             if (mkdirs && !dir.isDirectory && !dir.mkdirs()) return null
             return dir
         }
@@ -325,11 +355,27 @@ interface MemorySource {
 
         /** 覆盖写之前把 [name] 现有文件原样留一份到归档目录；没有现成文件时返回 null。 */
         fun archiveExistingFile(root: File, name: String): File? = synchronized(MemoryFileStorage.lock) {
-            val existing = resolveMemoryFile(root, name)
-            if (!existing.isFile) return null
-            val target = uniqueArchiveFile(root, name) ?: return null
+            archiveFile(root, writableTarget(root, name) ?: return null, name)
+        }
+
+        internal fun archiveFile(root: File, existing: File, name: String, version: String? = null): File? =
+            synchronized(MemoryFileStorage.lock) {
+            if (existing.parentFile != root || !existing.isFile || Files.isSymbolicLink(existing.toPath()) ||
+                isSoulFile(existing) || existing.canonicalFile.parentFile != root.canonicalFile
+            ) return null
             return try {
-                if (MemoryFileStorage.write(target, existing.readText())) target else null
+                val text = existing.readText()
+                val currentVersion = MemoryFileStorage.versionOf(text)
+                if (version != null && currentVersion != version) return null
+                archiveDir(root, mkdirs = false)?.listFiles()?.firstOrNull { candidate ->
+                    candidate.isFile && !Files.isSymbolicLink(candidate.toPath()) &&
+                        runCatching {
+                            val archived = MemoryParser.parse(candidate, MemoryScope.GLOBAL)
+                            archived?.name.equals(name, true) && MemoryFileStorage.versionOf(candidate.readText()) == currentVersion
+                        }.getOrDefault(false)
+                }?.let { return it }
+                val target = uniqueArchiveFile(root, name) ?: return null
+                if (MemoryFileStorage.write(target, text)) target else null
             } catch (e: Exception) {
                 FileLogger.w("MemorySource", "归档旧版记忆失败: $name", e)
                 null

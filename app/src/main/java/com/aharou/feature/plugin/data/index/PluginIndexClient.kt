@@ -38,7 +38,8 @@ data class PluginReleaseAsset(
     val version: String,
     val name: String,
     val url: String,
-    val size: Long
+    val size: Long,
+    val sha256: String? = null
 )
 
 data class DownloadedPluginPackage(
@@ -157,12 +158,14 @@ class PluginIndexClient @Inject constructor(
      */
     suspend fun resolveRelease(plugin: PluginIndexPlugin): PluginReleaseAsset = withContext(Dispatchers.IO) {
         plugin.packageUrl?.let { url ->
+            if (!url.startsWith("https://", true)) FileLogger.w(TAG, "插件下载地址未使用 HTTPS")
             val version = plugin.version ?: throw NoMatchingReleaseException("${plugin.id} 缺少版本号")
             return@withContext PluginReleaseAsset(
                 version = version,
                 name = assetName(plugin.id, version),
                 url = url,
-                size = headContentLength(url)
+                size = headContentLength(url),
+                sha256 = checksum(plugin.sha256)
             )
         }
         val (owner, repo) = parseGitHubRepo(plugin.repository)
@@ -192,7 +195,8 @@ class PluginIndexClient @Inject constructor(
             version = version,
             name = asset.name,
             url = asset.browserDownloadUrl,
-            size = asset.size
+            size = asset.size,
+            sha256 = checksum(asset.digest) ?: checksum(plugin.sha256)
         )
     }
 
@@ -218,6 +222,7 @@ class PluginIndexClient @Inject constructor(
                     throw PluginIndexException("资产大小非法: $declared")
                 }
                 val total = declared.takeIf { it > 0 } ?: asset.size.takeIf { it > 0 }
+                val digest = asset.sha256?.let { MessageDigest.getInstance("SHA-256") }
                 var received = 0L
                 body.byteStream().use { input ->
                     file.outputStream().buffered().use { output ->
@@ -229,6 +234,7 @@ class PluginIndexClient @Inject constructor(
                             if (received > MAX_ARCHIVE_BYTES) {
                                 throw PluginIndexException("插件包超过大小限制: $received/$MAX_ARCHIVE_BYTES")
                             }
+                            digest?.update(buffer, 0, read)
                             output.write(buffer, 0, read)
                             if (total != null) {
                                 onProgress((received.toFloat() / total).coerceIn(0f, 1f))
@@ -241,6 +247,9 @@ class PluginIndexClient @Inject constructor(
                 }
                 if (asset.size > 0 && received != asset.size) {
                     throw PluginIndexException("插件包大小不符: $received/${asset.size}")
+                }
+                if (digest != null && digest.digest().joinToString("") { "%02x".format(it) } != asset.sha256) {
+                    FileLogger.w(TAG, "插件包 SHA-256 与发布信息不符")
                 }
                 onProgress(1f)
             }
@@ -266,10 +275,12 @@ class PluginIndexClient @Inject constructor(
 
     /** 配置了镜像加速时给 GitHub 地址加上前缀；其他主机的索引仓库保持原地址。 */
     private suspend fun accelerated(url: String): String {
+        if (!url.startsWith("https://", true)) FileLogger.w(TAG, "插件索引或下载地址未使用 HTTPS")
         val mirror = storeSettings.downloadMirror.first().trim()
         if (mirror.isEmpty()) return url
         val host = runCatching { URI(url).host?.lowercase() }.getOrNull() ?: return url
         if (host !in MIRRORED_HOSTS) return url
+        if (!mirror.startsWith("https://", true)) FileLogger.w(TAG, "插件镜像未使用 HTTPS")
         return mirror.trimEnd('/') + "/" + url
     }
 
@@ -373,6 +384,10 @@ class PluginIndexClient @Inject constructor(
         return runCatching { PluginIndexParser.parse(file.readBytes()) }.getOrNull()
     }
 
+    private fun checksum(element: kotlinx.serialization.json.JsonElement?): String? =
+        (element as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim()?.lowercase()
+            ?.removePrefix("sha256:")?.takeIf { it.matches(Regex("[0-9a-f]{64}")) }
+
     private fun sha256(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
@@ -390,7 +405,8 @@ class PluginIndexClient @Inject constructor(
         val name: String,
         @SerialName("browser_download_url") val browserDownloadUrl: String,
         val size: Long = 0,
-        @SerialName("download_count") val downloadCount: Long = 0
+        @SerialName("download_count") val downloadCount: Long = 0,
+        val digest: kotlinx.serialization.json.JsonElement? = null
     )
 
     @Serializable

@@ -136,10 +136,14 @@ class CredentialViewModel @Inject constructor(
         }
     }
 
-    fun saveCredential(credential: GitCredential) {
+    fun saveCredential(original: GitCredential?, credential: GitCredential, onSaved: () -> Unit) {
         viewModelScope.launch {
             try {
-                credentialRepository.save(credential)
+                if (!credentialRepository.saveFromEditor(original, credential)) {
+                    toast(context.getString(R.string.credential_toast_save_failed, context.getString(R.string.memory_trace_action_conflict)))
+                    return@launch
+                }
+                onSaved()
                 syncInjectionIfEnabled() // 凭据变更后重新同步到已开启注入的远程服务器
                 toast(context.getString(R.string.credential_toast_saved))
             } catch (e: CredentialStorageReadOnlyException) {

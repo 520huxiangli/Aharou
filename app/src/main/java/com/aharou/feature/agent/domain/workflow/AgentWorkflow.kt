@@ -95,9 +95,10 @@ sealed class AgentEvent {
         val result: String,
         val isError: Boolean,
         val argsPreview: String? = null,
-        /** 仅 sendFile 等展示型工具：随结果附带的文件卡片元数据，落库供 UI 渲染，不回放进模型上下文。 */
         val attachments: List<com.aharou.feature.agent.presentation.AgentAttachment> = emptyList(),
-        val persisted: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+        val persisted: kotlinx.coroutines.CompletableDeferred<Unit>? = null,
+        /** 临时图片仅供会话缓存，不能作为可导出的附件转发。 */
+        internal val cacheImages: List<AgentImage> = emptyList()
     ) : AgentEvent()
 
     /** 网络请求正在重试（首字节前失败触发自动重试）。仅用于 UI 实时展示，不落库。[error] 为触发重试的错误摘要。 */

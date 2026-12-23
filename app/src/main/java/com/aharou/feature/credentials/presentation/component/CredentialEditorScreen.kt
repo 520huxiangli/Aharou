@@ -122,10 +122,7 @@ internal fun CredentialEditorSheet(
 
             Button(
                 onClick = {
-                    current()?.let {
-                        onSave(it)
-                        onDismiss()
-                    }
+                    current()?.let(onSave)
                 },
                 enabled = canSave,
                 modifier = Modifier

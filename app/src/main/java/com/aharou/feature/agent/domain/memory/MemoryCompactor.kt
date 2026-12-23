@@ -139,28 +139,12 @@ class MemoryCompactor @Inject constructor(
             // 会系统性误删知识（小染实测全库 1373 条，96% 从未进过清单）。
             .filter { it.type == MemoryType.EVENT }
             .filterNot { isCoreArchiveName(it.name) }
-        val cold = items.filter { isCold(it, scope, now) }
+        val cold = items.filter { isCold(it, now) }
         if (cold.isEmpty()) return@runCatching MemoryForgetReport(scanned = items.size)
 
         var archived = 0
         cold.forEach { memory ->
-            val content = runCatching { memoryRepository.loadContent(memory.name, projectRoot, scope) }
-                .getOrNull() ?: memory.content
-            val saved = runCatching {
-                memoryRepository.archiveContent(
-                    name = memory.name,
-                    description = memory.description,
-                    content = content,
-                    scope = scope,
-                    projectRoot = projectRoot,
-                    type = memory.type,
-                    keywords = memory.keywords,
-                    expiresAt = memory.expiresAt,
-                    pending = memory.pending,
-                    avoid = memory.avoid,
-                )
-            }.getOrDefault(false)
-            if (saved && runCatching { memoryRepository.deleteMemory(memory.name, scope, projectRoot) }.getOrDefault(false)) {
+            if (runCatching { memoryRepository.forgetSnapshot(memory, projectRoot) }.getOrDefault(false)) {
                 archived++
             }
         }
@@ -210,53 +194,11 @@ class MemoryCompactor @Inject constructor(
             if (compressed.length >= memory.content.length) return@forEach
             if (compressed.length < (memory.content.length * 0.15).toInt()) return@forEach
 
-            val archived = runCatching {
-                memoryRepository.archiveContent(
-                    name = memory.name,
-                    description = memory.description,
-                    content = memory.content,
-                    scope = scope,
-                    projectRoot = projectRoot,
-                    type = memory.type,
-                    keywords = memory.keywords,
-                    expiresAt = memory.expiresAt,
-                    pending = memory.pending,
-                    avoid = memory.avoid,
-                )
-            }.getOrDefault(false)
-            if (!archived) return@forEach
-
+            // 原子写失败时本体仍在，盲写旧快照反而会覆盖并发编辑。
             val saved = runCatching {
-                memoryRepository.saveMemory(
-                    name = memory.name,
-                    description = memory.description,
-                    content = compressed,
-                    scope = scope,
-                    projectRoot = projectRoot,
-                    type = memory.type,
-                    expiresAt = memory.expiresAt,
-                    pending = memory.pending,
-                    keywords = memory.keywords,
-                )
+                memoryRepository.rewriteSnapshot(memory, projectRoot, content = compressed)
             }.getOrDefault(false)
-            if (saved) {
-                done++
-            } else {
-                // 写回去失败就把原文放回本体，不能让这条直接从记忆里消失。
-                runCatching {
-                    memoryRepository.saveMemory(
-                        name = memory.name,
-                        description = memory.description,
-                        content = memory.content,
-                        scope = scope,
-                        projectRoot = projectRoot,
-                        type = memory.type,
-                        expiresAt = memory.expiresAt,
-                        pending = memory.pending,
-                        keywords = memory.keywords,
-                    )
-                }
-            }
+            if (saved) done++
         }
         if (done > 0) FileLogger.i(TAG, "压缩超长记忆 $done 条（$scope）")
         done
@@ -272,39 +214,27 @@ class MemoryCompactor @Inject constructor(
      */
     suspend fun downgradeSqueezedIdentityIfDue(projectRoot: String?, scope: MemoryScope): Int = runCatching {
         val now = System.currentTimeMillis()
-        val identity = memoryRepository.listMemories(projectRoot)
-            .filter { it.scope == scope && !it.pending }
+        // 名单外的条目不是被常驻字符预算挤出的，也不能让它们参与保护名单的优先排序。
+        val candidates = memoryRepository.listMemoriesForPrompt(
+            projectRoot, limit = Int.MAX_VALUE, allowedScope = scope
+        )
+        val squeezed = MemoryPromptRenderer.inlineBudgetReport(candidates).squeezed.map { it.first }.toSet()
+        if (squeezed.isEmpty()) return@runCatching 0
+        val identity = candidates.filter { it.scope == scope && !it.pending }
             .filter { it.type == MemoryType.IDENTITY }
             .filterNot { isCoreArchiveName(it.name) }
             .filterNot { isProtectedIdentityName(it.name) }
         if (identity.isEmpty()) return@runCatching 0
 
-        val squeezed = MemoryPromptRenderer.inlineBudgetReport(identity).squeezed.map { it.first }.toSet()
-        if (squeezed.isEmpty()) return@runCatching 0
-
         var downgraded = 0
-        identity.filter { it.name in squeezed && isCold(it, scope, now) }
+        identity.filter { it.name in squeezed && isCold(it, now) }
             .take(MAX_DEMOTE_PER_RUN)
             .forEach { memory ->
-            val saved = runCatching {
-                memoryRepository.saveMemory(
-                    name = memory.name,
-                    description = describeAsDemoted(memory.description),
-                    content = memory.content,
-                    scope = scope,
-                    projectRoot = projectRoot,
-                    type = MemoryType.WORKFLOW,
-                    expiresAt = memory.expiresAt,
-                    pending = memory.pending,
-                    keywords = memory.keywords,
-                )
-            }.getOrDefault(false)
-            if (saved) {
-                downgraded++
-                memoryRepository.markAutoDemoted(memory.name)
-                FileLogger.i(TAG, "自动降级：${memory.name} 挤不进常驻且长期未被取用，改为 workflow")
+                if (runCatching { memoryRepository.demoteSnapshot(memory, projectRoot) }.getOrDefault(false)) {
+                    downgraded++
+                    FileLogger.i(TAG, "自动降级：${memory.name} 挤不进常驻且长期未被取用，改为 workflow")
+                }
             }
-        }
         if (downgraded > 0) FileLogger.i(TAG, "自动降级完成：$downgraded 条（$scope）")
         downgraded
     }.onFailure { FileLogger.w(TAG, "自动降级失败（静默忽略）：${it.message}", it) }
@@ -320,13 +250,9 @@ class MemoryCompactor @Inject constructor(
         return "${scope.name.lowercase()}_$digest"
     }
 
-    /** 降级后的摘要：带上可见标记，让模型在清单里就能看出这是被系统降下来的。 */
-    private fun describeAsDemoted(description: String): String =
-        if (description.contains(DEMOTED_DESCRIPTION_LABEL)) description else description + DEMOTED_DESCRIPTION_LABEL
-
-    private fun isCold(memory: Memory, scope: MemoryScope, now: Long): Boolean {
-        val lastRead = runCatching { memoryUsageStore.lastUsedAt(scope.name, memory.name) }.getOrDefault(0L)
-        val reference = if (lastRead > 0L) lastRead else memory.file?.lastModified() ?: 0L
+    private fun isCold(memory: Memory, now: Long): Boolean {
+        val lastRead = runCatching { memoryUsageStore.lastUsedAt(memory.usageScopeKey(), memory.name) }.getOrDefault(0L)
+        val reference = maxOf(lastRead, memoryRepository.lastTransientRead(memory), memory.file?.lastModified() ?: 0L)
         if (reference <= 0L) return false
         val days = if (memory.type == MemoryType.EVENT) EVENT_FORGET_DAYS else FORGET_AFTER_DAYS
         return now - reference > days * DAY_MILLIS
@@ -368,8 +294,7 @@ class MemoryCompactor @Inject constructor(
     ): Boolean {
         val name = MemorySource.sanitizeName(proposal.name)
         if (name.isEmpty()) return false
-        if (!MemoryFileStorage.merge(group, name, proposal.description, proposal.content)) return false
-        if (!applyProposalType(group, name, proposal.type)) return false
+        if (!MemoryFileStorage.merge(group, name, proposal.description, proposal.content, proposal.type)) return false
         memoryTrace.record(
             source = MemoryTraceLog.SOURCE_TOOL,
             action = MemoryTraceLog.ACTION_MERGE,
@@ -379,27 +304,6 @@ class MemoryCompactor @Inject constructor(
         )
         FileLogger.i(TAG, "记忆整理：${group.joinToString("、") { it.name }} → $name")
         return true
-    }
-
-    /**
-     * 把模型对合并稿的分类补写回落盘文件。
-     *
-     * [MemoryFileStorage.merge] 只会沿用组内首条的分类（它拿不到模型对合并结果的判断），
-     * 而合并稿常常是「把几条事实升级成一条约定」——分类若还停在旧值，合并结果就不会进注入清单。
-     */
-    private fun applyProposalType(group: List<Memory>, name: String, type: MemoryType?): Boolean {
-        val effective = type ?: group.first().type
-        if (effective == group.first().type) return true
-        val root = group.first().file?.parentFile ?: return false
-        val target = MemorySource.resolveMemoryFile(root, name)
-        val parsed = MemoryParser.parse(target, group.first().scope) ?: return false
-        val payload = MemoryParser.format(
-            parsed.name, parsed.description, parsed.content, effective, parsed.keywords,
-            parsed.expiresAt, parsed.pending, parsed.avoid
-        )
-        // 刚合并完又改分类：中间若是被人插了一笔（主对话刚好在写这条），
-        // 就用版本号拦下，不去把他刚写的内容盖回合并稿。
-        return MemoryFileStorage.write(target, payload, expectedVersion = parsed.version)
     }
 
     /**

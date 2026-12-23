@@ -195,14 +195,7 @@ class MemoryTopicOrganizer @Inject constructor(
             val desc = rewrites[memory.name]?.takeIf { it.isNotEmpty() && it.length <= MAX_DESCRIPTION_CHARS }
                 ?: continue
             if (desc == memory.description) continue
-            val file = memory.file ?: continue
-            val current = MemoryParser.parse(file, scope) ?: continue
-            if (current.version != memory.version) continue
-            val payload = MemoryParser.format(
-                current.name, desc, current.content, current.type, current.keywords,
-                current.expiresAt, current.pending, current.avoid
-            )
-            if (!MemoryFileStorage.write(file, payload, expectedVersion = current.version)) continue
+            if (!memoryRepository.rewriteSnapshot(memory, projectRoot, description = desc)) continue
             done++
             memoryTrace.record(
                 source = MemoryTraceLog.SOURCE_TOOL,

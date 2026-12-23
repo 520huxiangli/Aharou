@@ -1,6 +1,9 @@
 package com.aharou.feature.agent.domain.prompt
 
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.Locale
 
 /**
  * `prompts.custom/` 的片段解析规则（纯文件系统逻辑，便于单测）。
@@ -58,67 +61,48 @@ internal object PromptFragmentResolver {
 
     /** 关闭标记的落盘路径；编号统一按两位数字命名，便于人工辨认。 */
     fun disabledMarker(dir: File, number: Int): File =
-        File(File(dir, DISABLED_DIR), "%02d".format(number))
-
-    /**
-     * `.disabled/` 里登记的被关闭的按需片段（`agent/plan-mode.md` 这类无数字身份的片段）：
-     * 文件名就是片段文件名（`plan-mode.md`）。
-     */
-    fun disabledFileNames(dir: File): Set<String> {
-        val files = File(dir, DISABLED_DIR).listFiles() ?: return emptySet()
-        return files.filter { it.isFile }
-            .map { it.name }
-            .filter { it.toIntOrNull() == null }
-            .toSet()
-    }
+        File(File(dir, DISABLED_DIR), "%02d".format(Locale.ROOT, number))
 
     /** 按需片段的关闭标记：用片段文件名（去掉 `agent/` 前缀）当键。 */
     fun namedDisabledMarker(dir: File, name: String): File =
         File(File(dir, DISABLED_DIR), name.substringAfterLast('/'))
 
-    /** 写/删按需片段的关闭标记。 */
-    fun setNamedDisabled(dir: File, name: String, disabled: Boolean): Boolean = try {
-        val marker = namedDisabledMarker(dir, name)
-        if (disabled) {
-            marker.parentFile?.mkdirs()
-            marker.writeText("")
-        } else if (marker.isFile) {
-            marker.delete()
+    fun setNamedDisabled(dir: File, name: String, disabled: Boolean): Boolean =
+        setMarker(namedDisabledMarker(dir, name), disabled)
+
+    fun setDisabled(dir: File, number: Int, disabled: Boolean): Boolean =
+        setMarker(disabledMarker(dir, number), disabled)
+
+    fun setMarker(marker: File, disabled: Boolean): Boolean = runCatching {
+        when {
+            disabled -> marker.isFile || marker.apply { parentFile?.mkdirs() }.createNewFile()
+            else -> !marker.exists() || (marker.isFile && marker.delete())
         }
-        true
-    } catch (e: Exception) {
-        false
+    }.getOrDefault(false)
+
+    fun orderFile(dir: File) = File(dir, ".order")
+
+    fun readOrder(dir: File?): List<Int> {
+        val file = dir?.let(::orderFile) ?: return emptyList()
+        if (!file.isFile || file.length() > 1024) return emptyList()
+        return parseOrder(file.readText())
     }
 
-    /** 写/删关闭标记；目录不存在时按需创建。 */
-    fun setDisabled(dir: File, number: Int, disabled: Boolean): Boolean = try {
-        val marker = disabledMarker(dir, number)
-        if (disabled) {
-            marker.parentFile?.mkdirs()
-            marker.writeText("")
-        } else if (marker.isFile) {
-            marker.delete()
-        }
-        true
-    } catch (e: Exception) {
-        false
-    }
+    fun parseOrder(text: String): List<Int> =
+        text.lines().mapNotNull { it.trim().toIntOrNull()?.takeIf { id -> id in 0..99 } }.distinct()
 
-    /**
-     * 合并静态基线：以 [builtinNumbers] 顺序为骨架，[custom] 中命中这些数字的作为覆盖、
-     * 其余作为新增片段，整体按数字升序排列。
-     *
-     * @return 有序的 (数字, 覆盖文件或 null)；null 表示该数字没有自定义文件、用内置默认内容。
-     */
-    fun mergeStatic(
-        builtinNumbers: List<Int>,
-        custom: List<Pair<Int, File>>
-    ): List<Pair<Int, File?>> {
-        val customByNumber = custom.toMap()
-        val numbers = LinkedHashSet<Int>().apply {
-            addAll(builtinNumbers)
-            custom.forEach { if (it.first !in this) add(it.first) }
+    fun ordered(numbers: Set<Int>, project: List<Int>, global: List<Int>): List<Int> =
+        (project + global + numbers.sorted()).distinct().filter { it in numbers }
+
+    fun writeAtomic(target: File, content: String) {
+        val parent = requireNotNull(target.parentFile)
+        parent.mkdirs()
+        val tmp = File.createTempFile(".prompt-", ".tmp", parent)
+        try {
+            tmp.writeText(content)
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            tmp.delete()
         }
-        return numbers.sorted().map { it to customByNumber[it] }
     }
 }

@@ -211,8 +211,9 @@ class CheckpointManager @Inject constructor(
         // 收集 targetCheckpointId 及其之后所有 Checkpoint 的快照，倒序还原
         val checkpointsToRollback = allCheckpoints.subList(targetIndex, allCheckpoints.size).reversed()
         var restoredFileCount = 0
-        val conflicts = mutableListOf<String>()
+        val conflicts = linkedSetOf<String>()
         val undoEntries = mutableListOf<UndoEntry>()
+        val restoredStates = LinkedHashMap<String, PreviewEntry>()
         FileLogger.i(
             TAG,
             "还原开始: session=$sessionId target=$targetCheckpointId 涉及 ${checkpointsToRollback.size} 个检查点"
@@ -221,40 +222,35 @@ class CheckpointManager @Inject constructor(
         for (cp in checkpointsToRollback) {
             val snapshots = checkpointDao.getFileSnapshotsForCheckpoint(cp.id)
             for (snapshot in snapshots) {
-                if (snapshot.changeType == "MODIFY") {
-                    val snapshotFile = File(baseCheckpointDir, snapshot.snapshotRelativePath)
-                    if (!snapshotFile.exists()) continue
-                    val original = snapshotFile.readText()
-                    val current = runCatching { fileAccess.readFile(snapshot.filePath) }.getOrNull()
-
-                    // 冲突：内容既不是 AI 写下的样子、也不是原始内容，说明被检查点之外的操作动过，跳过不覆盖。
-                    // 写入摘要缺失时同样按冲突处理：来历无从判断的文件宁可少还原一个，也不能无声盖掉别人的改动。
-                    val externallyModified = current != null && current != original &&
-                        (snapshot.writtenHash == null || sha256(current) != snapshot.writtenHash)
-                    if (externallyModified) {
-                        conflicts.add(snapshot.filePath)
-                        val reason = if (snapshot.writtenHash == null) "写入摘要缺失" else "内容与 AI 写入不符"
-                        FileLogger.w(TAG, "跳过被外部改动的文件（$reason）: ${snapshot.filePath}")
-                        continue
-                    }
-
-                    undoEntries.add(UndoEntry(snapshot.filePath, current, existed = current != null))
-                    fileAccess.writeFile(snapshot.filePath, original, overwrite = true)
-                    restoredFileCount++
-                } else if (snapshot.changeType == "CREATE") {
-                    // 若是原先新建的文件，回滚时安全删除
-                    if (fileAccess.exists(snapshot.filePath)) {
-                        val current = runCatching { fileAccess.readFile(snapshot.filePath) }.getOrNull()
-                        undoEntries.add(UndoEntry(snapshot.filePath, current, existed = true))
-                        fileAccess.delete(snapshot.filePath)
-                        restoredFileCount++
-                    }
+                val path = snapshot.filePath
+                if (path in conflicts) continue
+                val existing = restoredStates[path]
+                val entry = existing ?: PreviewEntry(path)
+                val before = if (existing == null) {
+                    applyPreviewSnapshot(entry, snapshot)
+                    entry.diskContent
+                } else {
+                    entry.virtualContent
                 }
+                if (existing != null) applyPreviewSnapshot(entry, snapshot)
+                entry.lastCheckpointId = snapshot.checkpointId
+                if (entry.lastOutcomeConflict) {
+                    conflicts.add(path)
+                    FileLogger.w(TAG, "跳过内容无法确认的文件: $path")
+                    continue
+                }
+                if (!entry.restored) continue
+                restoredStates[path] = entry
+                val original = entry.virtualContent
+                undoEntries.add(UndoEntry(path, before, existed = before != null))
+                if (original == null) fileAccess.delete(path)
+                else fileAccess.writeFile(path, original, overwrite = true)
+                restoredFileCount++
             }
         }
         saveUndo(sessionId, KIND_RESTORE, undoEntries)
         FileLogger.i(TAG, "还原结束: session=$sessionId 共处理 $restoredFileCount 个文件，冲突 ${conflicts.size} 个")
-        RestoreResult(restoredFileCount, conflicts)
+        RestoreResult(restoredFileCount, conflicts.toList())
     }
 
     /**
@@ -322,7 +318,7 @@ class CheckpointManager @Inject constructor(
             restoreCount++
             val before = entry.diskContent ?: ""
             val after = entry.virtualContent ?: ""
-            if (before == after) {
+            if (entry.diskContent == entry.virtualContent) {
                 unchanged.add(
                     RewindFileDiff(
                         entry.filePath,
@@ -372,11 +368,19 @@ class CheckpointManager @Inject constructor(
      * 冲突判定条件逐字对齐 [restoreCodeToCheckpoint]，不另造规则；快照文件丢失时与还原一样直接跳过。
      */
     private fun applyPreviewSnapshot(entry: PreviewEntry, snapshot: CheckpointFileSnapshotEntity) {
-        // 首次触碰才读磁盘，之后拿模拟出来的内容继续比——等价于还原时「边写边比」。
+        if (entry.lastOutcomeConflict) return
+        entry.changeType = snapshot.changeType
+        // 只有确认不存在才是空现场；读取失败绝不能当作可以覆盖或删除。
+
         val current = if (entry.virtualLoaded) {
             entry.virtualContent
         } else {
-            val text = runCatching { fileAccess.readFile(snapshot.filePath) }.getOrNull()
+            val text = runCatching {
+                if (fileAccess.exists(snapshot.filePath)) fileAccess.readFile(snapshot.filePath) else null
+            }.getOrElse {
+                entry.lastOutcomeConflict = true
+                return
+            }
             entry.diskContent = text
             entry.virtualContent = text
             entry.virtualLoaded = true
@@ -403,6 +407,10 @@ class CheckpointManager @Inject constructor(
             "CREATE" -> {
                 entry.changeType = "CREATE"
                 if (current != null) {
+                    if (snapshot.writtenHash == null || sha256(current) != snapshot.writtenHash) {
+                        entry.lastOutcomeConflict = true
+                        return
+                    }
                     entry.virtualContent = null
                     entry.restored = true
                     entry.lastOutcomeConflict = false
@@ -427,6 +435,7 @@ class CheckpointManager @Inject constructor(
 
         /** 最后一笔是冲突跳过——还原里冲突的 continue 会让文件停在这一刻，net 效果由它决定。 */
         var lastOutcomeConflict = false
+        var lastCheckpointId: String? = null
     }
 
     /** 列出现场时间线，新的在前；界面据此让用户挑一个时间节点撤销。 */

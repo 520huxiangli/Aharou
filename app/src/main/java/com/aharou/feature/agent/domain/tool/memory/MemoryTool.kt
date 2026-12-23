@@ -17,6 +17,7 @@ import com.aharou.feature.agent.domain.memory.MemorySyncOutcome
 import com.aharou.feature.agent.domain.memory.MemorySyncSettings
 import com.aharou.feature.agent.domain.memory.MemoryType
 import com.aharou.feature.agent.domain.memory.MemoryWriteResult
+import com.aharou.feature.agent.domain.memory.usageScopeKey
 import com.aharou.feature.agent.domain.model.AgentContext
 import com.aharou.feature.agent.domain.prompt.SessionMemoryMode
 import com.aharou.feature.agent.domain.prompt.SessionMemoryPolicy
@@ -29,6 +30,7 @@ import com.aharou.feature.agent.domain.tool.ToolPermissionPolicy
 import com.aharou.feature.agent.domain.tool.ToolResult
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -81,12 +83,14 @@ class MemoryTool @Inject constructor(
         const val VERSION_CONFLICT_CODE = "MEMORY_VERSION_CONFLICT"
     }
 
+    private fun JsonElement?.stringOrNull(): String? = (this as? JsonPrimitive)?.takeUnless { it is JsonNull }?.contentOrNull
+
     override val name = "memory"
     override val permissionPolicy = ToolPermissionPolicy.AUTO_APPROVE
     override val capabilities = setOf(ToolCapability.READ_AGENT_CONFIG, ToolCapability.MODIFY_AGENT_CONFIG)
 
     override fun effectiveCapabilities(args: Map<String, JsonElement>): Set<ToolCapability> {
-        return when (args["action"]?.jsonPrimitive?.contentOrNull) {
+        return when (args["action"].stringOrNull()) {
             "read", "list", "search", "stats", "recall_test" -> setOf(ToolCapability.READ_AGENT_CONFIG)
             else -> capabilities
         }
@@ -203,11 +207,11 @@ class MemoryTool @Inject constructor(
         args: Map<String, JsonElement>,
         context: AgentContext
     ): ToolResult {
-        val action = args["action"]?.jsonPrimitive?.contentOrNull?.trim()
+        val action = args["action"].stringOrNull()?.trim()
             ?: return ToolResult.Error("缺少必需参数: action", "MISSING_ACTION")
         
-        val memoryName = args["name"]?.jsonPrimitive?.contentOrNull?.trim()
-        val scopeStr = args["scope"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
+        val memoryName = args["name"].stringOrNull()?.trim()
+        val scopeStr = args["scope"].stringOrNull()?.trim()?.lowercase()
         if (scopeStr != null && scopeStr !in setOf("global", "project")) {
             return ToolResult.Error("scope 仅支持 global 或 project", "INVALID_SCOPE")
         }
@@ -395,13 +399,13 @@ class MemoryTool @Inject constructor(
         val memories = memoryRepository.listMemories(projectRoot, scope)
         if (memories.isEmpty()) return ToolResult.Success(JsonPrimitive("当前没有任何记忆。"))
         val staleCutoff = System.currentTimeMillis() - STALE_DAYS * 24L * 60L * 60L * 1_000L
-        val neverUsed = memories.filter { memoryUsageStore.useCount(it.scope.name, it.name) == 0 }
+        val neverUsed = memories.filter { memoryUsageStore.lastUsedAt(it.usageScopeKey(), it.name) == 0L }
         val stale = memories.filter {
-            val last = memoryUsageStore.lastUsedAt(it.scope.name, it.name)
+            val last = memoryUsageStore.lastUsedAt(it.usageScopeKey(), it.name)
             last == 0L || last < staleCutoff
         }
         val text = buildString {
-            append("记忆使用统计：共 ${memories.size} 条，从未被 read 的 ${neverUsed.size} 条，$STALE_DAYS 天未读的 ${stale.size} 条。")
+            append("记忆使用统计：共 ${memories.size} 条，从未使用的 ${neverUsed.size} 条，$STALE_DAYS 天未使用的 ${stale.size} 条。")
             if (memories.size > MEMORY_COUNT_SOFT_LIMIT) {
                 append("\n提示：记忆已 ${memories.size} 条（软阀值 $MEMORY_COUNT_SOFT_LIMIT），而每轮清单上限只有 ${memoryRepository.injectedMemoryLimit()} 条")
                 append("——大部分条目只占存储、不进上下文。建议把一次性内容写成 event（完全不进提示词），定期清理过期条目。")
@@ -561,11 +565,13 @@ class MemoryTool @Inject constructor(
         return ToolResult.Success(JsonPrimitive("召回测试「$query」（展示前 ${items.size} 条，只读未计数）：\n$lines"))
     }
 
-    private fun handleRead(name: String?, scope: MemoryScope?, projectRoot: String?, recordUsage: Boolean): ToolResult {
+    private fun handleRead(name: String?, scope: MemoryScope?, projectRoot: String?, allowWrites: Boolean): ToolResult {
         if (name.isNullOrEmpty()) return ToolResult.Error("read 操作需要 name 参数", "MISSING_NAME")
-        val memory = memoryRepository.findMemory(name, projectRoot, scope)
+        val snapshot = memoryRepository.findMemory(name, projectRoot, scope)
             ?: return ToolResult.Error("未找到记忆「$name」", "MEMORY_NOT_FOUND")
-        if (recordUsage) memoryRepository.recordUsage(memory.name, memory.scope, projectRoot)
+        memoryRepository.recordUsage(snapshot, persist = allowWrites)
+        if (allowWrites) memoryRepository.recordDemotedRead(snapshot, projectRoot)
+        val memory = if (allowWrites) memoryRepository.promoteIfDemoted(snapshot, projectRoot) else snapshot
         val notice = if (memory.pending) "待确认：此条记忆存在冲突，未经用户确认不得作为已确认约定或自动裁决。\n\n" else ""
         return ToolResult.Success(JsonPrimitive(notice + versionHeader(memory.version) + memory.content))
     }

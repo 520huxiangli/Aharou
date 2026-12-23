@@ -1,0 +1,14 @@
+<resources>
+    <string name="about_restart_onboarding">重新运行新手引导</string>
+    <string name="settings_category_data_diagnostics">数据与诊断</string>
+    <string name="remote_ask_ai_disabled">本机当前已关闭「远端向 AI 提问」。可以改用 send_message 把话投给本机用户，或请他在跨设备协作设置中打开这项授权。</string>
+    <string name="knowledge_workspace_title">工作区知识库</string>
+    <string name="knowledge_publish_missing">当前工作区里没有 knowledge 目录。</string>
+    <string name="knowledge_publish_clone_failed">拉取社区仓库失败：%1$s</string>
+    <string name="knowledge_publish_unpack_failed">解压知识库失败：%1$s</string>
+    <string name="knowledge_publish_push_failed">推送知识库失败：%1$s</string>
+    <string name="knowledge_publish_denied">没有社区仓库的写权限，请先在设置的「凭据与署名」中配置 cnb.cool 账号。</string>
+    <string name="knowledge_publish_auth_failed">Git 凭据缺失或失效，请在设置的「凭据与署名」中检查账号。</string>
+    <string name="knowledge_publish_failed">知识库上传失败</string>
+    <string name="knowledge_publish_success">已上传 %1$s</string>
+</resources>

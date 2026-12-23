@@ -33,7 +33,7 @@ object MemoryParser {
         val (frontmatter, body) = Frontmatter.splitAndParse(text, TAG, "解析 YAML 失败")
 
         val name = frontmatter["name"]?.toString()?.takeIf { it.isNotBlank() } ?: file.nameWithoutExtension
-        val description = (frontmatter["description"]?.toString() ?: "").take(MAX_DESC_CHARS)
+        val description = boundedDescription(frontmatter["description"]?.toString().orEmpty())
         val content = body.trim()
 
         // 分类与关键词都允许缺省：老条目没有这两个字段，靠启发式与自动抽取补齐，
@@ -56,6 +56,17 @@ object MemoryParser {
             // 版本只跟内容走：同一份全文算出的版本恒定，与路径、mtime 无关。
             version = MemoryFileStorage.versionOf(text)
         )
+    }
+
+    private fun boundedDescription(raw: String): String {
+        // 同步冲突说明可能追加在降级标记后；两者都要保留，裁决后才能恢复常驻。
+        val conflict = MemoryConflictSide.trailingMarker.find(raw)?.value?.trim().orEmpty()
+        var base = if (conflict.isEmpty()) raw else raw.trimEnd().removeSuffix(conflict).trimEnd()
+        val demoted = base.endsWith(DEMOTED_DESCRIPTION_LABEL)
+        while (base.endsWith(DEMOTED_DESCRIPTION_LABEL)) base = base.removeSuffix(DEMOTED_DESCRIPTION_LABEL)
+        val suffix = (if (demoted) DEMOTED_DESCRIPTION_LABEL else "") +
+            (if (conflict.isEmpty() || (base.isEmpty() && !demoted)) conflict else " $conflict")
+        return base.take(MAX_DESC_CHARS - suffix.length) + suffix
     }
 
     fun format(

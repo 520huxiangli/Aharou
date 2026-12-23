@@ -7,6 +7,8 @@ import com.aharou.feature.workspace.domain.WorkspacePathMapper
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -51,7 +53,8 @@ data class ServerSpec(
     val releaseRepo: String? = null,
     val releaseVersion: String? = null,
     val releaseAssetFor: ((arch: String) -> String)? = null,
-    val releaseEntryRelPath: String? = null
+    val releaseEntryRelPath: String? = null,
+    val releaseSha256: Map<String, String> = emptyMap()
 )
 
 /**
@@ -71,7 +74,14 @@ enum class LanguageExtension(val spec: ServerSpec) {
             releaseRepo = "LuaLS/lua-language-server",
             releaseVersion = "3.19.1",
             releaseAssetFor = { arch -> "lua-language-server-3.19.1-$arch.tar.gz" },
-            releaseEntryRelPath = "bin/lua-language-server"
+            releaseEntryRelPath = "bin/lua-language-server",
+            // 发布资产名与摘要必须成对更新：https://api.github.com/repos/LuaLS/lua-language-server/releases/tags/3.19.1
+            releaseSha256 = mapOf(
+                "lua-language-server-3.19.1-linux-arm64.tar.gz" to
+                    "abd2572e8fc929dc838a81ffb8473c5bce0bf39bfe8edb4b120b3b623176ce83",
+                "lua-language-server-3.19.1-linux-x64.tar.gz" to
+                    "e9235d2d72ef55bc41cf8c99cda2ed64777682024b4bb81f5dea425060c5cbb8"
+            )
         )
     ),
     PYTHON(
@@ -215,6 +225,9 @@ class LanguageServerInstaller @Inject constructor(
         private val VERSION_REGEX = Regex("""\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.\-]+)?""")
     }
 
+    private val installLocks = LanguageExtension.entries.associateWith { Mutex() }
+    private val statusLock = Mutex()
+
     /** 语言服务器的最小运行时前置：npm 或 pip3。 */
     private enum class RuntimeKind { NPM, PIP }
 
@@ -232,7 +245,7 @@ class LanguageServerInstaller @Inject constructor(
         // LSP 启动逻辑、又因包内缺 changelog.md 而打成 `<Unknown>`（2026-10-05 实测），不能当依据。
         // 「装没装」仍以 command -v 为准（上面已判）。
         val status = ExtensionStatus.Installed(detectVersion(extension) ?: UNKNOWN_VERSION)
-        persist(extension, status)
+        statusLock.withLock { persist(extension, status) }
         status
     }
 
@@ -240,8 +253,12 @@ class LanguageServerInstaller @Inject constructor(
      * 安装：按 [ServerSpec.installKind] 选路线；成功后再探活一次，回读真实版本并落盘。
      * 容器未就绪或方式暂未实现时返回失败 + [ExtensionStatus.Unavailable]。
      */
-    suspend fun install(extension: LanguageExtension): InstallResult = withContext(Dispatchers.IO) {
-        val result = installCommand(extension) ?: return@withContext InstallResult(
+    suspend fun install(extension: LanguageExtension): InstallResult = installLocks.getValue(extension).withLock {
+        withContext(Dispatchers.IO) { installLocked(extension) }
+    }
+
+    private suspend fun installLocked(extension: LanguageExtension): InstallResult {
+        val result = installCommand(extension) ?: return InstallResult(
             success = false,
             exitCode = null,
             output = "",
@@ -251,7 +268,7 @@ class LanguageServerInstaller @Inject constructor(
         val output = tail(result.output)
         if (result.exitCode != 0) {
             FileLogger.w(TAG, "安装 ${extension.displayName} 失败，exit=${result.exitCode}")
-            return@withContext InstallResult(
+            return InstallResult(
                 success = false,
                 exitCode = result.exitCode,
                 output = output,
@@ -260,14 +277,14 @@ class LanguageServerInstaller @Inject constructor(
         }
 
         // 安装成功后再探活，拿到真实版本并写入状态文件
-        InstallResult(success = true, exitCode = 0, output = output, status = probe(extension))
+        return InstallResult(success = true, exitCode = 0, output = output, status = probe(extension))
     }
 
     /**
      * 读已装状态（来自状态文件）。无记录返回 null；容器未就绪也能读到缓存。
      */
     suspend fun cachedStatus(extension: LanguageExtension): ExtensionStatus? = withContext(Dispatchers.IO) {
-        val node = readStatusRoot()[extension.id]?.let { runCatching { it.jsonObject }.getOrNull() }
+        val node = statusLock.withLock { readStatusRoot()[extension.id] }?.let { runCatching { it.jsonObject }.getOrNull() }
             ?: return@withContext null
 
         when (node["installed"]?.jsonPrimitive?.booleanOrNull) {
@@ -460,18 +477,23 @@ class LanguageServerInstaller @Inject constructor(
         )
         listOf("linux-arm64", "linux-x64", "linux-armhf").forEach { arch ->
             val asset = spec.releaseAssetFor?.invoke(arch) ?: "$pkg-$version-$arch.tar.gz"
-            lines.add("  $arch) asset=\"$asset\" ;;")
+            val digest = spec.releaseSha256[asset]?.takeIf { it.matches(Regex("[0-9a-fA-F]{64}")) }.orEmpty()
+            lines.add("  $arch) asset=\"$asset\"; digest='$digest' ;;")
         }
         lines += listOf(
             "esac",
             "origin=\"https://github.com/$repo/releases/download/$version/\$asset\"",
-            "curl -fsSL -o /tmp/aharou-lsp.tgz \"$RELEASE_MIRROR\$origin\" || curl -fsSL -o /tmp/aharou-lsp.tgz \"\$origin\"",
+            "archive=\$(mktemp /tmp/aharou-lsp.XXXXXXXX)",
+            "trap 'rm -f \"\$archive\"' EXIT",
+            "curl -fsSL -o \"\$archive\" \"$RELEASE_MIRROR\$origin\" || curl -fsSL -o \"\$archive\" \"\$origin\"",
+            "if [ -n \"\$digest\" ] && command -v sha256sum >/dev/null; then",
+            "  printf '%s  %s\\n' \"\$digest\" \"\$archive\" | sha256sum -c - || echo 'LSP SHA-256 verification failed' >&2",
+            "else echo 'LSP SHA-256 metadata or verifier unavailable' >&2; fi",
             "mkdir -p ~/.aharou/lsp/$pkg",
-            "tar -xzf /tmp/aharou-lsp.tgz -C ~/.aharou/lsp/$pkg",
+            "tar -xzf \"\$archive\" -C ~/.aharou/lsp/$pkg",
             "mkdir -p ~/.aharou/bin",
             "printf '#!/bin/sh\\nexec ~/.aharou/lsp/$pkg/$entry \"\$@\"\\n' > ~/.aharou/bin/$pkg",
             "chmod +x ~/.aharou/bin/$pkg",
-            "rm -f /tmp/aharou-lsp.tgz",
             "echo \"已安装 $pkg $version（\$asset_arch）\""
         )
         return lines.joinToString("\n")

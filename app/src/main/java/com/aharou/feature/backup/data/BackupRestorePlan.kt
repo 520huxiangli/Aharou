@@ -71,12 +71,12 @@ internal class BackupRestorePlan private constructor(
                     when (name) {
                         "metadata.json" -> {
                             require(metadata == null) { "Duplicate backup metadata" }
-                            metadata = json.decodeFromString(BackupMetadata.serializer(), tar.readBytes().toString(Charsets.UTF_8))
+                            metadata = json.readMetadata(tar, entry.size, BackupMetadata.serializer())
                             modern = true
                         }
                         "snapshot.json" -> {
                             require(metadata == null) { "Duplicate backup metadata" }
-                            metadata = json.decodeFromString(BackupSnapshot.serializer(), tar.readBytes().toString(Charsets.UTF_8)).toMetadata()
+                            metadata = json.readMetadata(tar, entry.size, BackupSnapshot.serializer()).toMetadata()
                             legacy = true
                         }
                         "chatSessions.jsonl" -> {

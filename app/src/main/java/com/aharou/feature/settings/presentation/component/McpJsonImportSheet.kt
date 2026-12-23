@@ -56,7 +56,7 @@ fun McpJsonImportSheet(
     val preview = remember(text) { viewModel.preview() }
 
     LaunchedEffect(outcome) {
-        if (outcome is McpImportOutcome.Imported) onImported()
+        if (outcome is McpImportOutcome.Imported || (outcome as? McpImportOutcome.Failed)?.imported?.isNotEmpty() == true) onImported()
     }
 
     AdaptiveModalBottomSheet(
@@ -101,8 +101,13 @@ fun McpJsonImportSheet(
                         ImportNote(stringResource(R.string.mcp_import_json_skipped, result.skipped.size), isError = true)
                     }
                 }
-                is McpImportOutcome.Failed ->
-                    ImportNote(stringResource(mcpImportErrorRes(result.reason)), isError = true)
+                is McpImportOutcome.Failed -> {
+                    if (result.imported.isNotEmpty()) {
+                        ImportNote(stringResource(R.string.mcp_import_json_success, result.imported.size))
+                    }
+                    val error = stringResource(mcpImportErrorRes(result.reason))
+                    ImportNote(result.failedName?.let { "$error: $it" } ?: error, isError = true)
+                }
                 null -> preview?.let { note ->
                     note.error?.let { ImportNote(stringResource(mcpImportErrorRes(it)), isError = true) }
                         ?: if (note.valid.isNotEmpty()) {
@@ -142,4 +147,5 @@ private fun mcpImportErrorRes(reason: McpImportError): Int = when (reason) {
     McpImportError.MISSING_SERVERS -> R.string.mcp_import_json_error_missing_servers
     McpImportError.EMPTY_SERVERS -> R.string.mcp_import_json_error_empty_servers
     McpImportError.INVALID_ENTRIES -> R.string.mcp_import_json_error_invalid_entries
+    McpImportError.WRITE_FAILED -> R.string.editor_save_failed
 }

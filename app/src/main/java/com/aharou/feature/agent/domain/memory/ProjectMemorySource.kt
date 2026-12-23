@@ -42,9 +42,7 @@ class ProjectMemorySource(
 
     override fun loadContent(name: String): String? {
         if (projectRoot.isBlank()) return null
-        return listMemories()
-            .firstOrNull { it.name.equals(name, ignoreCase = true) }
-            ?.content
+        return MemorySource.named(listMemories(), name).singleOrNull()?.content
     }
 
     override fun saveMemory(
@@ -84,10 +82,9 @@ class ProjectMemorySource(
 
     override fun deleteMemory(name: String): Boolean = synchronized(MemoryFileStorage.lock) {
         val dir = root ?: return@synchronized false
-        val file = MemorySource.resolveMemoryFile(dir, name)
-        if (!file.isFile || isSoulFile(file)) return@synchronized false
-        // 删除是全链路唯一没有回滚路径的写操作：先留一份归档，误删还能用 memory(action=undo) 拉回。
-        MemorySource.archiveExistingFile(dir, name)
+        val file = MemorySource.writableTarget(dir, name, MemoryScope.PROJECT, requireExisting = true)
+            ?: return@synchronized false
+        if (MemorySource.archiveFile(dir, file, name) == null) return@synchronized false
         file.delete().also { deleted ->
             if (deleted) MemoryFileCache.invalidate(file)
         }

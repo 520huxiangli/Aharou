@@ -29,9 +29,11 @@ class McpImportViewModel @Inject constructor(
 
     private val _outcome = MutableStateFlow<McpImportOutcome?>(null)
     val outcome: StateFlow<McpImportOutcome?> = _outcome.asStateFlow()
+    private var inputRevision = 0L
 
     fun onTextChange(value: String) {
         _text.value = value
+        inputRevision++
         _outcome.value = null
     }
 
@@ -41,10 +43,15 @@ class McpImportViewModel @Inject constructor(
     fun import() {
         val raw = _text.value
         if (raw.isBlank() || _importing.value) return
+        val revision = inputRevision
         viewModelScope.launch {
             _importing.value = true
-            _outcome.value = importer.import(raw)
-            _importing.value = false
+            try {
+                val result = importer.import(raw)
+                if (revision == inputRevision) _outcome.value = result
+            } finally {
+                _importing.value = false
+            }
         }
     }
 }

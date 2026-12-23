@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -71,6 +73,7 @@ internal fun AboutSection(
     onToggleAutoDownload: (Boolean) -> Unit,
     onToggleAutoInstall: (Boolean) -> Unit,
     onCheckUpdate: () -> Unit,
+    onRestartOnboarding: () -> Unit,
     latestVersionCheck: VersionCheckSnapshot = VersionCheckSnapshot()
 ) {
     val context = LocalContext.current
@@ -145,36 +148,24 @@ internal fun AboutSection(
                 icon = FeatherIcons.RefreshCw,
                 title = stringResource(R.string.about_auto_check_update),
                 subtitle = stringResource(R.string.about_auto_check_update_desc),
-                trailing = {
-                    AppSwitch(
-                        checked = updateCheckEnabled,
-                        onCheckedChange = onToggleUpdateCheck
-                    )
-                }
+                modifier = Modifier.toggleable(updateCheckEnabled, role = Role.Switch, onValueChange = onToggleUpdateCheck),
+                trailing = { AppSwitch(checked = updateCheckEnabled, onCheckedChange = null) }
             )
             SettingsDivider()
             // 自动下载更新包：检测到新版本就提前下好（国内源）
             SettingsRow(
                 title = stringResource(R.string.about_auto_download_update),
                 subtitle = stringResource(R.string.about_auto_download_update_desc),
-                trailing = {
-                    AppSwitch(
-                        checked = autoDownloadEnabled,
-                        onCheckedChange = onToggleAutoDownload
-                    )
-                }
+                modifier = Modifier.toggleable(autoDownloadEnabled, role = Role.Switch, onValueChange = onToggleAutoDownload),
+                trailing = { AppSwitch(checked = autoDownloadEnabled, onCheckedChange = null) }
             )
             SettingsDivider()
             // 下载后自动静默安装（需 Shizuku）
             SettingsRow(
                 title = stringResource(R.string.about_auto_install_update),
                 subtitle = stringResource(R.string.about_auto_install_update_desc),
-                trailing = {
-                    AppSwitch(
-                        checked = autoInstallEnabled,
-                        onCheckedChange = onToggleAutoInstall
-                    )
-                }
+                modifier = Modifier.toggleable(autoInstallEnabled, role = Role.Switch, onValueChange = onToggleAutoInstall),
+                trailing = { AppSwitch(checked = autoInstallEnabled, onCheckedChange = null) }
             )
             SettingsDivider()
             // 更新通道
@@ -195,6 +186,12 @@ internal fun AboutSection(
                         color = MaterialTheme.semanticColors.subtleText
                     )
                 }
+            )
+            SettingsDivider()
+            SettingsRow(
+                icon = FeatherIcons.Book,
+                title = stringResource(R.string.about_restart_onboarding),
+                onClick = onRestartOnboarding
             )
             SettingsDivider()
             // GitHub 仓库

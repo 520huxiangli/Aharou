@@ -42,14 +42,17 @@ internal class HttpHead(
 
 /** 读到空行为止；调用后输入流停在正文起点。 */
 internal fun readHttpHead(input: InputStream): HttpHead? {
-    val requestLine = readLine(input) ?: return null
+    val reader = HeadReader(input)
+    val requestLine = reader.line() ?: return null
     if (requestLine.isBlank()) return null
     val parts = requestLine.split(" ")
     if (parts.size < 3) return null
     val headers = LinkedHashMap<String, String>()
+    var count = 0
     while (true) {
-        val line = readLine(input) ?: break
+        val line = reader.line() ?: return null
         if (line.isEmpty()) break
+        if (++count > 256) return null
         val idx = line.indexOf(':')
         if (idx <= 0) continue
         headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
@@ -85,41 +88,33 @@ internal fun readHttpBodyBytes(input: InputStream, head: HttpHead, maxBodyBytes:
  * 字符串正文固定带 Content-Length。
  */
 internal fun readHttpRequest(input: InputStream, maxBodyBytes: Int): HttpRequest? {
-    val requestLine = readLine(input) ?: return null
-    if (requestLine.isBlank()) return null
-    val parts = requestLine.split(" ")
-    if (parts.size < 3) return null
-    val headers = LinkedHashMap<String, String>()
-    while (true) {
-        val line = readLine(input) ?: break
-        if (line.isEmpty()) break
-        val idx = line.indexOf(':')
-        if (idx <= 0) continue
-        headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
-    }
-    val length = headers["content-length"]?.toIntOrNull() ?: 0
-    if (length > maxBodyBytes) throw HttpBodyTooLarge()
-    val body = if (length > 0) {
-        val buf = ByteArray(length)
-        readFully(input, buf)
-        String(buf, StandardCharsets.UTF_8)
-    } else {
-        ""
-    }
-    return HttpRequest(parts[0], parts[1], headers, body)
+    val head = readHttpHead(input) ?: return null
+    return HttpRequest(head.method, head.target, head.headers, readHttpBody(input, head, maxBodyBytes))
 }
 
 /** 读一行（到 `\n`），去掉行尾 `\r`；按字节读，绝不越过正文。 */
-private fun readLine(input: InputStream): String? {
-    val sb = StringBuilder()
-    var any = false
-    while (true) {
-        val b = input.read()
-        if (b == -1) return if (any) sb.toString().trimEnd('\r') else null
-        any = true
-        if (b == '\n'.code) return sb.toString().trimEnd('\r')
-        sb.append(b.toChar())
+private class HeadReader(private val input: InputStream) {
+    private var remaining = 64 * 1024
+
+    fun line(): String? {
+        val sb = StringBuilder()
+        while (remaining-- > 0) {
+            val b = input.read()
+            if (b < 0) return null
+            if (b == '\n'.code) return sb.toString().trimEnd('\r')
+            if (sb.length >= 16 * 1024) return null
+            sb.append(b.toChar())
+        }
+        return null
     }
+}
+
+internal fun downloadDisposition(name: String): String {
+    val clean = name.map { if (it.isISOControl() || it == '/' || it == '\\') '_' else it }
+        .joinToString("").ifBlank { "download" }
+    val fallback = clean.replace(Regex("[^A-Za-z0-9._ +()-]"), "_")
+    val encoded = java.net.URLEncoder.encode(clean, "UTF-8").replace("+", "%20").replace("*", "%2A")
+    return "attachment; filename=\"$fallback\"; filename*=UTF-8''$encoded"
 }
 
 private fun readFully(input: InputStream, buf: ByteArray) {

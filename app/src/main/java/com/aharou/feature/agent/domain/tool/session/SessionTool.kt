@@ -121,7 +121,13 @@ class SessionTool @Inject constructor(
         ),
     )
 
+    override fun argumentError(args: Map<String, JsonElement>): String? {
+        val action = args["action"] ?: return null
+        return if (action is JsonPrimitive && action.isString) null else "sessions: action must be a string"
+    }
+
     override suspend fun executeWithContext(args: Map<String, JsonElement>, context: AgentContext): ToolResult {
+        argumentError(args)?.let { return ToolResult.Error(it, "INVALID_ARGS") }
         val workspace = resolveWorkspace(context)
             ?: return ToolResult.Error("拿不到当前会话的工作区，无法浏览会话", "NO_WORKSPACE")
         val action = (args["action"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase() ?: "list"

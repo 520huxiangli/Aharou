@@ -72,7 +72,7 @@ class VdTool @Inject constructor(
         const val MAX_OBSERVE_NODES = 80
 
         /** 有「手指下是什么」这回事、需要 label 的动作：语义风控只看这几个。 */
-        val LABEL_ACTIONS = setOf("tap", "type")
+        val LABEL_ACTIONS = setOf("tap", "tap_target", "type")
     }
 
     /** 同一位置反复点的守卫；按位置分桶，换屏时清空（同一坐标在新界面上是另一个元素）。 */
@@ -190,23 +190,16 @@ class VdTool @Inject constructor(
         ),
     )
 
-    /**
-     * 命中敏感词的 tap/type 借用 NON_REMEMBERABLE_CAPABILITIES 里的能力位，让策略引擎把本次调用
-     * 判成「必问、不可记忆」——[com.aharou.feature.agent.domain.tool.AgentTool.effectiveCapabilities]
-     * 是工具侧唯一能影响引擎裁决的既有机制。
-     */
-    override fun effectiveCapabilities(args: Map<String, JsonElement>): Set<ToolCapability> =
-        if (assessArgs(args)?.isSensitive == true) capabilities + ToolCapability.MODIFY_AGENT_CONFIG
-        else capabilities
+    override fun isCallSensitive(args: Map<String, JsonElement>): Boolean = assessArgs(args)?.isSensitive == true
 
     /** 仅对带 label 的动作做语义评估；其余动作没有「手指下是什么」这回事，返回 null。 */
     private fun assessArgs(args: Map<String, JsonElement>): ScreenActionSemantics.Assessment? {
         val action = args["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase() ?: return null
         if (action !in LABEL_ACTIONS) return null
-        // 按文字点时 target 就是手指下的东西，没给 label 就拿它做敏感词判断。
-        val label = args["label"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-            ?: args["target"]?.jsonPrimitive?.contentOrNull
-        return ScreenActionSemantics.assess(label)
+        val label = ScreenActionSemantics.assess(args["label"]?.jsonPrimitive?.contentOrNull)
+        if (label.isSensitive || action == "type") return label
+        val target = args["target"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        return if (target == null) label else ScreenActionSemantics.assess(target)
     }
 
     override fun buildPermissionRequest(
@@ -239,8 +232,6 @@ class VdTool @Inject constructor(
                 assessment?.warning?.let { append("\n\n").append(it) }
             },
             argsPreview = argsPreview,
-            // 意图声明：真正的「不可记忆」由 effectiveCapabilities 触发的引擎裁决兜住，
-            // 引擎会用自身的 rememberDisabledReason 覆盖这一条（见 PermissionGate）。
             rememberDisabledReason = assessment?.warning?.takeIf { sensitive },
         )
     }

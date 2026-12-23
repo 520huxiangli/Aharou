@@ -8,6 +8,7 @@ import com.aharou.feature.agent.domain.memory.MemoryType
 import com.aharou.feature.agent.domain.memory.isCoreArchiveName
 import com.aharou.feature.agent.domain.memory.isLocalSideConflict
 import com.aharou.feature.agent.domain.memory.isProtectedIdentityName
+import com.aharou.feature.agent.domain.memory.usageScopeKey
 
 internal object MemoryPromptRenderer {
     const val MAX_INDEX_CHARS = 8_000
@@ -64,7 +65,9 @@ internal object MemoryPromptRenderer {
 
     fun render(memories: List<Memory>): String = renderWithNames(memories).content
 
-    internal data class Rendered(val content: String, val names: List<String>)
+    internal data class Rendered(
+        val content: String, val names: List<String>, val inlineKeys: List<Pair<String, String>>
+    )
 
     internal fun renderWithNames(memories: List<Memory>): Rendered {
         // 超长条目的名字集合：只用来给索引行加「正文较长未内联」提示。
@@ -81,7 +84,8 @@ internal object MemoryPromptRenderer {
             if (inlineText.isEmpty()) "" else "$INLINE_HEADER\n\n$inlineText",
             renderIndex(rest, longBodies, included)
         ).filter { it.isNotEmpty() }.joinToString("\n\n")
-        return Rendered(content, included.map { "${it.scope.name.lowercase()}:${SecretMasker.mask(TextSanitizer.sanitize(it.name))}" })
+        val names = included.map { "${it.scope.name.lowercase()}:${SecretMasker.mask(TextSanitizer.sanitize(it.name))}" }
+        return Rendered(content, names, plan.inlined.map { it.usageScopeKey() to it.name })
     }
 
     /**
@@ -188,13 +192,6 @@ internal object MemoryPromptRenderer {
     fun withScaleNotice(rendered: String, injected: Int, totalInScope: Int): String {
         if (rendered.isEmpty()) return rendered
         return "$rendered\n\n${SCALE_NOTICE.format(totalInScope, injected)}"
-    }
-
-    fun expandOnce(text: String, variable: String, content: String?): String {
-        val first = text.indexOf(variable)
-        if (first < 0) return text
-        return text.substring(0, first) + content.orEmpty() +
-            text.substring(first + variable.length).replace(variable, "")
     }
 
     /**

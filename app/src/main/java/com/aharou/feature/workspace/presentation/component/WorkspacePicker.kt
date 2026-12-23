@@ -29,6 +29,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -168,8 +170,22 @@ private fun WorkspaceConfirmDialogs(
     onPendingRenameChange: (Workspace?) -> Unit,
     onRename: (Workspace, String) -> Unit,
     deleteExternalWorkspaceSessions: Boolean,
-    onStopCurrentSessions: () -> Unit
+    onStopCurrentSessions: suspend () -> Unit
 ) {
+    val scope = rememberCoroutineScope()
+    var changing by remember { mutableStateOf(false) }
+    fun changeWorkspace(ws: Workspace, action: () -> Unit) {
+        if (changing) return
+        changing = true
+        scope.launch {
+            try {
+                if (ws.name == current?.name) onStopCurrentSessions()
+                action()
+            } finally {
+                changing = false
+            }
+        }
+    }
     if (showCreate) {
         CreateWorkspaceDialog(
             title = createTitle,
@@ -184,7 +200,7 @@ private fun WorkspaceConfirmDialogs(
 
     pendingDelete?.let { ws ->
         AlertDialog(
-            onDismissRequest = { onPendingDeleteChange(null) },
+            onDismissRequest = { if (!changing) onPendingDeleteChange(null) },
             title = { Text(stringResource(R.string.workspace_delete)) },
             text = {
                 Text(
@@ -200,14 +216,15 @@ private fun WorkspaceConfirmDialogs(
                 )
             },
             confirmButton = {
-                TextButton(onClick = {
-                    if (ws.name == current?.name) onStopCurrentSessions()
-                    onDelete(ws)
-                    onPendingDeleteChange(null)
+                TextButton(enabled = !changing, onClick = {
+                    changeWorkspace(ws) {
+                        onDelete(ws)
+                        onPendingDeleteChange(null)
+                    }
                 }) { Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
-                TextButton(onClick = { onPendingDeleteChange(null) }) { Text(stringResource(R.string.common_cancel)) }
+                TextButton(enabled = !changing, onClick = { onPendingDeleteChange(null) }) { Text(stringResource(R.string.common_cancel)) }
             }
         )
     }
@@ -217,13 +234,12 @@ private fun WorkspaceConfirmDialogs(
             workspace = ws,
             existingNames = workspaces.map { it.name },
             onConfirm = { newName ->
-                // 改的正是当前工作区时，先按切换工作区的同一套处理停掉会话与终端，
-                // 否则旧 proot 里还绑着旧路径。
-                if (ws.name == current?.name) onStopCurrentSessions()
-                onRename(ws, newName)
-                onPendingRenameChange(null)
+                changeWorkspace(ws) {
+                    onRename(ws, newName)
+                    onPendingRenameChange(null)
+                }
             },
-            onDismiss = { onPendingRenameChange(null) }
+            onDismiss = { if (!changing) onPendingRenameChange(null) }
         )
     }
 }
@@ -336,7 +352,7 @@ private fun RenameWorkspaceDialog(
 @Composable
 fun WorkspaceDrawerSection(
     viewModel: WorkspaceViewModel,
-    onStopCurrentSessions: () -> Unit = {},
+    onStopCurrentSessions: suspend () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val workspaces by viewModel.workspaces.collectAsStateWithLifecycle()

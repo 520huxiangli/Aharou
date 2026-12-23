@@ -21,6 +21,28 @@ import java.nio.file.attribute.BasicFileAttributes
 import javax.inject.Inject
 import javax.inject.Singleton
 
+// walkBottomUp 会进入目录链接，且对链接改写权限也会影响目标。
+internal fun deleteTree(file: File, writableDirs: Boolean = false) {
+    if (Files.notExists(file.toPath(), LinkOption.NOFOLLOW_LINKS)) return
+    Files.walkFileTree(file.toPath(), object : SimpleFileVisitor<Path>() {
+        override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+            if (writableDirs && !dir.toFile().canWrite()) dir.toFile().setWritable(true)
+            return FileVisitResult.CONTINUE
+        }
+
+        override fun visitFile(entry: Path, attrs: BasicFileAttributes): FileVisitResult {
+            Files.delete(entry)
+            return FileVisitResult.CONTINUE
+        }
+
+        override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
+            if (exc != null) throw exc
+            Files.delete(dir)
+            return FileVisitResult.CONTINUE
+        }
+    })
+}
+
 /**
  * [FileAccessProvider] 的本地实现：包一层 [WorkspacePathMapper]，走 java.io.File 直读。
  *
@@ -44,28 +66,6 @@ class LocalFileAccess @Inject constructor(
 
     /** 条目是否存在——用 NOFOLLOW 判存在，指向已删目标的断链也算存在（要能删掉它）。 */
     private fun entryExists(file: File): Boolean = Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)
-
-    /**
-     * 递归删除 [file]，不跟随链接：链接只删链接本身，不进入它指向的目录。
-     *
-     * 为什么不用 Kotlin 的 `File.deleteRecursively()`：它走 walkBottomUp，对目录链接同样会 listFiles
-     * 下钻，遇到指向上级目录或 `/` 的链接就会把删除扩散到链接目标（工作区、rootfs）。
-     */
-    private fun deleteTree(file: File) {
-        if (!entryExists(file)) return
-        Files.walkFileTree(file.toPath(), object : SimpleFileVisitor<Path>() {
-            override fun visitFile(entry: Path, attrs: BasicFileAttributes): FileVisitResult {
-                Files.delete(entry)
-                return FileVisitResult.CONTINUE
-            }
-
-            override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
-                if (exc != null) throw exc
-                Files.delete(dir)
-                return FileVisitResult.CONTINUE
-            }
-        })
-    }
 
     override fun forWorkspace(workspacePath: String): FileAccessProvider {
         if (workspacePath.isBlank()) return this

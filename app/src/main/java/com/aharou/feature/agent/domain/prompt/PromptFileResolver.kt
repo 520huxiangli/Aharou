@@ -3,6 +3,7 @@ package com.aharou.feature.agent.domain.prompt
 import android.content.Context
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.container.ContainerInstaller
+import com.aharou.feature.workspace.domain.ProjectAharouRoot
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
 import javax.inject.Inject
@@ -22,31 +23,36 @@ import javax.inject.Singleton
 class PromptFileResolver @Inject constructor(
     @param:ApplicationContext private val context: Context,
     private val containerInstaller: ContainerInstaller,
+    private val projectAharouRoot: ProjectAharouRoot,
 ) {
     private val customDir: File
         get() = File(containerInstaller.aharouDir, "prompts.custom")
 
-    private val customFragmentsByNumber: Map<Int, File> by lazy {
-        PromptFragmentResolver.numberedFragments(customDir).toMap()
-    }
+    private fun projectDir(root: String?): File? = root?.takeIf { it.isNotBlank() }
+        ?.let { File(projectAharouRoot.forPath(it), "prompts.custom") }
 
-    fun resolve(name: String): String {
-        // 按需片段在提示词页被关掉时返回空串，注入侧自然不追加（调用方都已处理空内容）。
-        if (isDisabled(name)) return ""
-        return resolveRaw(name)
-    }
+    fun resolve(name: String, projectRoot: String? = null): String =
+        if (isDisabled(name, projectRoot)) "" else resolveRaw(name, projectRoot).second
 
-    /** 该按需片段是否被关闭（标记只看全局层：`prompts.custom/.disabled/<文件名>`）。 */
-    fun isDisabled(name: String): Boolean =
-        name.substringAfterLast('/') in PromptFragmentResolver.disabledFileNames(customDir)
+    fun isDisabled(name: String, projectRoot: String? = null): Boolean =
+        listOfNotNull(projectDir(projectRoot), customDir).any {
+            PromptFragmentResolver.namedDisabledMarker(it, name).isFile
+        }
 
-    /** 不看清开关的原始内容，供设置页编辑预览与覆盖写入。 */
-    fun resolveRaw(name: String): String {
-        PromptFragmentResolver.parseNumber(name)
-            ?.let { number -> readFileOrNull(customFragmentsByNumber[number])?.let { return it } }
-        readFileOrNull(File(customDir, name))?.let { return it }
-        readFileOrNull(File(File(containerInstaller.aharouDir, "prompts"), name))?.let { return it }
-        return context.assets.open("prompts/$name").bufferedReader().use { it.readText() }
+    // 来源必须与成功读到的那份正文绑定，不能按文件是否存在另猜一遍。
+    fun resolveRaw(name: String, projectRoot: String? = null): Pair<PromptFragmentSource, String> {
+        val number = PromptFragmentResolver.parseNumber(name)
+        fun custom(dir: File, source: PromptFragmentSource): Pair<PromptFragmentSource, String>? {
+            val file = if (number == null) File(dir, name)
+                else PromptFragmentResolver.numberedFragments(dir).firstOrNull { it.first == number }?.second
+            return readFileOrNull(file)?.let { source to it }
+        }
+        projectDir(projectRoot)?.let { custom(it, PromptFragmentSource.PROJECT) }?.let { return it }
+        custom(customDir, PromptFragmentSource.GLOBAL)?.let { return it }
+        readFileOrNull(File(File(containerInstaller.aharouDir, "prompts"), name))?.let {
+            return PromptFragmentSource.LOCAL to it
+        }
+        return PromptFragmentSource.BUILTIN to context.assets.open("prompts/$name").bufferedReader().use { it.readText() }
     }
 
     private fun readFileOrNull(file: File?): String? {

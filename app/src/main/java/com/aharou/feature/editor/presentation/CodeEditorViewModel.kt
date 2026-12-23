@@ -169,9 +169,15 @@ class CodeEditorViewModel @Inject constructor(
             if (state is EditorUiState.Success) state.content.length.toLong() else 0L
     }
 
+    val lspRevision get() = editorLspManager.serverRevision
+
     suspend fun attachLsp(editor: CodeEditor, wrapper: Language): Boolean {
         val path = currentPath ?: return false
         return editorLspManager.attach(editor, path, wrapper)
+    }
+
+    suspend fun detachLsp(editor: CodeEditor, path: String) {
+        editorLspManager.detach(editor, path)
     }
 
     suspend fun findDefinition(editor: CodeEditor): DefinitionTarget? {
@@ -189,9 +195,12 @@ class CodeEditorViewModel @Inject constructor(
         watchFile(path)
         val key = DocumentKey(bound.identity, path)
         val loading = ++loadId
-        loadedStates[key]?.let { cached ->
-            showDocument(key, cached)
-            return
+        // 后台标签不在监听范围内，只有带未保存草稿时才可直接复用旧基线。
+        if (EditorSessionManager.forWorkspace(bound.identity).snapshot(path)?.dirty == true) {
+            loadedStates[key]?.let { cached ->
+                showDocument(key, cached)
+                return
+            }
         }
         _uiState.value = EditorUiState.Loading
         viewModelScope.launch {

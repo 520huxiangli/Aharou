@@ -91,7 +91,9 @@ internal class PermissionGate(
             return PermissionVerdict.Deny(reason, code)
         }
 
-        if (tool.effectivePermissionPolicy(mode) == ToolPermissionPolicy.AUTO_APPROVE) {
+        // 普通审批才服从工具默认放行；引擎已明确要求确认的私密外发仍需一次性裁决。
+        if (eval.taintedReason == null && eval.sensitiveReason == null &&
+            tool.effectivePermissionPolicy(mode) == ToolPermissionPolicy.AUTO_APPROVE) {
             return PermissionVerdict.Allow
         }
 

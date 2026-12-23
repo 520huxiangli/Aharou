@@ -3,6 +3,7 @@ package com.aharou.feature.agent.domain.prompt
 import android.content.Context
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.container.ContainerInstaller
+import com.aharou.feature.agent.domain.rule.RuleFiles
 import com.aharou.feature.workspace.domain.ProjectAharouRoot
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
@@ -26,7 +27,7 @@ data class PromptFragment(
     val enabled: Boolean = true
 ) {
     val stableReorderKey: String
-        get() = "$title:${content.hashCode()}"
+        get() = "prompt:$number"
 
     /** 自定义来源（可删、可改）；内置与本地副本只能关开关或另存覆盖。 */
     val custom: Boolean
@@ -64,7 +65,7 @@ data class PromptAuxFragment(
  * - 本地：`<aharouDir>/prompts/`（启动时从内置释放的副本）
  * - 内置：`assets/prompts/`
  *
- * 编号即身份（文件名前两位数字），决定片段在系统提示词里的顺序。
+ * 编号即身份（文件名前两位数字），只在没有显式顺序时决定拼接顺序。
  */
 @Singleton
 class PromptFragmentCatalog @Inject constructor(
@@ -85,7 +86,7 @@ class PromptFragmentCatalog @Inject constructor(
     /** 编辑/新增的写入层：有工作区写项目层，否则写全局层。 */
     fun writableDir(projectRoot: String?): File = projectDir(projectRoot) ?: globalDir
 
-    /** 按编号升序列出所有生效片段，含被单片段开关关掉的（界面要能再打开）；[PromptFragment.enabled] 即注入与否。 */
+    @Synchronized
     fun list(projectRoot: String?): List<PromptFragment> {
         val builtin = builtinFiles()
         val project = numberedFragments(projectDir(projectRoot))
@@ -99,7 +100,10 @@ class PromptFragmentCatalog @Inject constructor(
         val disabled = (projectDir(projectRoot)?.let { PromptFragmentResolver.disabledNumbers(it) } ?: emptySet()) +
             PromptFragmentResolver.disabledNumbers(globalDir)
         val builtinOff = isBuiltinDisabled()
-        return numbers.sorted().mapNotNull { number ->
+        val ordered = PromptFragmentResolver.ordered(
+            numbers, PromptFragmentResolver.readOrder(projectDir(projectRoot)), PromptFragmentResolver.readOrder(globalDir)
+        )
+        return ordered.mapNotNull { number ->
             resolve(number, builtin, project, global)?.let { fragment ->
                 fragment.copy(enabled = number !in disabled && !(builtinOff && !fragment.custom))
             }
@@ -113,7 +117,7 @@ class PromptFragmentCatalog @Inject constructor(
         numberedFragments(globalDir)
     )
 
-    /** 静态基线正文：所有启用的片段去掉前导注释后按编号拼接。 */
+    /** 界面和注入共用生效顺序，关闭只影响注入。 */
     fun renderStatic(projectRoot: String?): String =
         list(projectRoot)
             .filter { it.enabled }
@@ -135,42 +139,37 @@ class PromptFragmentCatalog @Inject constructor(
      * 关掉只会让对应功能悄悄退化，不值得给开关，但仍可用 `prompts.custom/agent/<同名>` 覆盖。
      */
     fun auxFragments(projectRoot: String?): List<PromptAuxFragment> {
-        val disabled = PromptFragmentResolver.disabledFileNames(globalDir)
-        val project = projectDir(projectRoot)
         return AUX_NAMES.mapNotNull { name ->
-            val content = runCatching { promptFileResolver.resolveRaw(name) }.getOrNull()
+            val (source, content) = runCatching { promptFileResolver.resolveRaw(name, projectRoot) }.getOrNull()
                 ?: return@mapNotNull null
-            val source = when {
-                auxFile(project, name) != null -> PromptFragmentSource.PROJECT
-                auxFile(globalDir, name) != null -> PromptFragmentSource.GLOBAL
-                auxFile(localDir, name) != null -> PromptFragmentSource.LOCAL
-                else -> PromptFragmentSource.BUILTIN
-            }
             PromptAuxFragment(
                 name = name,
                 // 片段名带 `-`，不能用 titleOf（它按第一个 `-` 切，会切成 mode）
                 title = name.substringAfterLast('/').removeSuffix(".md"),
                 source = source,
-                enabled = name.substringAfterLast('/') !in disabled,
+                enabled = !promptFileResolver.isDisabled(name, projectRoot),
                 content = content
             )
         }
     }
 
     /** 按需片段的覆盖写入：写到 [target] 指定层（项目/全局），同名文件即覆盖。 */
+    @Synchronized
     fun saveAuxOverride(
         name: String,
         content: String,
         projectRoot: String?,
-        target: PromptFragmentSource
+        target: PromptFragmentSource,
+        expected: PromptAuxFragment? = null
     ): Boolean = try {
+        require(name in AUX_NAMES)
         val dir = when (target) {
-            PromptFragmentSource.PROJECT -> projectDir(projectRoot) ?: globalDir
-            else -> globalDir
+            PromptFragmentSource.PROJECT -> requireNotNull(projectDir(projectRoot))
+            PromptFragmentSource.GLOBAL -> globalDir
+            else -> error(target)
         }
-        val file = File(dir, name)
-        file.parentFile?.mkdirs()
-        file.writeText(content)
+        if (expected != null) check(promptFileResolver.resolveRaw(name, projectRoot) == (expected.source to expected.content))
+        PromptFragmentResolver.writeAtomic(File(dir, name), content)
         true
     } catch (e: Exception) {
         FileLogger.e(TAG, "写按需片段失败: $name", e)
@@ -179,18 +178,12 @@ class PromptFragmentCatalog @Inject constructor(
 
     /** 按需片段的启用/关闭；标记与数字片段同在 `.disabled/`，键是片段文件名。 */
     fun setAuxEnabled(name: String, enabled: Boolean, projectRoot: String?): Boolean {
-        val ok = PromptFragmentResolver.setNamedDisabled(globalDir, name, !enabled)
-        if (enabled) {
-            projectDir(projectRoot)?.takeIf { it.isDirectory }?.let { dir ->
-                PromptFragmentResolver.setNamedDisabled(dir, name, false)
-            }
-        }
+        if (name !in AUX_NAMES) return false
+        val ok = PromptFragmentResolver.setNamedDisabled(globalDir, name, !enabled) &&
+            (!enabled || projectDir(projectRoot)?.let { PromptFragmentResolver.setNamedDisabled(it, name, false) } != false)
         if (!ok) FileLogger.e(TAG, "切换按需片段开关失败: $name")
         return ok
     }
-
-    private fun auxFile(dir: File?, name: String): File? =
-        dir?.let { File(it, name).takeIf { file -> file.isFile } }
 
     /** 被关掉的动态注入区块：`prompts.custom/.disabled-blocks/<key>` 存在即关。 */
     fun disabledBlocks(): Set<String> =
@@ -201,52 +194,55 @@ class PromptFragmentCatalog @Inject constructor(
             ?: emptySet()
 
     /** 开关一个动态注入区块（全局偏好，不跟随工作区）。 */
-    fun setBlockEnabled(block: InjectionBlock, enabled: Boolean): Boolean = try {
-        val marker = File(File(globalDir, BLOCK_DIR), block.key)
-        if (enabled) {
-            marker.delete()
-        } else {
-            marker.parentFile?.mkdirs()
-            marker.writeText("")
-        }
-        true
-    } catch (e: Exception) {
-        FileLogger.e(TAG, "切换注入区块失败: ${block.key}", e)
-        false
-    }
+    fun setBlockEnabled(block: InjectionBlock, enabled: Boolean): Boolean =
+        PromptFragmentResolver.setMarker(File(File(globalDir, BLOCK_DIR), block.key), !enabled)
 
     /**
      * 保存某编号的覆盖。
      *
      * - [target] 指定写入层（项目/全局）；null 表示写到该编号当前生效的层（只读层则回落可写层）。
      * - [previousNumber] 编辑时若改了编号，传原编号，用于清掉旧编号的覆盖。
-     * - 同一编号只保留一份：写入前清掉各可写层里的同编号旧文件。
+     * - 不跨层搬走原件；改号或新建时不覆盖其他身份。
      */
+    @Synchronized
     fun saveOverride(
         number: Int,
         title: String,
         content: String,
         projectRoot: String?,
         target: PromptFragmentSource? = null,
-        previousNumber: Int? = null
+        previousNumber: Int? = null,
+        expected: PromptFragment? = null
     ): Boolean {
+        if (number !in 0..99 || title.isBlank()) return false
         val project = projectDir(projectRoot)
+        val previous = previousNumber?.let { fragment(it, projectRoot) ?: return false }
+        if (expected != null && previous?.copy(enabled = expected.enabled) != expected) return false
         val dir = when (target) {
-            PromptFragmentSource.PROJECT -> project ?: globalDir
+            PromptFragmentSource.PROJECT -> project ?: return false
             PromptFragmentSource.GLOBAL -> globalDir
-            else -> fragment(number, projectRoot)?.takeIf { it.editable }?.file?.parentFile
-                ?: writableDir(projectRoot)
+            null -> previous?.takeIf { it.editable }?.file?.parentFile ?: writableDir(projectRoot)
+            else -> return false
         }
+        val old = previous?.takeIf { it.editable && it.file?.parentFile == dir }?.file
+        val destination = File(dir, "%02d-%s.md".format(java.util.Locale.ROOT, number, sanitizeTitle(title)))
+        val existing = dir.listFiles()?.filter { it.isFile && PromptFragmentResolver.parseNumber(it.name) == number }.orEmpty()
+        if (existing.any { it != old }) return false
+        if (number != previousNumber && (number in builtinFiles() || number in numberedFragments(project) ||
+                number in numberedFragments(globalDir))) return false
         return try {
+            val before = linkedMapOf<File, ByteArray>()
+            val after = linkedMapOf(destination to content.toByteArray())
+            if (old != null) before[old] = checkNotNull(previous).content.toByteArray()
             if (previousNumber != null && previousNumber != number) {
-                deleteOverridesFor(previousNumber, project)
-                deleteOverridesFor(previousNumber, globalDir)
+                val keepOld = old == null || previousNumber in builtinFiles() ||
+                    (dir != globalDir && previousNumber in numberedFragments(globalDir))
+                migrateMetadata(dir, project, previousNumber, number, keepOld, before, after)
             }
-            if (!dir.exists()) dir.mkdirs()
-            deleteOverridesFor(number, dir)
-            if (project != null && project != dir) deleteOverridesFor(number, project)
-            if (globalDir != dir) deleteOverridesFor(number, globalDir)
-            File(dir, "%02d-%s.md".format(number, sanitizeTitle(title))).writeText(content)
+            RuleFiles.applyChanges(before, after) {
+                val files = checkNotNull(dir.listFiles())
+                check(files.none { it != destination && it.isFile && PromptFragmentResolver.parseNumber(it.name) == number })
+            }
             true
         } catch (e: Exception) {
             FileLogger.e(TAG, "写提示词覆盖失败: $number", e)
@@ -254,26 +250,45 @@ class PromptFragmentCatalog @Inject constructor(
         }
     }
 
-    /**
-     * 按拖拽后的顺序重新编号并落盘：编号集合保持不变，只把各片段内容依次映射到这些编号，
-     * 从而改变注入顺序（数字越小越靠前）。写入可写层。
-     */
+    private fun migrateMetadata(
+        dir: File, project: File?, from: Int, to: Int, keepOld: Boolean,
+        before: MutableMap<File, ByteArray>, after: MutableMap<File, ByteArray>
+    ) {
+        val resolver = PromptFragmentResolver
+        // 开关默认写在全局层；项目改号只能继承关闭状态，不能替其他工作区开启旧号。
+        val markers = listOfNotNull(project, globalDir).distinct().map { resolver.disabledMarker(it, from) }
+            .filter { it.isFile }
+        for (marker in markers) {
+            val source = checkNotNull(marker.parentFile?.parentFile)
+            val target = if (dir == project) dir else source
+            val next = resolver.disabledMarker(target, to)
+            if (!next.isFile) after[next] = byteArrayOf()
+            if (!keepOld && source == target) before[marker] = marker.readBytes()
+        }
+        for (layer in listOfNotNull(dir, project).distinct()) {
+            val file = resolver.orderFile(layer)
+            if (!file.isFile || file.length() > 1024) continue
+            val snapshot = file.readBytes()
+            val order = resolver.parseOrder(snapshot.toString(Charsets.UTF_8))
+            if (from !in order) continue
+            before[file] = snapshot
+            after[file] = order.filterNot { it == to }.joinToString("\n") {
+                when {
+                    it != from -> it.toString()
+                    keepOld -> "$to\n$from"
+                    else -> to.toString()
+                }
+            }.toByteArray()
+        }
+    }
+
+    @Synchronized
     fun reorder(reordered: List<PromptFragment>, projectRoot: String?): Boolean {
-        if (reordered.isEmpty()) return false
-        val project = projectDir(projectRoot)
+        val numbers = reordered.map { it.number }
+        if (numbers.isEmpty() || numbers.sorted() != list(projectRoot).map { it.number }.sorted()) return false
         val dir = writableDir(projectRoot)
-        val numbers = reordered.map { it.number }.sorted()
         return try {
-            if (!dir.exists()) dir.mkdirs()
-            numbers.forEach { number ->
-                deleteOverridesFor(number, dir)
-                if (project != null && project != dir) deleteOverridesFor(number, project)
-                if (globalDir != dir) deleteOverridesFor(number, globalDir)
-            }
-            reordered.forEachIndexed { index, fragment ->
-                File(dir, "%02d-%s.md".format(numbers[index], sanitizeTitle(fragment.title)))
-                    .writeText(fragment.content)
-            }
+            PromptFragmentResolver.writeAtomic(PromptFragmentResolver.orderFile(dir), numbers.joinToString("\n"))
             true
         } catch (e: Exception) {
             FileLogger.e(TAG, "重排提示词失败", e)
@@ -281,44 +296,67 @@ class PromptFragmentCatalog @Inject constructor(
         }
     }
 
-    /** 删除某编号的覆盖（仅当生效层可写），删后自动回退到下一层。 */
-    fun deleteOverride(number: Int, projectRoot: String?): Boolean {
-        val file = fragment(number, projectRoot)?.takeIf { it.editable }?.file ?: return false
-        return file.delete()
+    // 重置还会删除同号被遮蔽的文件，不能等用户确认之后才读取它们的版本。
+    @Synchronized
+    fun resetTargets(projectRoot: String?, fragments: List<PromptFragment>): List<PromptFragment> {
+        val visible = fragments.filter { it.editable }.associateBy { it.file }
+        val project = projectDir(projectRoot)
+        return overrideFiles(projectRoot).map { file ->
+            visible[file] ?: checkNotNull(readFragment(
+                file, checkNotNull(PromptFragmentResolver.parseNumber(file.name)),
+                if (file.parentFile == project) PromptFragmentSource.PROJECT else PromptFragmentSource.GLOBAL
+            ))
+        }
     }
 
-    /** 切换「完全禁用内置提示词」标记（全局层）。 */
-    fun setBuiltinDisabled(disabled: Boolean): Boolean {
+    private fun overrideFiles(projectRoot: String?): Set<File> =
+        listOfNotNull(projectDir(projectRoot), globalDir).distinct().flatMap { dir ->
+            if (!dir.exists()) emptyList() else checkNotNull(dir.listFiles()).filter {
+                it.isFile && PromptFragmentResolver.parseNumber(it.name) != null
+            }
+        }.toSet()
+
+    @Synchronized
+    fun deleteOverrides(projectRoot: String?, expected: List<PromptFragment>, reset: Boolean): Boolean {
+        if (expected.isEmpty() || expected.any { !it.editable }) return false
         return try {
-            val marker = File(globalDir, PromptFragmentResolver.DISABLE_BUILTIN_FILE)
-            if (disabled) {
-                if (!globalDir.exists()) globalDir.mkdirs()
-                marker.writeText("")
-            } else if (marker.isFile) {
-                marker.delete()
+            val current = list(projectRoot).filter { it.editable }
+            val targets = if (reset) resetTargets(projectRoot, current) else current
+            val byFile = targets.associateBy { it.file }
+            if (reset && byFile.size != expected.size) return false
+            val before = linkedMapOf<File, ByteArray>()
+            for (item in expected) {
+                val file = item.file ?: return false
+                if (file in before || byFile[file]?.copy(enabled = item.enabled) != item) return false
+                before[file] = item.content.toByteArray()
+            }
+            RuleFiles.applyChanges(before, emptyMap()) {
+                if (reset) check(overrideFiles(projectRoot).isEmpty())
             }
             true
         } catch (e: Exception) {
-            FileLogger.e(TAG, "切换禁用内置提示词失败", e)
+            FileLogger.e(TAG, "删除提示词失败", e)
             false
         }
     }
+
+    /** 切换「完全禁用内置提示词」标记（全局层）。 */
+    fun setBuiltinDisabled(disabled: Boolean): Boolean =
+        PromptFragmentResolver.setMarker(File(globalDir, PromptFragmentResolver.DISABLE_BUILTIN_FILE), disabled)
 
     /**
      * 单个片段的启用/关闭。标记统一写在全局层（这是跨项目的偏好，不跟随当前工作区），
      * 读取时项目层与全局层都认同——手工放在项目层 `.disabled/` 里的标记同样生效。
      */
+    @Synchronized
     fun setFragmentEnabled(number: Int, enabled: Boolean, projectRoot: String?): Boolean {
-        val ok = PromptFragmentResolver.setDisabled(globalDir, number, !enabled)
-        if (enabled) {
-            projectDir(projectRoot)?.takeIf { it.isDirectory }?.let { dir ->
-                PromptFragmentResolver.setDisabled(dir, number, false)
-            }
-        }
+        val ok = PromptFragmentResolver.setDisabled(globalDir, number, !enabled) &&
+            (!enabled || projectDir(projectRoot)?.let { PromptFragmentResolver.setDisabled(it, number, false) } != false)
         if (!ok) FileLogger.e(TAG, "切换片段开关失败: $number")
         return ok
     }
 
+    @Synchronized
     private fun resolve(
         number: Int,
         builtin: Map<Int, String>,
@@ -351,14 +389,8 @@ class PromptFragmentCatalog @Inject constructor(
         }
 
     /** 目录顶层 `<两位数字>-<名称>.md`，按编号去重（同编号取字典序首个）。 */
-    private fun numberedFragments(dir: File?): Map<Int, File> {
-        val files = dir?.listFiles() ?: return emptyMap()
-        val byNumber = LinkedHashMap<Int, File>()
-        files.filter { it.isFile }.sortedBy { it.name }.forEach { file ->
-            PromptFragmentResolver.parseNumber(file.name)?.let { byNumber.putIfAbsent(it, file) }
-        }
-        return byNumber
-    }
+    private fun numberedFragments(dir: File?): Map<Int, File> =
+        dir?.let { PromptFragmentResolver.numberedFragments(it).toMap() }.orEmpty()
 
     /** `assets/prompts` 顶层带编号的 md：编号 → 文件名。 */
     private fun builtinFiles(): Map<Int, String> {
@@ -375,15 +407,6 @@ class PromptFragmentCatalog @Inject constructor(
     }.getOrNull()
 
     private fun readText(file: File): String? = runCatching { file.readText() }.getOrNull()
-
-    private fun deleteOverridesFor(number: Int, dir: File?): Boolean {
-        val files = dir?.listFiles { file ->
-            file.isFile && PromptFragmentResolver.parseNumber(file.name) == number
-        } ?: return false
-        var deleted = false
-        files.forEach { deleted = it.delete() || deleted }
-        return deleted
-    }
 
     private fun titleOf(fileName: String): String {
         val base = fileName.removeSuffix(".md")

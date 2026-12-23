@@ -170,6 +170,13 @@ data class FileItem(
     }
 }
 
+internal fun isDirectoryWithinRoot(item: FileItem, root: File): Boolean {
+    if (!item.isDirectory) return false
+    val rootPath = runCatching { root.toPath().toRealPath() }.getOrNull() ?: return false
+    val targetPath = runCatching { item.file.toPath().toRealPath() }.getOrNull() ?: return false
+    return targetPath.startsWith(rootPath)
+}
+
 data class FileBrowserUiState(
     val items: List<FileItem> = emptyList(),
     val pathComponents: List<String> = emptyList(),
@@ -315,7 +322,7 @@ class FileBrowserViewModel(
     }
 
     fun navigateTo(item: FileItem) {
-        if (!item.isDirectory) return
+        if (!isDirectoryWithinRoot(item, rootPath)) return
         relativePath = if (relativePath.isEmpty()) item.name else "$relativePath/${item.name}"
         updatePathComponents()
         loadItems()
@@ -374,7 +381,7 @@ class FileBrowserViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             _uiState.value = _uiState.value.copy(isDeleting = true)
             try {
-                if (!forceDelete(item.file) && item.file.exists()) {
+                if (runCatching { com.aharou.feature.workspace.domain.deleteTree(item.file, writableDirs = true) }.isFailure) {
                     appContext?.getString(R.string.file_browser_delete_failed)?.let { msg ->
                         _uiState.value = _uiState.value.copy(errorMessage = msg)
                     }
@@ -386,24 +393,6 @@ class FileBrowserViewModel(
                 _uiState.value = _uiState.value.copy(isDeleting = false)
             }
         }
-    }
-
-    /**
-     * 递归删除，失败返回 false。
-     *
-     * 不用 `deleteRecursively()`：Android 的 `File.delete()` 会先看写权限，目录里只要混进一个
-     * 只读文件（编辑器保存、git、容器里生成的都是候选），整棵就删不掉，而它只回一个 false、
-     * 连是哪个文件都不说。这里逐层先清只读位再删。
-     */
-    private fun forceDelete(file: File): Boolean {
-        if (!file.exists()) return true
-        var ok = true
-        if (file.isDirectory) {
-            file.listFiles()?.forEach { child -> if (!forceDelete(child)) ok = false }
-        }
-        file.setWritable(true)
-        if (!file.delete()) ok = false
-        return ok
     }
 
     fun dismissError() {

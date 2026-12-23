@@ -70,14 +70,16 @@ fun AppSwitch(
     )
 
     val toggleModifier = if (onCheckedChange != null) {
-        Modifier.toggleable(
-            value = checked,
-            enabled = enabled,
-            role = Role.Switch,
-            interactionSource = interactionSource,
-            indication = null,
-            onValueChange = onCheckedChange
-        )
+        Modifier
+            .size(width = 48.dp, height = 48.dp)
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                interactionSource = interactionSource,
+                indication = null,
+                onValueChange = onCheckedChange
+            )
     } else {
         Modifier
     }
@@ -85,18 +87,23 @@ fun AppSwitch(
     Box(
         modifier = modifier
             .alpha(if (enabled) 1f else 0.4f)
-            .then(toggleModifier)
-            .size(width = 42.dp, height = 24.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(animatedTrackColor),
-        contentAlignment = Alignment.CenterStart
+            .then(toggleModifier),
+        contentAlignment = Alignment.Center
     ) {
         Box(
             modifier = Modifier
-                .offset(x = thumbOffset)
-                .size(20.dp)
-                .shadow(elevation = 2.dp, shape = CircleShape)
-                .background(thumbColor, CircleShape)
-        )
+                .size(width = 42.dp, height = 24.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(animatedTrackColor),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            Box(
+                modifier = Modifier
+                    .offset(x = thumbOffset)
+                    .size(20.dp)
+                    .shadow(elevation = 2.dp, shape = CircleShape)
+                    .background(thumbColor, CircleShape)
+            )
+        }
     }
 }

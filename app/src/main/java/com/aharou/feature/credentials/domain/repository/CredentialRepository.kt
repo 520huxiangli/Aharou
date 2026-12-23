@@ -24,5 +24,8 @@ interface CredentialRepository {
 
     suspend fun save(credential: GitCredential)
 
+    /** 编辑期间原条目已变或新主机被占用时，不能覆盖其他条目。 */
+    suspend fun saveFromEditor(original: GitCredential?, credential: GitCredential): Boolean
+
     suspend fun delete(id: String)
 }

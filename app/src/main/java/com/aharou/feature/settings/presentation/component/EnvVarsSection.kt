@@ -40,6 +40,14 @@ import com.aharou.feature.settings.data.repository.EnvVarRepository
 import com.aharou.feature.settings.presentation.EnvVarsViewModel
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.Plus
+import compose.icons.feathericons.Eye
+import compose.icons.feathericons.EyeOff
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 
 /**
  * 设置页「环境变量」分区（自 上游项目 的 Environment Variables 移植·适配）。
@@ -210,6 +218,7 @@ private fun EnvVarEditDialog(
     var name by remember { mutableStateOf(initial?.name ?: "") }
     var value by remember { mutableStateOf(initial?.value ?: "") }
     var secret by remember { mutableStateOf(initial?.secret ?: true) }
+    var revealed by remember(initial, secret) { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
     val errEmpty = stringResource(R.string.envvars_error_empty)
@@ -238,6 +247,18 @@ private fun EnvVarEditDialog(
                     value = value,
                     onValueChange = { value = it; error = null },
                     label = stringResource(R.string.envvars_value),
+                    visualTransformation = if (secret && !revealed) PasswordVisualTransformation() else VisualTransformation.None,
+                    keyboardOptions = if (secret) KeyboardOptions(keyboardType = KeyboardType.Password) else KeyboardOptions.Default,
+                    trailingIcon = if (!secret) null else {
+                        {
+                            IconButton(onClick = { revealed = !revealed }) {
+                                Icon(
+                                    if (revealed) FeatherIcons.EyeOff else FeatherIcons.Eye,
+                                    contentDescription = stringResource(if (revealed) R.string.common_hide else R.string.common_show)
+                                )
+                            }
+                        }
+                    },
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),

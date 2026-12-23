@@ -1,5 +1,9 @@
 package com.aharou.feature.agent.domain.prompt
 
+import com.aharou.core.util.FileLogger
+import com.aharou.feature.agent.domain.rule.RuleFiles
+import java.io.File
+
 /**
  * 项目规则注入的字符预算与截断策略。
  *
@@ -20,6 +24,78 @@ internal object RuleBudget {
 
     /** 单文件读取硬上限：远高于合计预算，保证可见的截断始终走按行逻辑，而不是读的时候就切断。 */
     const val FILE_READ_CHARS = TOTAL_CHARS * 2
+
+    data class Source(val main: File?, val fragments: List<File>) {
+        val isEmpty get() = main == null && fragments.isEmpty()
+    }
+
+    data class Layer(
+        val text: String?,
+        val budget: Int,
+        val bodyChars: Int,
+        val partial: Boolean,
+        val readFailed: Boolean,
+    )
+
+    data class Rendered(val global: Layer, val project: Layer)
+
+    fun resolve(dir: File?): Source {
+        if (dir == null) return Source(null, emptyList())
+        val main = RuleFiles.mainNames.asSequence().map { File(dir, it) }.firstOrNull { it.isFile && it.canRead() }
+        val fragments = File(dir, RuleFiles.FRAGMENT_DIR).listFiles { file -> file.isFile && file.name.endsWith(".md") }
+            ?.sortedBy { it.name }.orEmpty()
+        return Source(main, fragments)
+    }
+
+    fun render(global: Source, project: Source): Rendered {
+        val first = renderLayer("~/.aharou", global, LAYER_CHARS)
+        // 工作区扣掉的是整段全局渲染长度，包括标题、补齐的围栏和截断说明，并非原稿长度。
+        val second = renderLayer("~/workspace", project, TOTAL_CHARS - (first.text?.length ?: 0))
+        return Rendered(first, second)
+    }
+
+    private fun renderLayer(dirLabel: String, source: Source, budget: Int): Layer {
+        val (main, fragments) = source
+        var partial = false
+        var readFailed = false
+        fun read(file: File): String? = try {
+            file.reader().use { reader ->
+                val buffer = CharArray(DEFAULT_BUFFER_SIZE)
+                buildString {
+                    while (length < FILE_READ_CHARS) {
+                        val count = reader.read(buffer, 0, minOf(buffer.size, FILE_READ_CHARS - length))
+                        if (count <= 0) break
+                        append(buffer, 0, count)
+                    }
+                    if (length == FILE_READ_CHARS) partial = true
+                }.trim()
+            }
+        } catch (e: Exception) {
+            readFailed = true
+            FileLogger.w("SystemPromptProvider", "读取规则失败 ${file.absolutePath}: ${e.message}", e)
+            null
+        }
+        val body = buildString {
+            main?.let { read(it)?.let { text -> append(text) } }
+            for (file in fragments) {
+                if (length > budget) {
+                    partial = true
+                    break
+                }
+                val text = read(file) ?: continue
+                if (isNotEmpty()) append("\n\n")
+                append(text)
+            }
+        }
+        if (body.isBlank()) return Layer(null, budget, 0, partial, readFailed)
+        val label = when {
+            main != null && fragments.isNotEmpty() -> "$dirLabel/${main.name} + ${fragments.size} 个片段"
+            main != null -> "$dirLabel/${main.name}"
+            else -> "$dirLabel/${RuleFiles.FRAGMENT_DIR}"
+        }
+        val text = "项目规则 (来自 $label，务必遵守):\n${truncateByLines(body, budget)}"
+        return Layer(text, budget, body.length, partial, readFailed)
+    }
 
     /**
      * 按行累计到 [limit] 字符，超限时补一句截断说明。

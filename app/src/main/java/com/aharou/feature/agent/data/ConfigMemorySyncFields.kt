@@ -11,6 +11,7 @@ import com.aharou.core.config.fields.ClosureField
 import com.aharou.feature.agent.domain.memory.MemoryAutoCompactSettings
 import com.aharou.feature.agent.domain.memory.MemorySyncScheduler
 import com.aharou.feature.agent.domain.memory.MemorySyncSettings
+import com.aharou.feature.agent.domain.memory.memorySyncUsername
 import com.aharou.feature.credentials.data.repository.FileCredentialRepository
 import com.aharou.feature.credentials.domain.model.GitCredential
 import kotlinx.coroutines.runBlocking
@@ -184,7 +185,7 @@ class ConfigMemorySyncFields @Inject constructor(
                     existing?.let { credentials.delete(it.id) }
                 } else {
                     credentials.save(
-                        GitCredential(id = host, host = host, username = GIT_USERNAME, token = token),
+                        GitCredential(id = host, host = host, username = memorySyncUsername(host), token = token),
                     )
                 }
             }
@@ -195,9 +196,4 @@ class ConfigMemorySyncFields @Inject constructor(
     private fun repoHost(): String? = runCatching {
         java.net.URI(settings.repoUrl.trim()).host?.lowercase()?.takeIf { it.isNotBlank() }
     }.getOrNull()
-
-    private companion object {
-        /** cnb 平台的 git 用户名。 */
-        const val GIT_USERNAME = "cnb"
-    }
 }

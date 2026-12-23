@@ -73,28 +73,10 @@ class PlanModeTool @Inject constructor(
         val sessionEntity = chatSessionDao.getById(sessionId)
             ?: return ToolResult.Error("找不到会话记录", "SESSION_NOT_FOUND")
 
-        // 进入 PLAN 时记下当时的模式，退出时恢复到它：从 AUTO 进入 PLAN 的规划往返结束后应回到 AUTO，
-        // 而不是一律落回 BUILD。该字段只在处于 PLAN 时被读取，每次进入 PLAN 都会覆写，因此无需在退出时清理。
-        val effectiveMode: AgentMode
-        val modeBeforePlan: String?
-        if (entering) {
-            effectiveMode = AgentMode.PLAN
-            modeBeforePlan = context.mode.name
-        } else {
-            effectiveMode = sessionEntity.modeBeforePlan
-                ?.let { runCatching { AgentMode.valueOf(it) }.getOrNull() }
-                ?: AgentMode.BUILD
-            modeBeforePlan = sessionEntity.modeBeforePlan
-        }
-
-        // 保存到数据库。UI 层通过 flow 监听，会自动更新外观与后续流程的上下文。
-        chatSessionDao.upsert(sessionEntity.copy(mode = effectiveMode.name, modeBeforePlan = modeBeforePlan))
-
-        return ToolResult.Success(
-            JsonPrimitive(
-                if (entering) "已进入 PLAN 模式。" else "已退出 PLAN 模式，恢复为 ${effectiveMode.name} 模式。"
-            )
-        )
+        // 退出必须等工作流的计划审查通过；提前写库会让观察会话的界面误切模式。
+        if (!entering) return ToolResult.Success(JsonPrimitive("已申请退出 PLAN 模式。"))
+        chatSessionDao.upsert(sessionEntity.copy(mode = AgentMode.PLAN.name, modeBeforePlan = context.mode.name))
+        return ToolResult.Success(JsonPrimitive("已进入 PLAN 模式。"))
     }
 
     override fun buildPermissionRequest(

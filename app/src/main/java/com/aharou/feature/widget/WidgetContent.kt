@@ -106,7 +106,7 @@ internal object WidgetContent {
                 if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
             toPalette(deriveDynamicThemeColors(scheme, dark))
         } else {
-            val preset = AppThemePreset.findById(repo.themePresetIdFlow.first())
+            val preset = AppThemePreset.findById(repo.themePresetIdFlow.first(), repo.customSkinsFlow.first())
             toPalette(if (dark) preset.dark else preset.light)
         }
     }.getOrElse {

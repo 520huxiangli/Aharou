@@ -1,6 +1,9 @@
 package com.aharou.feature.im.domain.maibot
 
 import android.content.Context
+import android.content.res.Configuration
+import com.aharou.R
+import java.util.Locale
 import com.aharou.core.util.FileLogger
 import com.aharou.core.util.shellQuote
 import com.aharou.feature.agent.domain.container.CommandEngine
@@ -40,9 +43,9 @@ class KnowledgePublisher @Inject constructor(
 
     private val workRoot: File get() = File(File(installer.aharouDir, "tmp"), "publish-kb")
 
-    suspend fun publish(id: String, displayName: String, sourceDir: File): Result = withContext(Dispatchers.IO) {
+    suspend fun publish(id: String, sourceDir: File): Result = withContext(Dispatchers.IO) {
         if (id.isBlank() || !sourceDir.isDirectory) {
-            return@withContext Result(false, "知识库目录不存在")
+            return@withContext Result(false, context.getString(R.string.knowledge_publish_missing))
         }
         val repoDir = File(workRoot, "repo")
         val archive = File(workRoot, "$id.zip")
@@ -57,7 +60,7 @@ class KnowledgePublisher @Inject constructor(
                 timeoutMs = CLONE_TIMEOUT_MS,
             )
             if (clone.exitCode != 0) {
-                return@withContext Result(false, "拉取社区仓库失败：${clone.output.takeLast(300)}")
+                return@withContext Result(false, context.getString(R.string.knowledge_publish_clone_failed, clone.output.takeLast(300)))
             }
             val unpack = engine.runCommandSyncWithExit(
                 buildString {
@@ -67,9 +70,9 @@ class KnowledgePublisher @Inject constructor(
                 timeoutMs = CLONE_TIMEOUT_MS,
             )
             if (unpack.exitCode != 0) {
-                return@withContext Result(false, "解压知识库失败：${unpack.output.takeLast(300)}")
+                return@withContext Result(false, context.getString(R.string.knowledge_publish_unpack_failed, unpack.output.takeLast(300)))
             }
-            registerSource(id, displayName)
+            registerSource(id)
             val push = engine.runCommandSyncWithExit(
                 buildString {
                     append("cd ${shellQuote(repoPath)} && git add -A && ")
@@ -83,18 +86,18 @@ class KnowledgePublisher @Inject constructor(
                 return@withContext Result(false, pushHint(push.output))
             }
             FileLogger.i(TAG, "知识库已发布：$id")
-            Result(true, "已上传 $id")
+            Result(true, context.getString(R.string.knowledge_publish_success, id))
         } catch (e: Throwable) {
             if (e is kotlinx.coroutines.CancellationException) throw e
             FileLogger.w(TAG, "发布知识库失败：$id", e)
-            Result(false, e.message ?: "发布失败")
+            Result(false, e.message ?: context.getString(R.string.knowledge_publish_failed))
         } finally {
             repoDir.deleteRecursively()
             archive.delete()
         }
     }
 
-    private fun registerSource(id: String, displayName: String) {
+    private fun registerSource(id: String) {
         val index = File(installer.aharouDir, "tmp/publish-kb/repo/knowledge/index.json")
         if (!index.isFile) return
         runCatching {
@@ -108,8 +111,10 @@ class KnowledgePublisher @Inject constructor(
                 put("path", "$KB_DIR/$id")
                 put("host", "cnb.cool")
                 put("name", JSONObject().apply {
-                    put("zh", displayName)
-                    put("en", displayName)
+                    for (locale in listOf(Locale.SIMPLIFIED_CHINESE, Locale.ENGLISH)) {
+                        val config = Configuration(context.resources.configuration).apply { setLocale(locale) }
+                        put(locale.language, context.createConfigurationContext(config).getString(R.string.knowledge_workspace_title))
+                    }
                 })
                 put("category", "community")
             })
@@ -135,10 +140,10 @@ class KnowledgePublisher @Inject constructor(
         val text = output.lowercase()
         return when {
             "permission" in text || "403" in text || "not authorized" in text ->
-                "没有社区仓库的写权限，先到设置 → 凭据与署名里配置 cnb.cool 账号"
+                context.getString(R.string.knowledge_publish_denied)
             "authentication" in text || "could not read username" in text ->
-                "Git 凭据缺失或失效，先到设置 → 凭据与署名里配置账号"
-            else -> "推送失败：${output.takeLast(300)}"
+                context.getString(R.string.knowledge_publish_auth_failed)
+            else -> context.getString(R.string.knowledge_publish_push_failed, output.takeLast(300))
         }
     }
 }

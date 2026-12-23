@@ -18,6 +18,10 @@ object BrowserEruda {
 
     @Volatile
     private var scriptCache: String? = null
+    @Volatile
+    private var previousDebuggingState: Boolean? = null
+    @Volatile
+    private var debuggingEnabledByApp = false
 
     fun isEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
@@ -29,10 +33,19 @@ object BrowserEruda {
             .edit().putBoolean(PREF_KEY, enabled).apply()
         if (enabled) {
             // 同时打开远程调试，便于开发者工具里的元素审查行为与 Chrome 一致。
+            if (previousDebuggingState == null) {
+                previousDebuggingState = debuggingEnabledByApp
+            }
             runCatching { WebView.setWebContentsDebuggingEnabled(true) }
+            debuggingEnabledByApp = true
             webViews.forEach { inject(it, autoShow = true) }
         } else {
             webViews.forEach { remove(it) }
+            previousDebuggingState?.let { wasEnabled ->
+                runCatching { WebView.setWebContentsDebuggingEnabled(wasEnabled) }
+                debuggingEnabledByApp = wasEnabled
+            }
+            previousDebuggingState = null
         }
     }
 

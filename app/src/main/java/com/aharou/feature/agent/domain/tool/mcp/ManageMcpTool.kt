@@ -5,6 +5,7 @@ import com.aharou.feature.agent.domain.mcp.McpConfigRepository
 import com.aharou.feature.agent.domain.mcp.McpManager
 import com.aharou.feature.agent.domain.mcp.McpScope
 import com.aharou.feature.agent.domain.mcp.McpServerConfig
+import com.aharou.feature.agent.domain.mcp.McpServerStatus
 import com.aharou.feature.agent.domain.mcp.McpUpdateOutcome
 import com.aharou.feature.agent.domain.model.AgentContext
 import com.aharou.feature.agent.domain.tool.AbstractContextualTool
@@ -41,7 +42,8 @@ class ManageMcpTool @Inject constructor(
 
     override fun effectiveCapabilities(args: Map<String, JsonElement>): Set<ToolCapability> {
         return when (args["action"]?.jsonPrimitive?.contentOrNull) {
-            "list", "reconnect" -> setOf(ToolCapability.READ_AGENT_CONFIG)
+            "list" -> setOf(ToolCapability.READ_AGENT_CONFIG)
+            "reconnect" -> setOf(ToolCapability.EXTERNAL_TOOL, ToolCapability.EXECUTE_COMMANDS, ToolCapability.NETWORK_WRITE)
             else -> capabilities
         }
     }
@@ -101,7 +103,11 @@ class ManageMcpTool @Inject constructor(
         val action = args["action"]?.jsonPrimitive?.contentOrNull ?: "unknown"
         val server = args["server_name"]?.jsonPrimitive?.contentOrNull ?: "未指定"
         val scope = resolveScope(args)
-        val scopeLabel = if (scope == McpScope.PROJECT) "当前项目" else "全局"
+        val scopeLabel = when (scope) {
+            McpScope.PROJECT -> "当前项目"
+            McpScope.GLOBAL -> "全局"
+            null -> "无效作用域"
+        }
         val summary = when (action) {
             "add_stdio" -> "添加本地 MCP server: $server ($scopeLabel)"
             "add_http" -> "添加 HTTP MCP server: $server ($scopeLabel)"
@@ -113,16 +119,17 @@ class ManageMcpTool @Inject constructor(
         return PendingToolPermission(
             id = callId,
             toolName = name,
-            title = "确认修改 MCP 配置",
+            title = if (action == "reconnect") "确认重连 MCP 服务" else "确认修改 MCP 配置",
             summary = summary,
-            details = "操作：$action\n服务：$server\n作用域：$scopeLabel\n该操作会修改 Agent 的 MCP 配置，新增配置将在下一次会话生效。",
+            details = if (action == "reconnect") "将重新启动本地服务进程或建立网络连接。"
+                else "操作：$action\n服务：$server\n作用域：$scopeLabel\n该操作会修改 Agent 的 MCP 配置，新增配置将在下一次会话生效。",
             argsPreview = argsPreview
         )
     }
 
     override suspend fun executeWithContext(args: Map<String, JsonElement>, context: AgentContext): ToolResult {
         val action = args["action"]?.jsonPrimitive?.contentOrNull ?: return ToolResult.Error("缺少 action 参数")
-        val scope = resolveScope(args)
+        val scope = resolveScope(args) ?: return ToolResult.Error("scope 只能为 global 或 project", "INVALID_SCOPE")
         val scopeLabel = if (scope == McpScope.PROJECT) "当前项目" else "全局"
         // 项目级配置写到「本会话所属工作区」，不是全局活动工作区：多工作区并行时，
         // 后者会把配置静默写进别人正在用的工作区。
@@ -239,30 +246,36 @@ class ManageMcpTool @Inject constructor(
                 "reconnect" -> {
                     val manager = mcpManager.get()
                     val serverName = args["server_name"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-                    val effectiveWs = targetWorkspace ?: manager.activeWorkspacePath
+                    val effectiveWs = (targetWorkspace ?: manager.activeWorkspacePath).trim()
+                    if (effectiveWs.isEmpty()) return ToolResult.Error("没有可重连的工作区", "MCP_WORKSPACE_REQUIRED")
                     if (serverName != null) {
-                        val found = manager.reloadServer(effectiveWs, serverName)
-                        if (!found) return ToolResult.Error("未找到 MCP server: $serverName", "MCP_SERVER_NOT_FOUND")
-                        val status = manager.statusesFor(effectiveWs).firstOrNull { it.name == serverName }
-                        val detail = status?.let { s ->
-                            val err = s.error?.takeIf { it.isNotBlank() }?.let { "——$it" }.orEmpty()
-                            "状态：${s.state}（工具数 ${s.toolCount}）$err"
-                        } ?: "已触发重连"
+                        val status = manager.reloadServerStatus(effectiveWs, serverName)
+                            ?: return ToolResult.Error("未找到 MCP server: $serverName", "MCP_SERVER_NOT_FOUND")
+                        val detail = status.error?.takeIf { it.isNotBlank() } ?: "工具数 ${status.toolCount}"
+                        if (status.state != McpServerStatus.State.CONNECTED) {
+                            return ToolResult.Error("MCP server「$serverName」重连未成功（${status.state}）：$detail",
+                                "MCP_RECONNECT_FAILED")
+                        }
                         ToolResult.Success(JsonPrimitive("已重连 MCP server「$serverName」（工作区 $effectiveWs）：$detail"))
                     } else {
-                        manager.reload()
-                        val live = manager.statusesFor(manager.activeWorkspacePath).joinToString("；") { s ->
+                        val statuses = manager.reloadWorkspace(effectiveWs)
+                        val failed = statuses.filter { it.state == McpServerStatus.State.FAILED || it.state == McpServerStatus.State.CONNECTING }
+                        if (failed.isNotEmpty()) return ToolResult.Error("部分 MCP 服务重连失败：" +
+                            failed.joinToString("；") { "${it.name}=${it.state} ${it.error.orEmpty()}" }, "MCP_RECONNECT_FAILED")
+                        val live = statuses.joinToString("；") { s ->
                             val err = s.error?.takeIf { it.isNotBlank() }?.let { "——$it" }.orEmpty()
                             "${s.name}=${s.state}(${s.toolCount})$err"
                         }
                         ToolResult.Success(JsonPrimitive(
-                            "已重载工作区 ${manager.activeWorkspacePath} 的 MCP 服务" +
+                            "已重载工作区 $effectiveWs 的 MCP 服务" +
                                 if (live.isNotBlank()) "：$live" else "（无已配置服务）"
                         ))
                     }
                 }
                 else -> ToolResult.Error("未知的 action: $action")
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             FileLogger.e(TAG, "manage_mcp 执行失败: ${e.message}", e)
             ToolResult.Error("管理 MCP 失败: ${e.message}")
@@ -272,10 +285,13 @@ class ManageMcpTool @Inject constructor(
     private fun invalidNameMessage(name: String): String =
         "server_name 只能含 ASCII 字母、数字、下划线与连字符（当前：$name）——server 名称会拼成 mcp__<server_name>__<tool> 送给模型，必须符合工具命名规范。"
 
-    private fun resolveScope(args: Map<String, JsonElement>): McpScope =
-        when (args["scope"]?.jsonPrimitive?.contentOrNull) {
-            "project", "PROJECT" -> McpScope.PROJECT
-            else -> McpScope.GLOBAL
+    private fun resolveScope(args: Map<String, JsonElement>): McpScope? {
+        val raw = args["scope"] ?: return McpScope.GLOBAL
+        return when ((raw as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()) {
+            "project" -> McpScope.PROJECT
+            "global" -> McpScope.GLOBAL
+            else -> null
         }
+    }
     
 }

@@ -44,11 +44,7 @@ class KnowledgeBaseViewModel @Inject constructor(
     fun publishWorkspaceKnowledge() {
         viewModelScope.launch {
             val dir = withContext(Dispatchers.IO) { File(workspaces.currentPath(), "knowledge") }
-            if (!dir.isDirectory) {
-                _message.value = "工作区里没有 knowledge 目录"
-                return@launch
-            }
-            val result = publisher.publish("workspace-knowledge", "工作区知识库", dir)
+            val result = publisher.publish("workspace-knowledge", dir)
             _message.value = result.message
         }
     }
@@ -79,6 +75,8 @@ class KnowledgeBaseViewModel @Inject constructor(
         private set
 
     var busyId by mutableStateOf<String?>(null)
+        private set
+    var failedId by mutableStateOf<String?>(null)
         private set
 
     /** 已安装但上游有新版的源 id；只在后台比对得出，失败就空着。 */
@@ -120,15 +118,20 @@ class KnowledgeBaseViewModel @Inject constructor(
     fun install(id: String) {
         if (busyId != null) return
         busyId = id
+        failedId = null
         status = KnowledgeBaseStatus.Installing
         viewModelScope.launch {
-            status = runCatching { repository.sync(id) }
-                .fold(
-                    { result -> if (result == null) KnowledgeBaseStatus.Failed else KnowledgeBaseStatus.Installed },
-                    { KnowledgeBaseStatus.Failed }
-                )
-            busyId = null
-            updateIds = updateIds - id
+            status = try {
+                if (repository.sync(id) == null) KnowledgeBaseStatus.Failed else KnowledgeBaseStatus.Installed
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                KnowledgeBaseStatus.Failed
+            } finally {
+                busyId = null
+            }
+            if (status == KnowledgeBaseStatus.Failed) failedId = id
+            if (status == KnowledgeBaseStatus.Installed) updateIds = updateIds - id
             reload()
         }
     }
@@ -154,6 +157,7 @@ class KnowledgeBaseViewModel @Inject constructor(
     /** 卸一个源：只删本地副本，源仍在列表里，随时能再装。 */
     fun uninstall(id: String) {
         repository.uninstall(id)
+        if (failedId == id) failedId = null
         updateIds = updateIds - id
         reload()
     }
@@ -190,6 +194,7 @@ class KnowledgeBaseViewModel @Inject constructor(
     /** 把用户自己加的源从列表里删掉（顺带清掉它的本地副本）。 */
     fun removeSource(id: String) {
         repository.uninstall(id)
+        if (failedId == id) failedId = null
         sourceRepository.remove(id)
         reload()
     }

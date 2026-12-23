@@ -17,6 +17,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -49,6 +50,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
@@ -59,7 +61,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -471,63 +475,127 @@ private fun VideoPreview(item: FileItem) {
 
 // ==================== PDF (native PdfRenderer) ====================
 
-/**
- * T144: in-app PDF viewer via Android's stock [PdfRenderer]. Each page is
- * rendered to a Bitmap once, scaled to the page's natural aspect at the
- * card width, and shown in a LazyColumn so 100-page PDFs don't OOM.
- * Capped at 50 pages — full doc available via Save-As / external open.
- */
+internal data class PdfPageInfo(val width: Int, val height: Int) {
+    init { require(width > 0 && height > 0) }
+
+    // 极端长页也不能把列表占位撑到 Compose 的布局尺寸上限。
+    val displayRatio: Float get() = (width.toFloat() / height).coerceIn(0.125f, 8f)
+
+    // 同时限制两边，ARGB_8888 单张不超过 12 MiB；内存紧张时再减至四分之一。
+    fun renderSize(reduced: Boolean): PdfPageInfo {
+        val maxWidth = if (reduced) 600L else 1200L
+        val maxHeight = if (reduced) 1280L else 2560L
+        return if (maxWidth * height <= maxHeight * width) {
+            PdfPageInfo(maxWidth.toInt(), (maxWidth * height / width).toInt().coerceAtLeast(1))
+        } else {
+            PdfPageInfo((maxHeight * width / height).toInt().coerceAtLeast(1), maxHeight.toInt())
+        }
+    }
+}
+
+private class PdfPageCache(private val maxBytes: Long = 48L * 1024 * 1024) {
+    private val pages = object : android.util.LruCache<Int, Bitmap>((maxBytes / 1024).toInt()) {
+        override fun sizeOf(key: Int, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+    }
+
+    @Synchronized fun get(index: Int) = pages.get(index)
+    @Synchronized fun put(index: Int, bitmap: Bitmap) { pages.put(index, bitmap) }
+    @Synchronized fun clear() { pages.evictAll() }
+}
+
 @Composable
 private fun PdfPreview(item: FileItem) {
-    var pages by remember(item.file) { mutableStateOf<List<Bitmap>?>(null) }
+    var pageInfo by remember(item.file) { mutableStateOf<List<PdfPageInfo>?>(null) }
     var error by remember(item.file) { mutableStateOf<String?>(null) }
+    val readFailure = stringResource(R.string.filepreview_error_read)
+    var reduced by remember(item.file) { mutableStateOf(false) }
+    val cache = remember(item.file) { PdfPageCache() }
+    var renderVersion by remember(item.file) { mutableStateOf(0) }
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    androidx.compose.runtime.DisposableEffect(cache) { onDispose { cache.clear() } }
 
     LaunchedEffect(item.file) {
-        withContext(Dispatchers.IO) {
+        error = null
+        pageInfo = withContext(Dispatchers.IO) {
             try {
                 ParcelFileDescriptor.open(item.file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                     PdfRenderer(pfd).use { renderer ->
-                        val out = ArrayList<Bitmap>(renderer.pageCount)
-                        val limit = minOf(renderer.pageCount, 50)
-                        for (i in 0 until limit) {
-                            renderer.openPage(i).use { page ->
-                                val targetW = 1600
-                                val targetH = (targetW.toFloat() * page.height / page.width).toInt()
-                                val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                                bmp.eraseColor(android.graphics.Color.WHITE)
-                                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                out.add(bmp)
-                            }
+                        (0 until minOf(renderer.pageCount, 50)).map { index ->
+                            renderer.openPage(index).use { PdfPageInfo(it.width, it.height) }
                         }
-                        pages = out
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: OutOfMemoryError) {
+                error = readFailure
+                null
             } catch (e: Exception) {
                 FileLogger.w("FilePreview", "PdfRenderer failed for ${item.name}: ${e.message}")
-                error = e.message ?: "Failed to render PDF"
+                error = readFailure
+                null
             }
+        }
+    }
+
+    LaunchedEffect(item.file, pageInfo, listState, reduced, error) {
+        val pages = pageInfo ?: return@LaunchedEffect
+        if (error != null || pages.isEmpty()) return@LaunchedEffect
+        try {
+            snapshotFlow { listState.layoutInfo.visibleItemsInfo.map { it.index } }
+                .collect { visible ->
+                    if (visible.isEmpty()) return@collect
+                    val wanted = (visible.first() - 1).coerceAtLeast(0)..
+                        (visible.last() + 1).coerceAtMost(pages.lastIndex)
+                    withContext(Dispatchers.IO) {
+                        for (index in wanted) {
+                            ensureActive()
+                            if (cache.get(index) != null) continue
+                            val size = pages[index].renderSize(reduced)
+                            ParcelFileDescriptor.open(item.file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                                PdfRenderer(pfd).use { renderer ->
+                                    renderer.openPage(index).use { page ->
+                                        val bitmap = Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888)
+                                        bitmap.eraseColor(android.graphics.Color.WHITE)
+                                        page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                        cache.put(index, bitmap)
+                                    }
+                                }
+                            }
+                            renderVersion++
+                        }
+                    }
+                }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: OutOfMemoryError) {
+            cache.clear()
+            renderVersion++
+            if (reduced) error = readFailure else reduced = true
+        } catch (e: Exception) {
+            FileLogger.w("FilePreview", "PDF page render failed: ${e.message}")
+            error = readFailure
         }
     }
 
     when {
         error != null -> PdfOpenExternalFallback(item, error!!)
-        pages == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        pageInfo == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text(stringResource(R.string.filepreview_loading_pdf), color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        pages!!.isEmpty() -> PdfOpenExternalFallback(item, stringResource(R.string.filepreview_pdf_empty))
+        pageInfo!!.isEmpty() -> PdfOpenExternalFallback(item, stringResource(R.string.filepreview_pdf_empty))
         else -> {
-            val rendered = pages!!
-            LazyColumn(
-                modifier = Modifier.fillMaxSize().padding(8.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                items(rendered.size) { idx ->
-                    Image(
-                        bitmap = rendered[idx].asImageBitmap(),
-                        contentDescription = stringResource(R.string.filepreview_page_n, idx + 1),
-                        modifier = Modifier.fillMaxWidth(),
-                        contentScale = ContentScale.FillWidth,
-                    )
+            val pages = pageInfo!!
+            LazyColumn(state = listState, modifier = Modifier.fillMaxSize().padding(8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                items(pages.size, key = { it }) { index ->
+                    renderVersion
+                    val bitmap = cache.get(index)
+                    val frame = Modifier.fillMaxWidth().aspectRatio(pages[index].displayRatio)
+                    if (bitmap == null) {
+                        Spacer(frame)
+                    } else {
+                        Image(bitmap = bitmap.asImageBitmap(), contentDescription = stringResource(R.string.filepreview_page_n, index + 1), modifier = frame, contentScale = ContentScale.Fit)
+                    }
                 }
             }
         }

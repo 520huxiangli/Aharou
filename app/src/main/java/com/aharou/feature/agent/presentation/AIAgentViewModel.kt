@@ -770,8 +770,7 @@ class AIAgentViewModel @Inject constructor(
                     messages = applyVariantSelection(
                         messagePersistenceUseCase.restoreAll(list).filterNot {
                             it.role == MessageRole.ASSISTANT.name &&
-                                !it.content.hasVisibleContent() &&
-                                it.reasoning.isNullOrEmpty()
+                                !it.content.hasVisibleContent() && it.reasoning.isNullOrEmpty() && it.attachmentsJson.isNullOrBlank()
                         },
                         selections
                     ),
@@ -1467,7 +1466,8 @@ class AIAgentViewModel @Inject constructor(
         val currentJob = requireNotNull(coroutineContext[Job])
         try {
             while (true) {
-                stoppingSessions[sessionId]?.await()
+                val stopping = stoppingSessions[sessionId]
+                if (stopping != null) { stopping.await(); continue }
                 val previousJob = sessionJobs[sessionId]
                 if (previousJob == null || previousJob === currentJob || previousJob.isCompleted) break
                 previousJob.join()
@@ -1491,7 +1491,7 @@ class AIAgentViewModel @Inject constructor(
                         flushPendingNotifications(sessionId)
                         processNextInQueue(sessionId)
                     }
-                    if (sessionJobs.values.none { !it.isCompleted }) releaseKeepalive()
+                    if (!stopController.stoppingAll && sessionJobs.values.none { !it.isCompleted }) releaseKeepalive()
                 }
             }
             FileLogger.i(TAG, "stream start: sid=$sessionId prevState=${_agentStates.value[sessionId]} isAutoTrigger=$isAutoTrigger")
@@ -1680,20 +1680,13 @@ class AIAgentViewModel @Inject constructor(
 
     fun resolveUserQuestion(id: String, answer: UserQuestionAnswer) = askUserQuestionManager.resolve(id, answer)
 
-    /**
-     * 停止所有正在运行的 AI 会话并关闭终端标签（切换/重置容器前调用）。
-     *
-     * 容器 rootfs 会被删掉，会话与终端必须全停；切工作区不走这里——那个只换目录，什么都不用停。
-     */
-    fun stopAllAndCloseTerminal() {
+    /** 容器切换和重置会替换 rootfs，会话收尾后才能关闭终端；工作区改名和删除只停会话。 */
+    suspend fun stopAllAndCloseTerminal() {
         stopAllAgents()
         terminalSessionManager.tabs.value.map { it.id }.forEach { terminalSessionManager.closeTab(it) }
     }
 
-    /** 停止所有正在运行的 AI 会话（仅由容器切换/重置流程调用）。见 [SessionStopController.stopAll]。 */
-    fun stopAllAgents() {
-        stopController.stopAll(runRegistry.executionScope) { releaseKeepalive() }
-    }
+    suspend fun stopAllAgents() = stopController.stopAll(runRegistry.executionScope, ::releaseKeepalive)
 
     /** 软打断当前会话正在运行的 agent：不取消协程，只投一条 USER_INTERRUPT，见 [stopAgentSession]。 */
     fun stopAgent() {
@@ -2187,7 +2180,7 @@ class AIAgentViewModel @Inject constructor(
     private suspend fun turnHasProgressAfter(sessionId: String, timestamp: Long): Boolean =
         agentMessageDao.getMessagesBySessionOnce(sessionId).any {
             it.timestamp > timestamp && (it.role == MessageRole.TOOL.name ||
-                (it.role == MessageRole.ASSISTANT.name && it.content.isNotBlank()))
+                (it.role == MessageRole.ASSISTANT.name && (it.content.isNotBlank() || !it.attachmentsJson.isNullOrBlank())))
         }
 
     /**

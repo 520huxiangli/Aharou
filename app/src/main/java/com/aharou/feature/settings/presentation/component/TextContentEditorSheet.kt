@@ -41,11 +41,13 @@ internal fun TextContentEditorSheet(
     /** 用户自己写过这份文件时提供删除：内置自带的不能删，只能改回覆盖。 */
     onDelete: (() -> Unit)? = null,
     /** 删除按钮的文案：覆盖内置的是「重置为默认」，自己新增的是「删除」。 */
-    deleteLabel: String? = null
+    deleteLabel: String? = null,
+    busy: Boolean = false,
+    failed: Boolean = false
 ) {
     var content by remember(key) { mutableStateOf(initialContent) }
 
-    AdaptiveModalBottomSheet(onDismissRequest = onDismiss) {
+    AdaptiveModalBottomSheet(onDismissRequest = { if (!busy) onDismiss() }) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -64,7 +66,9 @@ internal fun TextContentEditorSheet(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            if (failed) Text(stringResource(R.string.editor_save_failed), color = MaterialTheme.colorScheme.error)
             AppTextField(
+                enabled = !busy,
                 value = content,
                 onValueChange = { content = it },
                 singleLine = false,
@@ -77,7 +81,7 @@ internal fun TextContentEditorSheet(
                 horizontalArrangement = Arrangement.End
             ) {
                 onDelete?.let { delete ->
-                    TextButton(onClick = delete) {
+                    TextButton(enabled = !busy, onClick = delete) {
                         Text(
                             text = deleteLabel ?: stringResource(R.string.rules_builtin_delete),
                             color = MaterialTheme.colorScheme.error
@@ -85,10 +89,10 @@ internal fun TextContentEditorSheet(
                     }
                     Spacer(Modifier.weight(1f))
                 }
-                TextButton(onClick = onDismiss) {
+                TextButton(enabled = !busy, onClick = onDismiss) {
                     Text(stringResource(R.string.common_cancel))
                 }
-                TextButton(onClick = { onSave(content) }) {
+                TextButton(enabled = !busy, onClick = { onSave(content) }) {
                     Text(stringResource(R.string.common_save))
                 }
             }

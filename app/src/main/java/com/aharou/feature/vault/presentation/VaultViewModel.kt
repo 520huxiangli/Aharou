@@ -33,13 +33,20 @@ class VaultViewModel @Inject constructor(
      * 新增/覆盖一条凭据；名字不合法时 [VaultRepository.set] 会抛异常，由 UI 侧校验拦截。
      * 库处于只读保护时必须拦住并提示：否则异常会直接崩掉 IO 协程（viewModelScope 没有全局处理器）。
      */
-    fun save(name: String, value: String) = viewModelScope.launch(Dispatchers.IO) {
+    suspend fun save(name: String, value: String): Boolean = kotlinx.coroutines.withContext(Dispatchers.IO) {
         try {
             repository.set(name, value)
             _writeBlocked.value = false
             _names.value = repository.names()
+            true
         } catch (e: VaultReadOnlyException) {
             _writeBlocked.value = true
+            false
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            _writeBlocked.value = false
+            false
         }
     }
 

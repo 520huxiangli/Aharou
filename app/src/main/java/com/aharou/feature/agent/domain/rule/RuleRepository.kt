@@ -29,7 +29,9 @@ class RuleRepository @Inject constructor(
         /** 同名覆盖了某个内置规则；只有用户文件与内置同名时才算。 */
         val overridden: Boolean = false,
         /** 只存在于 `~/.aharou/rules`、内置没有同名，用户可以整个删掉。 */
-        val userDefined: Boolean = false
+        val userDefined: Boolean = false,
+        val unreadable: Boolean = false,
+        val tooLargeBytes: Long? = null,
     )
 
     private val globalDir: File get() = File(containerInstaller.aharouDir, RULES_DIR)
@@ -38,7 +40,7 @@ class RuleRepository @Inject constructor(
     fun listRules(): List<RuleEntry> = listAllRules().filter { it.enabled }
 
     /** 设置页用：全部规则块（含被关掉的）。 */
-    fun listAllRules(): List<RuleEntry> = merged().values.sortedBy { it.name.lowercase() }
+    fun listAllRules(forEditor: Boolean = false): List<RuleEntry> = merged(forEditor).values.sortedBy { it.name.lowercase() }
 
     /** 读取规则块正文；不存在或已被关掉返回 null。 */
     fun loadText(name: String): String? {
@@ -47,50 +49,66 @@ class RuleRepository @Inject constructor(
     }
 
     /** 单条规则的启用/关闭；标记落在 `~/.aharou/rules/.disabled/`。 */
-    fun setEnabled(name: String, enabled: Boolean): Boolean =
-        PromptFragmentResolver.setNamedDisabled(globalDir, name, !enabled)
+    fun isValidName(name: String): Boolean = NAME_REGEX.matches(name)
+
+    @Synchronized
+    fun setEnabled(name: String, enabled: Boolean): Boolean {
+        if (!isValidName(name)) return false
+        val marker = PromptFragmentResolver.namedDisabledMarker(globalDir, name)
+        return PromptFragmentResolver.setNamedDisabled(globalDir, name, !enabled) && marker.isFile == !enabled
+    }
 
     /** 把正文写成同名覆盖文件 `~/.aharou/rules/<名称>.md`。 */
-    fun saveOverride(name: String, content: String): Boolean = try {
-        val file = File(globalDir, "$name$EXT")
-        file.parentFile?.mkdirs()
-        file.writeText(content)
-        true
-    } catch (e: Exception) {
-        FileLogger.e(TAG, "写规则覆盖失败: $name", e)
-        false
+    @Synchronized
+    fun saveOverride(name: String, content: String): Boolean {
+        if (!isValidName(name)) return false
+        return runCatching {
+            val file = File(globalDir, "$name$EXT")
+            val before = if (file.exists()) mapOf(file to RuleFiles.editableBytes(file)) else emptyMap()
+            RuleFiles.applyChanges(before, mapOf(file to RuleFiles.encodedText(content)))
+            true
+        }.onFailure { FileLogger.e(TAG, "写规则覆盖失败: $name", it) }.getOrDefault(false)
     }
 
     /**
      * 新建一条用户自己的按需规则。名字只允许小写字母、数字、下划线与连字符：
      * 它同时是文件名与 `loadRule` 的调用名，带路径分隔符会越出目录。
-     * 与内置同名时按「覆盖」处理，不允许用这种方式冒出一份同名二义。
+     * 覆盖只能从已有条目进入，不能把新建误当作覆盖。
      */
+    @Synchronized
     fun createRule(name: String, content: String): Boolean {
-        val safe = name.trim().lowercase()
-        if (!NAME_REGEX.matches(safe)) return false
-        return saveOverride(safe, content)
+        if (!isValidName(name)) return false
+        return runCatching {
+            val filename = "$name$EXT"
+            if (builtinRules.any { it.name.equals(name, ignoreCase = true) }) return false
+            if (globalDir.exists() && (globalDir.list()?.any { it.equals(filename, ignoreCase = true) } != false)) return false
+            RuleFiles.save(File(globalDir, filename), content, previous = null)
+            true
+        }.onFailure { FileLogger.e(TAG, "写规则覆盖失败: $name", it) }.getOrDefault(false)
     }
 
     /** 删掉用户侧的规则文件：用户新增的整体消失，覆盖内置的则恢复内置版本。 */
+    @Synchronized
     fun deleteUserRule(name: String): Boolean = runCatching {
-        File(globalDir, "$name$EXT").delete()
+        isValidName(name) && File(globalDir, "$name$EXT").delete()
     }.onFailure { FileLogger.e(TAG, "删规则失败: $name", it) }.getOrDefault(false)
 
-    private fun merged(): Map<String, RuleEntry> {
+    private fun merged(forEditor: Boolean = false): Map<String, RuleEntry> {
         val byName = LinkedHashMap<String, RuleEntry>()
         val builtin = runCatching { builtinRules }
             .onFailure { FileLogger.w(TAG, "读取内置规则块失败: ${it.message}", it) }
             .getOrDefault(emptyList())
         builtin.forEach { byName[it.name.lowercase()] = it }
         val builtinNames = builtin.map { it.name.lowercase() }.toSet()
-        globalRules().forEach {
+        globalRules(forEditor).forEach {
             val key = it.name.lowercase()
             byName[key] = it.copy(overridden = key in builtinNames, userDefined = key !in builtinNames)
         }
-        val disabled = PromptFragmentResolver.disabledFileNames(globalDir).map { it.lowercase() }.toSet()
+        // rules/ 不存在编号式提示词片段，纯数字也是合法的按需规则名。
+        val disabled = globalDir.resolve(".disabled").listFiles().orEmpty()
+            .filter { it.isFile }
+            .map { it.name.lowercase() }.toSet()
         return byName.mapValues { (_, entry) ->
-            // 标记文件名不带扩展名（见 setNamedDisabled），这里再拼 .md 就永远比不上了。
             entry.copy(enabled = entry.name.lowercase() !in disabled)
         }
     }
@@ -106,10 +124,17 @@ class RuleRepository @Inject constructor(
             }
     }
 
-    private fun globalRules(): List<RuleEntry> {
+    private fun globalRules(forEditor: Boolean): List<RuleEntry> {
         val files = globalDir.listFiles { file -> file.isFile && file.name.endsWith(EXT) } ?: return emptyList()
         return files.sortedBy { it.name }.mapNotNull { file ->
-            runCatching { file.readText() }.getOrNull()?.let { parse(file.name, it) }
+            try {
+                parse(file.name, RuleFiles.editableText(file))
+            } catch (e: Exception) {
+                if (!forEditor) null else RuleEntry(
+                    file.name.removeSuffix(EXT), "", "", unreadable = true,
+                    tooLargeBytes = (e as? RuleFiles.TooLarge)?.size,
+                )
+            }
         }
     }
 

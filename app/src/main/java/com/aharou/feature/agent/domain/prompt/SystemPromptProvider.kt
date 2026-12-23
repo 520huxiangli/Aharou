@@ -11,6 +11,7 @@ import com.aharou.feature.agent.domain.memory.MemoryFileCache
 import com.aharou.feature.agent.domain.memory.MemoryRepository
 import com.aharou.feature.agent.domain.model.AgentContext
 import com.aharou.feature.agent.domain.model.WorkspaceRef
+import com.aharou.feature.agent.domain.rule.RuleFiles
 import com.aharou.feature.agent.domain.rule.RuleRepository
 import com.aharou.feature.agent.domain.skill.SkillRepository
 import com.aharou.feature.agent.domain.subagent.AgentDefinition
@@ -30,7 +31,7 @@ import kotlinx.coroutines.runBlocking
  * 每个 Source 维护内容缓存，避免重复读取与格式化。
  *
  * 片段分两类：
- * - 静态基线：`prompts/` 顶层 `<NN>-<名称>.md`（见 [BASE_FRAGMENTS]），可被 `prompts.custom/` 按数字身份覆盖或新增；
+ * - 静态基线：`prompts/` 顶层 `<NN>-<名称>.md`，可被 `prompts.custom/` 按数字身份覆盖或新增；
  * - 按需叶子：`prompts/agent/` 下的无数字片段（模式提醒、子代理基线、压缩/标题提示词），按精确同名覆盖。
  *
  * `prompts.custom/` 存在 [PromptFragmentResolver.DISABLE_BUILTIN_FILE] 时，主代理提示词只由自定义数字片段组成，
@@ -97,74 +98,41 @@ class SystemPromptProvider @Inject constructor(
 
     /** 子代理专用精简基线：只保留工具用法、路径约定与安全边界，不含模式切换、结尾总结等主代理专属规则。 */
     private inner class SubAgentBaseSource : PromptSource {
-        @Volatile private var cached: String? = null
-
         override fun build(ctx: AgentContext): String =
-            cached ?: resolvePrompt(SUBAGENT_BASE_FILE)
-                .replace(LEADING_COMMENT, "")
-                .trim()
-                .also { cached = it }
+            resolvePrompt(SUBAGENT_BASE_FILE, ctx.projectRoot).replace(LEADING_COMMENT, "").trim()
     }
 
     /**
      * 可用子代理部门索引（仅注入主代理）：只注入按部门汇总的恒定大小索引（部门 / 角色数 / 代表角色），
      * 不再逐条列出全部角色；主代理用 `task(department=..., agentQuery=...)` 由 [SubAgentProfileMatcher] 选角。
-     * 会话级缓存，避免每轮扫盘导致 system prompt 抖动打断 KV 缓存。
+     * 定义和团队文件允许外部编辑，不能拿会话 ID 当版本。
      */
     private inner class SubAgentListSource : PromptSource {
-        private val cachedByKey = ConcurrentHashMap<SourceCacheKey, String>()
-
         override fun build(ctx: AgentContext): String? {
-            val key = SourceCacheKey(ctx.sessionId, ctx.projectRoot)
-            val cached = cachedByKey[key]
-            if (cached != null) return cached.ifEmpty { null }
             val entries = try {
                 agentDefinitionRepository.listEnabled()
             } catch (e: Exception) {
                 FileLogger.w(TAG, "扫描子代理定义失败: ${e.message}", e)
                 return null
             }
-            if (entries.isEmpty()) {
-                cachedByKey[key] = ""
-                return null
-            }
-
-            val content = SubAgentProfileMatcher.renderIndex(entries.map { it.definition })
-            if (content.isEmpty()) {
-                cachedByKey[key] = ""
-                return null
-            }
-            cachedByKey[key] = content
-            trimIfNeeded()
-            return content
-        }
-
-        private fun trimIfNeeded() {
-            if (cachedByKey.size > SOURCE_CACHE_LIMIT) cachedByKey.clear()
+            if (entries.isEmpty()) return null
+            return SubAgentProfileMatcher.renderIndex(entries.map { it.definition }).ifEmpty { null }
         }
     }
 
     /**
      * 可用团队预设索引（仅注入主代理）：只列「团队 / 阶段数 / 流程」，不展开成员与文件路径，
-     * 完整编排用 `task(action="teams", team=…)` 按需拉。会话级缓存，避免每轮扫盘。
+     * 完整编排用 `task(action="teams", team=…)` 按需拉。
      */
     private inner class TeamListSource : PromptSource {
-        private val cachedByKey = ConcurrentHashMap<SourceCacheKey, String>()
-
         override fun build(ctx: AgentContext): String? {
-            val key = SourceCacheKey(ctx.sessionId, ctx.projectRoot)
-            val cached = cachedByKey[key]
-            if (cached != null) return cached.ifEmpty { null }
             val teams = try {
                 agentTeamRepository.listAll().map { it.team }
             } catch (e: Exception) {
                 FileLogger.w(TAG, "扫描团队预设失败: ${e.message}", e)
                 return null
             }
-            if (teams.isEmpty()) {
-                cachedByKey[key] = ""
-                return null
-            }
+            if (teams.isEmpty()) return null
             val lines = teams.joinToString("\n") { team ->
                 "- ${team.name} / ${team.stages.size} 阶段 / ${team.stages.joinToString(" → ") { it.title }}"
             }
@@ -173,13 +141,7 @@ class SystemPromptProvider @Inject constructor(
                 "（阶段内并行、阶段间串行，上游产出自动传给下游）；看单个预设的阶段与成员用 " +
                 "`task(action=\"teams\", team=\"<名>\")`。团队会连派多个子代理，token 消耗明显高于单线程，琐事别用。\n" +
                 lines
-            cachedByKey[key] = content
-            trimIfNeeded()
             return content
-        }
-
-        private fun trimIfNeeded() {
-            if (cachedByKey.size > SOURCE_CACHE_LIMIT) cachedByKey.clear()
         }
     }
 
@@ -215,91 +177,35 @@ class SystemPromptProvider @Inject constructor(
         override fun build(ctx: AgentContext): String? {
             val globalDir = containerInstaller.aharouDir
             val projectDir = ctx.projectRoot.takeIf { it.isNotBlank() }?.let { File(it) }
-            val globalMain = resolveRuleFile(globalDir)
-            val projectMain = projectDir?.let { resolveRuleFile(it) }
-            val globalFragments = fragmentFiles(globalDir)
-            val projectFragments = projectDir?.let { fragmentFiles(it) }.orEmpty()
-            if (globalMain == null && projectMain == null &&
-                globalFragments.isEmpty() && projectFragments.isEmpty()
-            ) {
-                return null
-            }
+            val global = RuleBudget.resolve(globalDir)
+            val project = RuleBudget.resolve(projectDir)
+            if (global.isEmpty && project.isEmpty) return null
 
-            val signature = signatureOf(globalDir) + '#' + signatureOf(projectDir)
+            val signature = signatureOf(globalDir, global) + '#' + signatureOf(projectDir, project)
             snapshot?.takeIf { it.signature == signature }?.let { return it.content }
 
-            // 全局在前、工作区在后：工作区更具体，放后面供模型就近覆盖。
-            // 全局先拿预留份额，剩下的预算全给工作区——总预算封顶而不是两层各封一份。
-            val globalText = renderRule("~/.aharou", globalMain, globalFragments, RuleBudget.LAYER_CHARS)
-            val content = listOfNotNull(
-                globalText,
-                renderRule("~/workspace", projectMain, projectFragments, RuleBudget.TOTAL_CHARS - (globalText?.length ?: 0))
-            ).takeIf { it.isNotEmpty() }?.joinToString("\n\n")
+            val rendered = RuleBudget.render(global, project)
+            val content = listOfNotNull(rendered.global.text, rendered.project.text)
+                .takeIf { it.isNotEmpty() }?.joinToString("\n\n")
             snapshot = ProjectRuleSnapshot(signature, content)
             return content
         }
 
-        /** 目录内 `AGENTS.md` → `CLAUDE.md` → `rules.md` 依次回退；全局与工作区各自独立判断，互不影响。 */
-        private fun resolveRuleFile(dir: File): Pair<File, String>? =
-            listOf(AGENTS_FILE, CLAUDE_FILE, RULES_FILE)
-                .map { File(dir, it) }
-                .firstOrNull { it.isFile && it.canRead() }
-                ?.let { it to it.name }
-
-        /** 规则片段目录 rules.d：按文件名排序，接在主规则后面一起注入。 */
-        private fun fragmentFiles(dir: File): List<File> =
-            File(dir, RULES_DIR).listFiles { file -> file.isFile && file.name.endsWith(".md") }
-                ?.sortedBy { it.name }
-                .orEmpty()
-
         /** 主规则与每个片段的路径 / mtime 都要进签名（片段再加长度），只盯主文件会让改片段不生效。 */
-        private fun signatureOf(dir: File?): String {
+        private fun signatureOf(dir: File?, rules: RuleBudget.Source): String {
             if (dir == null) return ""
             return buildString {
-                listOf(AGENTS_FILE, CLAUDE_FILE, RULES_FILE).forEach { name ->
+                RuleFiles.mainNames.forEach { name ->
                     val file = File(dir, name)
                     append(file.absolutePath).append(':')
                         .append(if (file.isFile) file.lastModified() else -1L).append('|')
                 }
-                fragmentFiles(dir).forEach { file ->
+                rules.fragments.forEach { file ->
                     append(file.name).append(':').append(file.lastModified()).append(':').append(file.length()).append('|')
                 }
             }
         }
 
-        /**
-         * 主规则 + 片段合成一段注入文本。
-         *
-         * 三级回退与片段目录的口径对齐简云的现成实现：`AGENTS.md` → `CLAUDE.md` → `rules.md`，
-         * 片段按文件名顺序接在后面。单文件与合并结果都要封顶，避免把提示词挤爆。
-         */
-        private fun renderRule(dirLabel: String, main: Pair<File, String>?, fragments: List<File>, budget: Int): String? {
-            val body = buildString {
-                main?.let { file -> readRuleText(file.first)?.let { append(it.trim()) } }
-                fragments.forEach { file ->
-                    val text = readRuleText(file) ?: return@forEach
-                    if (isNotEmpty()) append("\n\n")
-                    append(text.trim())
-                }
-            }
-            if (body.isBlank()) return null
-            // 按行截断（见 RuleBudget）：硬切字符会把代码块和 Markdown 表格切一半。
-            val capped = RuleBudget.truncateByLines(body, budget)
-            val source = when {
-                main != null && fragments.isNotEmpty() -> "$dirLabel/${main.second} + ${fragments.size} 个片段"
-                main != null -> "$dirLabel/${main.second}"
-                else -> "$dirLabel/$RULES_DIR"
-            }
-            return "项目规则 (来自 $source，务必遵守):\n$capped"
-        }
-
-        private fun readRuleText(file: File): String? = try {
-            // 这里只兜底读取上限，不做可见截断：可见截断在 renderRule 里按行做，切在这里会切在字符中间。
-            file.readText().take(RuleBudget.FILE_READ_CHARS)
-        } catch (e: Exception) {
-            FileLogger.w(TAG, "读取规则失败 ${file.absolutePath}: ${e.message}", e)
-            null
-        }
     }
 
     /**
@@ -307,14 +213,10 @@ class SystemPromptProvider @Inject constructor(
      * `prompts/agent/workspace-<type>.md`；未识别出类型时不注入。
      */
     private inner class WorkspaceTypeSource : PromptSource {
-        private val cachedByType = ConcurrentHashMap<String, String>()
-
         override fun build(ctx: AgentContext): String? {
             if (ctx.projectRoot.isBlank()) return null
             val type = detectType(ctx.projectRoot) ?: return null
-            cachedByType[type]?.let { return it.ifEmpty { null } }
-            val body = resolvePrompt("agent/workspace-$type.md").replace(LEADING_COMMENT, "").trim()
-            cachedByType[type] = body
+            val body = resolvePrompt("agent/workspace-$type.md", ctx.projectRoot).replace(LEADING_COMMENT, "").trim()
             return body.ifEmpty { null }
         }
 
@@ -487,7 +389,7 @@ class SystemPromptProvider @Inject constructor(
 
         /** 系统提示词里只留记忆纪律这段静态规则：清单随记忆写入而变，留在 system 会打断输入缓存。 */
         override fun build(ctx: AgentContext): String? =
-            if (memoryMode(ctx.sessionId) == SessionMemoryMode.NORMAL) memoryDiscipline() else null
+            if (memoryMode(ctx.sessionId) == SessionMemoryMode.NORMAL) memoryDiscipline(ctx.projectRoot) else null
 
         /** 记忆清单正文：注入到当轮 user 消息前缀（见 [MemoryPrefixInjector]），不进 system。 */
         fun listContent(ctx: AgentContext): CachedList? {
@@ -512,15 +414,15 @@ class SystemPromptProvider @Inject constructor(
             } catch (e: Exception) { memories.size }
             val rendered = MemoryPromptRenderer.renderWithNames(memories)
             val content = MemoryPromptRenderer.withScaleNotice(rendered.content, rendered.names.size, totalInScope)
-            val snapshot = CachedList(query, content, mode, rendered.names, revision)
+            val snapshot = CachedList(query, content, mode, rendered.names, revision, rendered.inlineKeys)
             cachedByKey[key] = snapshot
             trimIfNeeded()
             return snapshot
         }
 
         /** 记忆纪律正文（静态规则，留在 system 里）。 */
-        private fun memoryDiscipline(): String? =
-            resolvePrompt(MEMORY_DISCIPLINE_FILE).replace(LEADING_COMMENT, "").trim().ifEmpty { null }
+        private fun memoryDiscipline(projectRoot: String): String? =
+            resolvePrompt(MEMORY_DISCIPLINE_FILE, projectRoot).replace(LEADING_COMMENT, "").trim().ifEmpty { null }
 
         private fun trimIfNeeded() {
             if (cachedByKey.size > SOURCE_CACHE_LIMIT) cachedByKey.clear()
@@ -540,7 +442,8 @@ class SystemPromptProvider @Inject constructor(
      * 放外层而不是 [MemoryListSource] 里——那是 inner class，Kotlin 不允许在它内部再声明 class。
      */
     private data class CachedList(
-        val query: String, val content: String, val mode: SessionMemoryMode, val names: List<String>, val revision: Long
+        val query: String, val content: String, val mode: SessionMemoryMode, val names: List<String>, val revision: Long,
+        val inlineKeys: List<Pair<String, String>>
     )
 
     private val staticRuleSource = StaticRuleSource()
@@ -631,11 +534,6 @@ class SystemPromptProvider @Inject constructor(
     private val customDir: File
         get() = File(containerInstaller.aharouDir, "prompts.custom")
 
-    /** 自定义目录顶层数字片段（数字身份 → 文件），进程内只扫一次（重启 App 才刷新）。 */
-    private val customFragmentsByNumber: Map<Int, File> by lazy {
-        PromptFragmentResolver.numberedFragments(customDir).toMap()
-    }
-
     fun findAgentDefinitionIncludingDisabled(name: String): AgentDefinition? =
         agentDefinitionRepository.findIncludingDisabled(name)
 
@@ -673,7 +571,7 @@ class SystemPromptProvider @Inject constructor(
             subAgentsContent,
             projectRules,
             effectiveWorkspaceContent,
-            currentDate(),
+            if (timeContent == null) "" else currentDate(),
             rulesContent
         )
 
@@ -745,7 +643,7 @@ class SystemPromptProvider @Inject constructor(
             subAgentsContent,
             projectRules,
             workspaceContent,
-            currentDate(),
+            if (timeContent == null) "" else currentDate(),
             rulesContent
         )
         val assembled = rendered + PromptTailAssembler.render(
@@ -804,7 +702,11 @@ class SystemPromptProvider @Inject constructor(
         // 与主代理同一套区块开关：设置里关掉的区块，子代理不能照样带全（并发多个时成倍消耗）。
         val skills = gate(InjectionBlock.SKILLS, offBlocks) { activeSkillsSource.build(agentContext) }
         // 按需规则清单：子代理只在自身提示词写了 {{AICODE_RULES}} 时才看得到，同样受区块开关控制。
-        val rules = if (RULES_VAR in raw) gate(InjectionBlock.RULES, offBlocks) {
+        val references = PromptVars.references(raw)
+        val projectRules = projectRuleSource.build(agentContext)
+        val workspace = gate(InjectionBlock.WORKSPACE, offBlocks) { workspaceSource.build(agentContext) }
+        val timeEnabled = InjectionBlock.TIME.key !in offBlocks
+        val rules = if (RULES_VAR in references) gate(InjectionBlock.RULES, offBlocks) {
             availableRulesSource.build(agentContext)
         } else null
         return buildString {
@@ -813,21 +715,23 @@ class SystemPromptProvider @Inject constructor(
                     raw,
                     skills,
                     memories,
-                    subAgentListSource.build(agentContext),
-                    projectRuleSource.build(agentContext),
-                    workspaceSource.build(agentContext),
-                    currentDate(),
+                    if (SUBAGENTS_VAR in references) gate(InjectionBlock.SUB_AGENTS, offBlocks) {
+                        subAgentListSource.build(agentContext)
+                    } else null,
+                    projectRules,
+                    workspace.orEmpty(),
+                    if (timeEnabled) currentDate() else "",
                     rules
                 )
             )
 
-            if (InjectPart.SKILLS in definition.inject && SKILLS_VAR !in raw) {
+            if (InjectPart.SKILLS in definition.inject && SKILLS_VAR !in references) {
                 skills?.let {
                     append("\n\n")
                     append(it)
                 }
             }
-            if (InjectPart.MEMORY in definition.inject && MEMORY_VAR !in raw) {
+            if (InjectPart.MEMORY in definition.inject && MEMORY_VAR !in references) {
                 memories?.let {
                     append("\n\n")
                     append(it)
@@ -836,18 +740,18 @@ class SystemPromptProvider @Inject constructor(
             // 项目规则（AGENTS.md 里的数据红线、禁改路径）是安全底线，**不受 InjectPart 控制**：
             // 子代理手里就有 shell 与写文件能力，看不到红线就是「不知道规矩就动手」。
             // 想调整内容就改 AGENTS.md，不要在角色定义里关掉它。
-            if (PROJECT_RULES_VAR !in raw) {
-                projectRuleSource.build(agentContext)?.let {
+            if (PROJECT_RULES_VAR !in references) {
+                projectRules?.let {
                     append("\n\n")
                     append(it)
                 }
             }
 
-            if (WORKSPACE_VAR !in raw) {
+            if (!workspace.isNullOrBlank() && WORKSPACE_VAR !in references) {
                 append("\n\n")
-                append(workspaceSource.build(agentContext))
+                append(workspace)
             }
-            if (DATE_VAR !in raw) {
+            if (timeEnabled && DATE_VAR !in references) {
                 append("\n\n")
                 append(currentTimeSource.build(agentContext))
             }
@@ -858,7 +762,6 @@ class SystemPromptProvider @Inject constructor(
         }
     }
 
-    /** 把片段里的 `{{AICODE_*}}` 占位符替换为真实内容；未出现的占位符保持原样，不影响 `{{INSTRUCTION}}` 等其它占位符。 */
     /** 动态区块被用户关掉时整段返回 null，注入侧据此跳过；[build] 只在真正需要时才执行。 */
     private fun <T> gate(block: InjectionBlock, disabled: Set<String>, build: () -> T?): T? =
         if (block.key in disabled) null else build()
@@ -873,15 +776,10 @@ class SystemPromptProvider @Inject constructor(
         date: String,
         rules: String? = null
     ): String {
-        var out = text
-        out = out.replace(SKILLS_VAR, skills.orEmpty())
-        out = MemoryPromptRenderer.expandOnce(out, MEMORY_VAR, memories)
-        out = out.replace(SUBAGENTS_VAR, subAgents.orEmpty())
-        out = out.replace(PROJECT_RULES_VAR, projectRules.orEmpty())
-        out = out.replace(WORKSPACE_VAR, workspace)
-        out = out.replace(DATE_VAR, date)
-        out = MemoryPromptRenderer.expandOnce(out, RULES_VAR, rules)
-        return out
+        return PromptVars.expand(text, mapOf(
+            SKILLS_VAR to skills, MEMORY_VAR to memories, SUBAGENTS_VAR to subAgents,
+            PROJECT_RULES_VAR to projectRules, WORKSPACE_VAR to workspace, DATE_VAR to date, RULES_VAR to rules
+        ))
     }
 
     private fun currentDate(): String =
@@ -897,7 +795,7 @@ class SystemPromptProvider @Inject constructor(
      *
      * 实现已抽到 [PromptFileResolver]，这里只做委托。
      */
-    fun resolvePrompt(name: String): String = promptFileResolver.resolve(name)
+    fun resolvePrompt(name: String, projectRoot: String? = null): String = promptFileResolver.resolve(name, projectRoot)
 
     /**
      * 当轮 user 消息前缀里的记忆清单（[InjectionBlock.MEMORIES] 关掉或子代理未声明记忆时为空）。
@@ -911,10 +809,12 @@ class SystemPromptProvider @Inject constructor(
     internal fun memoryMode(sessionId: String?) = memoryPolicy.effectiveMode(sessionId)
 
     // 预算预览可能多次发生，不能因此改变界面上的「上次注入」。
-    internal class RequestMemory(val content: String, val names: List<String>)
+    internal class RequestMemory(
+        val content: String, val names: List<String>, val inlineKeys: List<Pair<String, String>> = emptyList()
+    )
 
     internal fun requestMemory(ctx: AgentContext): RequestMemory? =
-        memorySnapshot(ctx)?.let { RequestMemory(it.content, it.names) }
+        memorySnapshot(ctx)?.let { RequestMemory(it.content, it.names, it.inlineKeys) }
 
     /**
      * 当轮易变附加上下文（今日日志尾巴 + 当轮匹配规则正文 + 共享区信箱未读消息）。
@@ -931,8 +831,9 @@ class SystemPromptProvider @Inject constructor(
         }
     }
 
-    internal fun recordMemoryInjection(ctx: AgentContext, names: List<String>) {
+    internal fun recordMemoryInjection(ctx: AgentContext, names: List<String>, inlineKeys: List<Pair<String, String>> = emptyList()) {
         memoryPolicy.recordInjection(ctx.sessionId, names)
+        memoryRepository.recordInlineUsage(inlineKeys)
     }
 
 
@@ -947,44 +848,13 @@ class SystemPromptProvider @Inject constructor(
         memoryListSource.invalidate(SourceCacheKey(sessionId, projectRoot.orEmpty()))
     }
 
-    private fun readFileOrNull(file: File?): String? {
-        if (file == null || !file.isFile) return null
-        return try {
-            file.bufferedReader().use { it.readText() }
-        } catch (e: Exception) {
-            FileLogger.w(TAG, "读取提示词失败 ${file.name}: ${e.message}", e)
-            null
-        }
-    }
-
     private companion object {
         const val TAG = "SystemPromptProvider"
-        const val AGENTS_FILE = "AGENTS.md"
-        const val CLAUDE_FILE = "CLAUDE.md"
-
-        /** 第三级回退：前两份都没有时读它。 */
-        const val RULES_FILE = "rules.md"
-
-        /** 规则片段目录：目录内每个 `*.md` 都当成一段规则，按文件名顺序接在主规则之后。 */
-        const val RULES_DIR = "rules.d"
         const val SUBAGENT_BASE_FILE = "agent/subagent-base.md"
         const val MEMORY_DISCIPLINE_FILE = "agent/memory-discipline.md"
         /** 会话级缓存 key 数量上限：超过后整体清空，仅防长期累积；正常会话数远小于此。 */
         const val SOURCE_CACHE_LIMIT = 32
         val LEADING_COMMENT = Regex("(?s)^\\s*<!--.*?-->\\s*")
-
-        /** 内置静态基线：数字身份 → 规范文件名，决定默认拼接顺序。 */
-        val BASE_FRAGMENTS = linkedMapOf(
-            0 to "00-identity.md",
-            10 to "10-communication.md",
-            15 to "15-project-rules.md",
-            20 to "20-coding-discipline.md",
-            30 to "30-comments.md",
-            40 to "40-approach.md",
-            50 to "50-safety.md",
-            60 to "60-tools-and-paths.md",
-            70 to "70-skills-and-mcp.md"
-        )
 
         // 片段里可用的运行期变量，渲染时替换为真实内容；字面量集中在 [PromptVars]，勿在此重复定义
         const val SKILLS_VAR = PromptVars.SKILLS_VAR

@@ -23,6 +23,23 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+
+internal fun syncChild(root: File, parent: File, name: String): File? {
+    if (name.isEmpty() || name == "." || name == ".." || name.any { it in "/\\\u0000\r\n" }) return null
+    val file = File(parent, name)
+    return runCatching {
+        val relative = root.absoluteFile.toPath().relativize(file.absoluteFile.toPath())
+        val expected = root.canonicalFile.toPath().resolve(relative)
+        file.takeIf {
+            relative.none { part -> part.toString() == ".." } &&
+                file.absoluteFile.toPath().normalize() == file.absoluteFile.toPath() &&
+                !java.nio.file.Files.isSymbolicLink(file.toPath()) && file.canonicalFile.toPath() == expected
+        }
+    }.getOrNull()
+}
 
 class SyncEngine(
     private val mount: com.aharou.feature.workspace.domain.model.RemoteMount,
@@ -48,10 +65,13 @@ class SyncEngine(
         private val HEX = "0123456789abcdef".toCharArray()
     }
 
+    // 监听可能在临时文件改名后才送达，不能把它当作用户删文件的指令回传。
+    private val pullPrefix = ".pull-${java.util.UUID.randomUUID()}-"
     private val customIgnores = ignoredPatternsStr.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
     private var gitIgnorePatterns = emptyList<String>()
 
     private fun isIgnored(path: String): Boolean {
+        if (path.endsWith(".part") && path.substringAfterLast('/').startsWith(pullPrefix)) return true
         // 统一转为「相对挂载根」的路径段再匹配：GitIgnoreMatcher 契约是相对路径段，
         // 直接传宿主/远程绝对路径会让前缀段参与匹配，可能误命中（如 gitignore 写了 `data` 而
         // 宿主路径恰好有 /data 前缀）。本地路径剥 localMountPath，远程路径剥 remotePath。
@@ -213,38 +233,63 @@ class SyncEngine(
             throw IllegalStateException("Client not connected")
         }
         val localRoot = File(mount.localMountPath)
-        if (!localRoot.exists()) {
-            localRoot.mkdirs()
+        if (!localRoot.isDirectory && !localRoot.mkdirs() && !localRoot.isDirectory) {
+            throw IOException(localRoot.name)
         }
-        
-        // 简单递归下载实现
+
+        var failures = 0
+        var downloaded = 0
         suspend fun pull(remoteDir: String, localDir: File) {
             val files = syncClient.listFiles(remoteDir)
             for (file in files) {
                 currentCoroutineContext().ensureActive()
-                if (isIgnored("$remoteDir/${file.name}")) continue
+                val lFile = syncChild(localRoot, localDir, file.name)
+                if (lFile == null) {
+                    failures++
+                    FileLogger.w(TAG, "Sync: 无效下载路径")
+                    continue
+                }
                 val rPath = "$remoteDir/${file.name}"
-                val lFile = File(localDir, file.name)
-                if (file.isDirectory) {
-                    lFile.mkdirs()
-                    pull(rPath, lFile)
-                } else {
-                    try {
-                        syncClient.downloadFile(rPath, lFile.absolutePath)
+                if (isIgnored(rPath)) continue
+                try {
+                    if (file.isDirectory) {
+                        if (!lFile.isDirectory && !lFile.mkdirs()) throw java.io.IOException(lFile.name)
+                        pull(rPath, lFile)
+                    } else {
+                        val temp = File.createTempFile(pullPrefix, ".part", localDir)
+                        try {
+                            syncClient.downloadFile(rPath, temp.absolutePath)
+                            currentCoroutineContext().ensureActive()
+                            // 网络等待期间本地路径可能已经变化，短读和目录冲突都不能覆盖原件。
+                            if (syncChild(localRoot, localDir, file.name) != lFile || lFile.isDirectory ||
+                                syncChild(localRoot, localDir, temp.name) != temp || !temp.isFile ||
+                                (file.size >= 0L && temp.length() != file.size)
+                            ) {
+                                failures++
+                                FileLogger.w(TAG, "Sync: 下载文件校验失败 $rPath")
+                                continue
+                            }
+                            Files.move(temp.toPath(), lFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                        } finally {
+                            if (syncChild(localRoot, localDir, temp.name) == temp && temp.isFile) temp.delete()
+                        }
+                        downloaded++
                         fingerprints[relativeKey(lFile.absolutePath)] =
                             FileFingerprint(lFile.length(), lFile.lastModified(), null)
                         delay(FILE_SYNC_DELAY_MS)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        FileLogger.e(TAG, "Download Error for $rPath: ${e.message}")
-                        if (e !is RemoteFileRejectedException) forceReconnect()
                     }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    failures++
+                    FileLogger.e(TAG, "Download Error for $rPath: ${e.message}")
+                    if (e !is RemoteFileRejectedException) forceReconnect()
                 }
             }
         }
         pull(mount.remotePath, localRoot)
         saveIndex()
+        if (failures != 0) throw java.io.IOException("Downloaded: $downloaded; failed: $failures")
     }
 
     /**
@@ -261,7 +306,7 @@ class SyncEngine(
             val files = localDir.listFiles() ?: return
             for (file in files) {
                 currentCoroutineContext().ensureActive()
-                if (isIgnored(file.absolutePath)) continue
+                if (syncChild(localRoot, localDir, file.name) == null || isIgnored(file.absolutePath)) continue
                 val rPath = "$remoteDir/${file.name}"
                 if (file.isDirectory) {
                     // 远程目录可能已由先前同步创建，已存在时报错可忽略。
@@ -318,8 +363,10 @@ class SyncEngine(
     private suspend fun handleLocalChange(localPath: String) {
         if (isIgnored(localPath)) return
         val file = File(localPath)
-        // 计算对应的远程路径
-        val relativePath = localPath.removePrefix(mount.localMountPath).removePrefix("/")
+        val root = File(mount.localMountPath).absoluteFile
+        val parent = file.absoluteFile.parentFile ?: return
+        if (syncChild(root, parent, file.name) != file.absoluteFile) return
+        val relativePath = file.absoluteFile.relativeTo(root).invariantSeparatorsPath
         val remotePath = "${mount.remotePath}/$relativePath"
 
         try {

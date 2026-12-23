@@ -1,11 +1,13 @@
 package com.aharou.feature.agent.data
 
 import com.aharou.core.config.ConfigError
+import com.aharou.core.config.ConfigField
 import com.aharou.core.config.ConfigRegistry
 import com.aharou.core.config.ConfigSchema
 import com.aharou.core.config.ConfigValue
 import com.aharou.core.config.fields.ClosureField
 import com.aharou.core.config.fields.ReadOnlyField
+import com.aharou.feature.agent.domain.prompt.RuleBudget
 import com.aharou.feature.agent.domain.rule.RuleFileRepository
 import com.aharou.feature.workspace.data.repository.WorkspaceRepository
 import javax.inject.Inject
@@ -28,22 +30,25 @@ class ConfigRuleFields @Inject constructor(
 ) {
 
     fun registerInto(registry: ConfigRegistry) {
-        registry.register(
+        fun registerRule(field: ClosureField) = registry.register(RuleConfigField(field, rules, workspaceRepository))
+        registerRule(
             ClosureField(
                 path = "rules.global",
                 displayName = "全局规则",
                 description = "所有工作区共用的规则正文，写在 ~/.aharou/AGENTS.md（目录里已有 CLAUDE.md / rules.md 时写回生效那一份）；空串表示清空。每轮对话都会注入，只放常驻约定。",
-                valueSchema = ConfigSchema.Str(maxLength = MAX_CHARS),
+                // 保留原写入能力。注入上限只用于诊断，不能阻止保存超出常驻份额的原稿。
+                valueSchema = ConfigSchema.Str(maxLength = 32_000),
                 reader = { ConfigValue.Str(rules.readGlobal().content) },
-                writer = { value -> rules.saveGlobal(strOf(value)) }
+                writer = { value -> rules.saveGlobal(ruleText(value)) }
             )
         )
-        registry.register(
+        registerRule(
             ClosureField(
                 path = "rules.project",
                 displayName = "项目规则",
                 description = "当前工作区的规则正文，写在 <工作区>/AGENTS.md（同目录有 CLAUDE.md / rules.md 时写回生效那一份）；没有选中工作区时写入会报错。",
-                valueSchema = ConfigSchema.Str(maxLength = MAX_CHARS),
+                // 项目注入还会扣除全局实际用量；字段注册时无法预知本轮使用的全局规则和片段。
+                valueSchema = ConfigSchema.Str(maxLength = RuleBudget.TOTAL_CHARS),
                 reader = {
                     val root = workspaceRepository.currentPath()
                     val content = root.takeIf { it.isNotBlank() }?.let { rules.readProject(it)?.content }
@@ -52,7 +57,7 @@ class ConfigRuleFields @Inject constructor(
                 writer = { value ->
                     val root = workspaceRepository.currentPath()
                     if (root.isBlank()) throw ConfigError.InvalidValue("当前没有选中工作区，无法写项目规则")
-                    rules.saveProject(root, strOf(value))
+                    rules.saveProject(root, ruleText(value))
                 }
             )
         )
@@ -75,11 +80,39 @@ class ConfigRuleFields @Inject constructor(
         )
     }
 
-    private fun strOf(value: ConfigValue): String =
+    private fun ruleText(value: ConfigValue): String =
         (value as? ConfigValue.Str)?.value ?: throw ConfigError.TypeMismatch("string")
+}
 
-    private companion object {
-        /** 与注入侧的单文件上限一致：写得更长也不会被注入，索性挡在写入口。 */
-        const val MAX_CHARS = 32_000
+internal class RuleConfigField(
+    field: ClosureField,
+    private val rules: RuleFileRepository,
+    private val workspaceRepository: WorkspaceRepository,
+) : ConfigField by field {
+    fun budgetNotice(): String = try {
+        val project = rules.projectDir(workspaceRepository.currentPath())
+        val rendered = RuleBudget.render(RuleBudget.resolve(rules.globalDir()), RuleBudget.resolve(project))
+        buildString {
+            append("按当前文件估算，开启规则注入时（含片段）：")
+            append(rendered.global.notice("全局"))
+            if (project != null) append("；").append(rendered.project.notice("项目"))
+        }
+    } catch (_: Exception) {
+        "规则已保存，暂时无法核算注入预算"
+    }
+
+    private fun RuleBudget.Layer.notice(name: String): String = buildString {
+        append("$name 可用 $budget 字符，正文")
+        if (partial || readFailed) append("至少")
+        append(" $bodyChars 字符")
+        if (bodyChars > budget) {
+            append("，超出")
+            if (partial || readFailed) append("至少")
+            append(" ${bodyChars - budget} 字符，注入将截断，原稿保留")
+        } else if (!partial && !readFailed) {
+            append("，剩余 ${budget - bodyChars} 字符")
+        }
+        if (partial) append("（仅读取预算范围内的内容）")
+        if (readFailed) append("（部分文件读取失败）")
     }
 }

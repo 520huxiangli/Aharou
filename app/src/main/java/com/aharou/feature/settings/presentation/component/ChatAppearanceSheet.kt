@@ -64,7 +64,7 @@ import kotlin.math.roundToInt
 internal fun ChatAppearanceSheet(
     current: ChatAppearance,
     onDismiss: () -> Unit,
-    onSave: (ChatAppearance) -> Unit
+    onSave: suspend (ChatAppearance) -> String?
 ) {
     // MaterialTheme 只能在 Composable 上下文读，先取出来再交给 remember。
     val skinUserBubble = MaterialTheme.colorScheme.primaryContainer
@@ -97,25 +97,18 @@ internal fun ChatAppearanceSheet(
     var bgPath by remember { mutableStateOf(current.backgroundImagePath) }
     var bgBlur by remember { mutableFloatStateOf(current.backgroundBlurDp.toFloat()) }
     var bgDim by remember { mutableFloatStateOf(current.backgroundDim) }
+    var pendingImage by remember { mutableStateOf<Uri?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    val hasBackground = pendingImage != null || bgPath != null
     val bgPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) {
-            scope.launch {
-                saveChatBackground(context, uri)?.let { saved ->
-                    // 只留最新一张：旧图不删会随换背景不断堆积
-                    backgroundDir(context).listFiles()?.forEach { file ->
-                        if (file.name != saved) file.delete()
-                    }
-                    bgPath = saved
-                }
-            }
-        }
+        if (uri != null) pendingImage = uri
     }
 
     val userColor = colorFromHsl(userHue, userSaturation, userLightness)
     val assistantColor = colorFromHsl(assistantHue, assistantSaturation, assistantLightness)
     val corner = cornerDp.roundToInt()
 
-    AdaptiveModalBottomSheet(onDismissRequest = onDismiss) {
+    AdaptiveModalBottomSheet(onDismissRequest = { if (!saving) onDismiss() }) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -200,22 +193,22 @@ internal fun ChatAppearanceSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                TextButton(onClick = {
+                TextButton(enabled = !saving, onClick = {
                     bgPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                 }) {
                     Text(
                         stringResource(
-                            if (bgPath == null) R.string.chat_background_pick else R.string.chat_background_change
+                            if (!hasBackground) R.string.chat_background_pick else R.string.chat_background_change
                         )
                     )
                 }
-                if (bgPath != null) {
-                    TextButton(onClick = { bgPath = null }) {
+                if (hasBackground) {
+                    TextButton(enabled = !saving, onClick = { pendingImage = null; bgPath = null }) {
                         Text(stringResource(R.string.chat_background_clear))
                     }
                 }
             }
-            if (bgPath != null) {
+            if (hasBackground) {
                 // 模糊靠 RenderEffect，只有 Android 12+ 才有；低版本会忽略，只靠压暗
                 Text(
                     text = "${stringResource(R.string.chat_background_blur)} · ${bgBlur.roundToInt()}",
@@ -236,12 +229,13 @@ internal fun ChatAppearanceSheet(
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                TextButton(onClick = onDismiss) {
+                TextButton(enabled = !saving, onClick = onDismiss) {
                     Text(stringResource(R.string.skin_editor_cancel))
                 }
-                TextButton(onClick = {
-                    onSave(
-                        current.copy(
+                TextButton(enabled = !saving, onClick = {
+                    if (saving) return@TextButton
+                    saving = true
+                    val next = current.copy(
                             compactMessages = compactMessages,
                             userBubbleFollowsSkin = userFollows,
                             userBubbleColor = userColor.toArgb().toLong() and 0xFFFFFFFFL,
@@ -255,7 +249,25 @@ internal fun ChatAppearanceSheet(
                             backgroundBlurDp = bgBlur.roundToInt(),
                             backgroundDim = bgDim
                         )
-                    )
+                    scope.launch {
+                        var stagedPath: String? = null
+                        try {
+                            val path = pendingImage?.let { saveChatBackground(context, it).also { saved -> stagedPath = saved } } ?: next.backgroundImagePath
+                            val previous = onSave(next.copy(backgroundImagePath = path))
+                            if (previous != null && previous != path && previous.matches(Regex("bg_[0-9]+\\.img"))) {
+                                withContext(Dispatchers.IO) { runCatching { File(backgroundDir(context), previous).delete() } }
+                            }
+                            onDismiss()
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            stagedPath?.let { File(backgroundDir(context), it).delete() }
+                            throw e
+                        } catch (_: Exception) {
+                            stagedPath?.let { File(backgroundDir(context), it).delete() }
+                            android.widget.Toast.makeText(context, R.string.editor_save_failed, android.widget.Toast.LENGTH_LONG).show()
+                        } finally {
+                            saving = false
+                        }
+                    }
                 }) {
                     Text(
                         text = stringResource(R.string.skin_editor_save),
@@ -384,13 +396,18 @@ private fun backgroundDir(context: Context): File =
  *
  * 不存 content:// URI：读权限是临时的，重启或清缓存后大概率失效，背景会变空白。
  */
-private suspend fun saveChatBackground(context: Context, uri: Uri): String? = withContext(Dispatchers.IO) {
-    runCatching {
-        val name = "bg_${System.currentTimeMillis()}.img"
-        val target = File(backgroundDir(context), name)
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            target.outputStream().use { output -> input.copyTo(output) }
-        } ?: return@runCatching null
-        name
-    }.getOrNull()
+private suspend fun saveChatBackground(context: Context, uri: Uri): String = withContext(Dispatchers.IO) {
+    val target = File.createTempFile("bg_", ".img", backgroundDir(context))
+    try {
+        checkNotNull(context.contentResolver.openInputStream(uri)).use { input ->
+            target.outputStream().use { output -> check(input.copyTo(output) > 0) }
+        }
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(target.path, bounds)
+        check(bounds.outWidth > 0 && bounds.outHeight > 0)
+        target.name
+    } catch (e: Exception) {
+        target.delete()
+        throw e
+    }
 }

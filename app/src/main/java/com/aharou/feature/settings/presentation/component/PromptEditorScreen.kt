@@ -24,6 +24,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -54,7 +55,8 @@ internal fun PromptEditorScreen(
     initialContent: String,
     initialScope: PromptFragmentSource,
     hasWorkspace: Boolean,
-    onSave: (number: Int, title: String, scope: PromptFragmentSource, content: String) -> Unit,
+    loading: Boolean,
+    onSave: (number: Int, title: String, scope: PromptFragmentSource, content: String, onResult: (Boolean) -> Unit) -> Unit,
     onNavigateBack: () -> Unit
 ) {
     var numberText by rememberSaveable { mutableStateOf(if (isNew) "" else "%02d".format(initialNumber)) }
@@ -62,12 +64,14 @@ internal fun PromptEditorScreen(
     var description by rememberSaveable { mutableStateOf(initialDescription) }
     var content by rememberSaveable { mutableStateOf(initialContent) }
     var scopeIsProject by rememberSaveable { mutableStateOf(initialScope == PromptFragmentSource.PROJECT) }
+    var saving by remember { mutableStateOf(false) }
+    var saveFailed by rememberSaveable { mutableStateOf(false) }
 
     val number = numberText.toIntOrNull()
     val numberValid = number != null && number in 0..99
-    val canSave = numberValid && title.isNotBlank()
+    val canSave = numberValid && title.isNotBlank() && !loading
 
-    BackHandler { onNavigateBack() }
+    BackHandler { if (!saving) onNavigateBack() }
 
     Scaffold(
         containerColor = settingsPageBackground(),
@@ -85,20 +89,27 @@ internal fun PromptEditorScreen(
                     titleContentColor = MaterialTheme.colorScheme.onBackground
                 ),
                 navigationIcon = {
-                    IconButton(onClick = onNavigateBack) {
+                    IconButton(enabled = !saving && !loading, onClick = onNavigateBack) {
                         Icon(FeatherIcons.ArrowLeft, contentDescription = stringResource(R.string.common_back))
                     }
                 },
                 actions = {
                     TextButton(
-                        enabled = canSave,
+                        enabled = canSave && !saving,
                         onClick = {
+                            if (saving) return@TextButton
+                            saving = true
+                            saveFailed = false
                             onSave(
                                 number ?: 0,
                                 title.trim(),
                                 if (scopeIsProject) PromptFragmentSource.PROJECT else PromptFragmentSource.GLOBAL,
                                 PromptFragment.composeContent(description, content)
-                            )
+                            ) { saved ->
+                                saving = false
+                                saveFailed = !saved
+                                if (saved) onNavigateBack()
+                            }
                         }
                     ) {
                         Text(stringResource(R.string.common_save))
@@ -118,6 +129,11 @@ internal fun PromptEditorScreen(
                 .padding(bottom = Spacing.xl),
             verticalArrangement = Arrangement.spacedBy(Spacing.sm)
         ) {
+            if (saveFailed) Text(
+                text = stringResource(R.string.editor_save_failed),
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodyMedium
+            )
             SettingsGroupHeader(text = stringResource(R.string.prompts_field_basic))
             SettingsGroup {
                 Column(
@@ -125,6 +141,7 @@ internal fun PromptEditorScreen(
                     verticalArrangement = Arrangement.spacedBy(Spacing.md)
                 ) {
                     AppTextField(
+                        enabled = !saving && !loading,
                         value = numberText,
                         onValueChange = { new -> numberText = new.filter { it.isDigit() }.take(2) },
                         label = stringResource(R.string.prompts_field_number),
@@ -132,6 +149,7 @@ internal fun PromptEditorScreen(
                         singleLine = true
                     )
                     AppTextField(
+                        enabled = !saving && !loading,
                         value = title,
                         onValueChange = { title = it },
                         label = stringResource(R.string.prompts_field_title),
@@ -149,12 +167,13 @@ internal fun PromptEditorScreen(
                         )
                         FilterChip(
                             selected = scopeIsProject,
-                            enabled = hasWorkspace,
+                            enabled = hasWorkspace && !saving && !loading,
                             onClick = { scopeIsProject = true },
                             label = { Text(stringResource(R.string.subagent_scope_project)) }
                         )
                         FilterChip(
                             selected = !scopeIsProject,
+                            enabled = !saving && !loading,
                             onClick = { scopeIsProject = false },
                             label = { Text(stringResource(R.string.subagent_scope_global)) }
                         )
@@ -165,6 +184,7 @@ internal fun PromptEditorScreen(
             SettingsGroupHeader(text = stringResource(R.string.prompts_field_summary))
             SettingsGroup {
                 AppTextField(
+                    enabled = !saving && !loading,
                     value = description,
                     onValueChange = { description = it },
                     placeholder = stringResource(R.string.prompts_field_summary_placeholder),
@@ -178,6 +198,7 @@ internal fun PromptEditorScreen(
             SettingsGroupHeader(text = stringResource(R.string.prompts_field_content))
             SettingsGroup {
                 AppTextField(
+                    enabled = !saving && !loading,
                     value = content,
                     onValueChange = { content = it },
                     placeholder = stringResource(R.string.prompts_field_content_placeholder),

@@ -36,8 +36,35 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
+import java.security.MessageDigest
 import java.util.UUID
 import javax.inject.Inject
+
+internal fun collectionAuditEntry(
+    path: String, childId: String?, adding: Boolean, status: ConfigAuditStatus,
+): ConfigAuditEntry {
+    // 子项 ID 可能就是账号、主机名等原始输入；按集合生成稳定指纹，未实际新增时不猜测 ID。
+    val marker = childId?.takeIf { it.isNotBlank() }?.let {
+        val digest = MessageDigest.getInstance("SHA-256").digest("$path\u0000$it".toByteArray())
+        digest.take(10).joinToString("") { byte -> "%02x".format(byte) }
+    }
+    val hidden = "\"••• (hidden)\""
+    val now = System.currentTimeMillis()
+    return ConfigAuditEntry(
+        id = UUID.randomUUID().toString(),
+        at = now,
+        actor = ConfigAuditActor.AGENT,
+        sessionId = null,
+        scope = path.substringBefore('.'),
+        key = marker?.let { "$path.#$it" } ?: path,
+        oldValueJSON = if (adding) "null" else hidden,
+        newValueJSON = if (adding) hidden else "null",
+        confirmedAt = if (status == ConfigAuditStatus.APPLIED) now else null,
+        status = status,
+        revertOf = null,
+        caption = if (adding) "集合新增；内容未记录" else "集合删除；内容未记录",
+    )
+}
 
 internal fun JsonObjectBuilder.putConfigReadValue(path: String, value: ConfigValue, sensitive: Boolean) {
     put("value", value.maskedForDisplay(sensitive).jsonString())
@@ -414,8 +441,9 @@ class ConfigTool @Inject constructor(
                     field, displayOld, displayNew, ConfigAuditStatus.APPLIED, System.currentTimeMillis(),
                     if (outcome.auto) ConfigConfirmationGate.AUTO_APPROVE_CAPTION else null,
                 )
+                val budget = (field as? com.aharou.feature.agent.data.RuleConfigField)?.budgetNotice()
                 ToolResult.Success(buildJsonObject {
-                    put("message", "已修改 ${field.path}${approvalNote(outcome.auto)}")
+                    put("message", "已修改 ${field.path}${approvalNote(outcome.auto)}" + (budget?.let { "；$it" } ?: ""))
                     put("value", displayNew.jsonString())
                 })
             }
@@ -466,15 +494,12 @@ class ConfigTool @Inject constructor(
             oldDisplay = "—",
             newDisplay = preview(ConfigValue.Str(display)),
             verb = "新增",
-            risk = if (vpnCollection) ConfigRisk.SENSITIVE else if (autoMode && !ConfigAutoApprovePolicy.isSensitivePath(basePath)) {
-                ConfigRisk.NORMAL
-            } else {
-                coll.risk
-            },
+            risk = if (vpnCollection) ConfigRisk.SENSITIVE else coll.risk,
         )
         val change = PendingConfigChange(
             items = listOf(item),
             caption = "Aharou 想新增一项${coll.displayName}",
+            alwaysConfirm = true,
         )
         return when (val outcome = ConfigConfirmationGate.requestConfirmation(change, autoMode)) {
             is ConfirmOutcome.Approved -> {
@@ -485,28 +510,23 @@ class ConfigTool @Inject constructor(
                 } else {
                     coll.add(payload)
                 }
-                if (vpnCollection) appendCollectionAudit(basePath, newId, ConfigAuditStatus.APPLIED, System.currentTimeMillis())
+                appendCollectionAudit(basePath, newId, adding = true, status = ConfigAuditStatus.APPLIED)
                 ToolResult.Success(buildJsonObject {
                     put("message", "已在 $basePath 新增一项${approvalNote(outcome.auto)}")
                     put("id", newId)
                 })
             }
             ConfirmOutcome.Rejected -> {
-                if (vpnCollection) appendCollectionAudit(basePath, "", ConfigAuditStatus.REJECTED, null)
+                appendCollectionAudit(basePath, null, adding = true, status = ConfigAuditStatus.REJECTED)
                 ToolResult.Error("用户驳回了这次新增：$basePath", "USER_REJECTED")
             }
             ConfirmOutcome.TimedOut -> {
-                if (vpnCollection) appendCollectionAudit(basePath, "", ConfigAuditStatus.TIMEOUT, null)
+                appendCollectionAudit(basePath, null, adding = true, status = ConfigAuditStatus.TIMEOUT)
                 ToolResult.Error("确认超时（120 秒），未新增：$basePath", "CONFIRM_TIMEOUT")
             }
         }
     }
 
-    /** 删除集合下的一项（按 id）。
-     *
-     * 与 set/add 不同，这里不写审计行——审计表以「字段路径 old→new」为粒度，
-     * 而删除的是一整条结构化记录，用同一形状记录反而会误导（见 [ConfigCollection] 首段说明）。
-     */
     private suspend fun removeChild(registry: ConfigRegistry, basePath: String, id: String, autoMode: Boolean): ToolResult {
         if (basePath.isBlank()) return ToolResult.Error("需要 path（集合名，如 providers）", "MISSING_PATH")
         if (id.isBlank()) return ToolResult.Error("remove 需要 id", "MISSING_ID")
@@ -523,56 +543,35 @@ class ConfigTool @Inject constructor(
             oldDisplay = preview(ConfigValue.Str(id)),
             newDisplay = "（已删除）",
             verb = "删除",
-            // 同 addChild：AUTO 模式下删集合项也不弹（否则远程协助彻底用不了）
-            risk = if (basePath == "network.vpn_profiles") ConfigRisk.SENSITIVE else if (autoMode && !ConfigAutoApprovePolicy.isSensitivePath("$basePath.$id")) {
-                ConfigRisk.NORMAL
-            } else {
-                coll.risk
-            },
+            risk = if (basePath == "network.vpn_profiles") ConfigRisk.SENSITIVE else coll.risk,
         )
         val change = PendingConfigChange(
             items = listOf(item),
             caption = "Aharou 想删除一项${coll.displayName}",
+            alwaysConfirm = true,
         )
         return when (val outcome = ConfigConfirmationGate.requestConfirmation(change, autoMode)) {
             is ConfirmOutcome.Approved -> {
                 coll.remove(id)
-                if (basePath == "network.vpn_profiles") {
-                    appendCollectionAudit(basePath, id, ConfigAuditStatus.APPLIED, System.currentTimeMillis())
-                }
+                appendCollectionAudit(basePath, id, adding = false, status = ConfigAuditStatus.APPLIED)
                 ToolResult.Success(buildJsonObject {
                     put("message", "已从 $basePath 删除 $id${approvalNote(outcome.auto)}")
                 })
             }
             ConfirmOutcome.Rejected -> {
-                if (basePath == "network.vpn_profiles") appendCollectionAudit(basePath, id, ConfigAuditStatus.REJECTED, null)
+                appendCollectionAudit(basePath, id, adding = false, status = ConfigAuditStatus.REJECTED)
                 ToolResult.Error("用户驳回了这次删除：$basePath.$id", "USER_REJECTED")
             }
             ConfirmOutcome.TimedOut -> {
-                if (basePath == "network.vpn_profiles") appendCollectionAudit(basePath, id, ConfigAuditStatus.TIMEOUT, null)
+                appendCollectionAudit(basePath, id, adding = false, status = ConfigAuditStatus.TIMEOUT)
                 ToolResult.Error("确认超时（120 秒），未删除：$basePath.$id", "CONFIRM_TIMEOUT")
             }
         }
     }
 
-    private fun appendCollectionAudit(path: String, id: String, status: ConfigAuditStatus, confirmedAt: Long?) {
+    private fun appendCollectionAudit(path: String, childId: String?, adding: Boolean, status: ConfigAuditStatus) {
         runCatching {
-            ConfigAuditLog.get().append(
-                ConfigAuditEntry(
-                    id = UUID.randomUUID().toString(),
-                    at = System.currentTimeMillis(),
-                    actor = ConfigAuditActor.AGENT,
-                    sessionId = null,
-                    scope = "network",
-                    key = path,
-                    oldValueJSON = if (id.isBlank()) "null" else "\"••• (hidden)\"",
-                    newValueJSON = if (status == ConfigAuditStatus.APPLIED && id.isNotBlank()) "\"••• (hidden)\"" else "null",
-                    confirmedAt = confirmedAt,
-                    status = status,
-                    revertOf = null,
-                    caption = "VPN 配置集合操作；来源内容未记录",
-                ),
-            )
+            ConfigAuditLog.get().append(collectionAuditEntry(path, childId, adding, status))
         }
     }
 
