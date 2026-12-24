@@ -166,7 +166,7 @@
 
 ## 10. 会话
 
-聊天外观的「紧凑消息布局」由 `ChatAppearanceSheet.kt` 提供，`config` 可读写 `chat.compact_messages`，默认关闭。
+聊天外观由 `ChatAppearanceSheet.kt` 提供。`config` 可读写 `chat.font_scale_percent`（消息字号，整数 70 至 200，默认 100，叠加系统字号）和 `chat.compact_messages`（紧凑消息布局，默认关闭）。
 
 外部分享由 `MainActivity.handleShareIntent` 接收，同一启动请求在界面重建时不重复导入，部分失败会显示失败数。重新生成保留原提问和新旧回答，轻点停止后不再派发下一轮动作。后台命令的结束通知归属发起会话。这些行为沿用现有入口，不增加工具或配置项。
 

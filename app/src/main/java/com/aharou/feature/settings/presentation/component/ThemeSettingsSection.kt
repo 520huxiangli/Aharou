@@ -212,10 +212,12 @@ internal fun ThemeSettingsSection(
                 modifier = Modifier.weight(1f)
             )
             Text(
-                text = if (chatAppearance.userBubbleFollowsSkin && !chatAppearance.assistantBubbleEnabled) {
-                    stringResource(R.string.chat_appearance_follow_skin)
-                } else {
-                    stringResource(R.string.skin_custom)
+                text = when {
+                    chatAppearance.fontScalePercent != ChatAppearance.DEFAULT_FONT_SCALE_PERCENT ->
+                        stringResource(R.string.settings_percent_value, chatAppearance.fontScalePercent)
+                    chatAppearance.userBubbleFollowsSkin && !chatAppearance.assistantBubbleEnabled ->
+                        stringResource(R.string.chat_appearance_follow_skin)
+                    else -> stringResource(R.string.skin_custom)
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant

@@ -122,6 +122,18 @@ class ConfigChatFields @Inject constructor(
             ),
         )
 
+        registry.register(
+            DataStoreIntField(
+                path = "chat.font_scale_percent",
+                displayName = "聊天字号（%）",
+                description = "在系统字号基础上调整聊天消息文字大小，默认 100%。",
+                flow = repository.settingsFlow.map { it.fontScalePercent },
+                setter = { value -> repository.update { it.copy(fontScalePercent = value) } },
+                minValue = ChatAppearance.FONT_SCALE_RANGE.first,
+                maxValue = ChatAppearance.FONT_SCALE_RANGE.last,
+            ),
+        )
+
         registry.register(DataStoreBoolField(
             path = "chat.compact_messages", displayName = "紧凑消息布局",
             description = "缩小消息留白，保留字号和完整内容。",

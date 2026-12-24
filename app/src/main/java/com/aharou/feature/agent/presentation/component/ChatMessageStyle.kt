@@ -37,10 +37,12 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
@@ -91,6 +93,16 @@ internal object ChatStyle {
 
 /** 聊天气泡外观由上层下发，避免每个消息行各自去读一遍偏好。 */
 val LocalChatAppearance = staticCompositionLocalOf { ChatAppearance() }
+
+@Composable
+internal fun chatMessageDensity(percent: Int): Density {
+    val system = LocalDensity.current
+    return remember(system, percent) {
+        // 只叠加字号，保留系统的屏幕密度和默认字体换算。
+        if (percent == ChatAppearance.DEFAULT_FONT_SCALE_PERCENT) system
+        else Density(system.density, system.fontScale * (percent / 100f))
+    }
+}
 
 /** 底色之上取对比色：亮度阈值法，用户选任何颜色文字都读得清。 */
 private fun bubbleContentColor(background: Color): Color =

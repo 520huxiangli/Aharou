@@ -43,8 +43,14 @@ data class ChatAppearance(
     val backgroundBlurDp: Int = 0,
     /** 背景压暗程度 0..1：背景图偏亮时靠它把正文衬出来。 */
     val backgroundDim: Float = 0f,
-    val compactMessages: Boolean = false
-)
+    val compactMessages: Boolean = false,
+    val fontScalePercent: Int = DEFAULT_FONT_SCALE_PERCENT
+) {
+    companion object {
+        const val DEFAULT_FONT_SCALE_PERCENT = 100
+        val FONT_SCALE_RANGE = 70..200
+    }
+}
 
 @Singleton
 class ChatAppearanceRepository @Inject constructor(
@@ -59,6 +65,7 @@ class ChatAppearanceRepository @Inject constructor(
         val ASSISTANT_COLOR = longPreferencesKey("bubble_assistant_color")
         val ASSISTANT_ALPHA = floatPreferencesKey("bubble_assistant_alpha")
         val COMPACT_MESSAGES = booleanPreferencesKey("compact_messages")
+        val FONT_SCALE_PERCENT = intPreferencesKey("font_scale_percent")
         val CORNER = intPreferencesKey("bubble_corner_dp")
         val BACKGROUND_IMAGE = stringPreferencesKey("background_image")
         val BACKGROUND_BLUR = intPreferencesKey("background_blur_dp")
@@ -83,7 +90,9 @@ class ChatAppearanceRepository @Inject constructor(
             backgroundImagePath = prefs[BACKGROUND_IMAGE]?.takeIf { it.isNotBlank() },
             backgroundBlurDp = prefs[BACKGROUND_BLUR] ?: 0,
             backgroundDim = prefs[BACKGROUND_DIM] ?: 0f,
-            compactMessages = prefs[COMPACT_MESSAGES] ?: false
+            compactMessages = prefs[COMPACT_MESSAGES] ?: false,
+            fontScalePercent = prefs[FONT_SCALE_PERCENT]?.coerceIn(ChatAppearance.FONT_SCALE_RANGE)
+                ?: ChatAppearance.DEFAULT_FONT_SCALE_PERCENT
         )
 
     /** 一次性写入整份设置：气泡项之间有联动，逐字段 setter 容易写出中间态。 */
@@ -92,6 +101,7 @@ class ChatAppearanceRepository @Inject constructor(
             // 读和改必须在同一事务内，否则并发修改不同字段也会互相覆盖。
             val next = transform(decode(prefs))
             prefs[COMPACT_MESSAGES] = next.compactMessages
+            prefs[FONT_SCALE_PERCENT] = next.fontScalePercent
             prefs[USER_FOLLOWS] = next.userBubbleFollowsSkin
             prefs[USER_COLOR] = next.userBubbleColor ?: NO_COLOR
             prefs[USER_ALPHA] = next.userBubbleAlpha

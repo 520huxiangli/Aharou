@@ -1094,12 +1094,12 @@ fun AIChatPanel(
                 .fillMaxSize()
         ) {
             val floatingLayerMaxHeight = maxHeight
-            val compactMessages = LocalChatAppearance.current.compactMessages
+            val appearance = LocalChatAppearance.current
+            val messageDensity = chatMessageDensity(appearance.fontScalePercent)
             // 分屏时按消息列的实际宽度判断，大字下优先给正文让出空间。
-            val textWidth = maxWidth.value / LocalDensity.current.fontScale
             val messageInset = when {
-                compactMessages -> Spacing.sm
-                windowWidthClassOf(textWidth.toInt()) == WindowWidthClass.COMPACT -> Spacing.md
+                appearance.compactMessages -> Spacing.sm
+                windowWidthClassOf((maxWidth.value / messageDensity.fontScale).toInt()) == WindowWidthClass.COMPACT -> Spacing.md
                 else -> Spacing.lg
             }
             // 内容层：消息列表延伸到屏幕底部，输入框悬浮其上，滚动时卡片可滑入输入框后面
@@ -1117,11 +1117,10 @@ fun AIChatPanel(
                         bottomReserve = with(LocalDensity.current) { inputBarReservePx.toDp() },
                         modifier = Modifier.fillMaxSize()
                     )
-                } else {
+                } else CompositionLocalProvider(LocalDensity provides messageDensity) {
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier
-                            .fillMaxSize()
+                        modifier = Modifier.fillMaxSize()
                             .nestedScroll(userScrollConnection)
                             .pointerInput(listState) {
                                 awaitEachGesture {
@@ -1138,8 +1137,8 @@ fun AIChatPanel(
                             },
                         contentPadding = PaddingValues(
                             start = messageInset, end = messageInset,
-                            top = if (compactMessages) Spacing.sm else Spacing.md,
-                            bottom = with(LocalDensity.current) { inputBarReservePx.toDp() }
+                            top = if (appearance.compactMessages) Spacing.sm else Spacing.md,
+                            bottom = with(messageDensity) { inputBarReservePx.toDp() }
                         )
                     ) {
                         itemsIndexed(chatItems, key = { _, it -> it.key }, contentType = { _, it -> it.contentType }) { _, item ->

@@ -5,12 +5,10 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -22,8 +20,10 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -33,18 +33,28 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.aharou.R
+import com.aharou.core.theme.Radius
 import com.aharou.core.theme.Spacing
 import com.aharou.core.theme.colorFromHsl
 import com.aharou.core.theme.colorToHsl
 import com.aharou.core.ui.AdaptiveModalBottomSheet
 import com.aharou.core.ui.AppSwitch
 import com.aharou.feature.agent.data.repository.ChatAppearance
+import com.aharou.feature.agent.presentation.component.LocalChatAppearance
+import com.aharou.feature.agent.presentation.component.chatAssistantBubbleColor
+import com.aharou.feature.agent.presentation.component.chatAssistantBubbleTextColor
+import com.aharou.feature.agent.presentation.component.chatMessageDensity
+import com.aharou.feature.agent.presentation.component.chatUserBubbleColor
+import com.aharou.feature.agent.presentation.component.chatUserBubbleTextColor
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -89,6 +99,7 @@ internal fun ChatAppearanceSheet(
     var assistantLightness by remember { mutableFloatStateOf(initialAssistant.third) }
     var assistantAlpha by remember { mutableFloatStateOf(current.assistantBubbleAlpha) }
 
+    var fontScalePercent by remember(current.fontScalePercent) { mutableIntStateOf(current.fontScalePercent) }
     var compactMessages by remember(current.compactMessages) { mutableStateOf(current.compactMessages) }
     var cornerDp by remember { mutableFloatStateOf(current.bubbleCornerDp.toFloat()) }
 
@@ -106,7 +117,21 @@ internal fun ChatAppearanceSheet(
 
     val userColor = colorFromHsl(userHue, userSaturation, userLightness)
     val assistantColor = colorFromHsl(assistantHue, assistantSaturation, assistantLightness)
-    val corner = cornerDp.roundToInt()
+    val draft = current.copy(
+        fontScalePercent = fontScalePercent,
+        compactMessages = compactMessages,
+        userBubbleFollowsSkin = userFollows,
+        userBubbleColor = userColor.toArgb().toLong() and 0xFFFFFFFFL,
+        userBubbleAlpha = userAlpha,
+        assistantBubbleEnabled = assistantEnabled,
+        assistantBubbleFollowsSkin = assistantFollows,
+        assistantBubbleColor = assistantColor.toArgb().toLong() and 0xFFFFFFFFL,
+        assistantBubbleAlpha = assistantAlpha,
+        bubbleCornerDp = cornerDp.roundToInt(),
+        backgroundImagePath = bgPath,
+        backgroundBlurDp = bgBlur.roundToInt(),
+        backgroundDim = bgDim
+    )
 
     AdaptiveModalBottomSheet(onDismissRequest = { if (!saving) onDismiss() }) {
         Column(
@@ -123,13 +148,38 @@ internal fun ChatAppearanceSheet(
                 fontWeight = FontWeight.SemiBold
             )
 
-            BubblePreview(
-                userColor = userColor.copy(alpha = userAlpha),
-                assistantEnabled = assistantEnabled,
-                assistantColor = assistantColor.copy(alpha = assistantAlpha),
-                cornerDp = corner,
-                compact = compactMessages
-            )
+            val fontLabel = stringResource(R.string.editor_font_size)
+            val fontValue = stringResource(R.string.settings_percent_value, fontScalePercent)
+            val range = ChatAppearance.FONT_SCALE_RANGE
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "$fontLabel · $fontValue",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        enabled = !saving && fontScalePercent != ChatAppearance.DEFAULT_FONT_SCALE_PERCENT,
+                        onClick = { fontScalePercent = ChatAppearance.DEFAULT_FONT_SCALE_PERCENT }
+                    ) { Text(stringResource(R.string.common_reset)) }
+                }
+                Slider(
+                    value = fontScalePercent.toFloat(),
+                    onValueChange = { fontScalePercent = it.roundToInt() },
+                    valueRange = range.first.toFloat()..range.last.toFloat(),
+                    enabled = !saving,
+                    modifier = Modifier.semantics {
+                        contentDescription = fontLabel
+                        stateDescription = fontValue
+                    }
+                )
+            }
+            CompositionLocalProvider(
+                LocalChatAppearance provides draft,
+                LocalDensity provides chatMessageDensity(fontScalePercent)
+            ) {
+                BubblePreview()
+            }
             AppearanceSwitchRow(
                 label = stringResource(R.string.chat_compact_messages),
                 checked = compactMessages,
@@ -184,7 +234,7 @@ internal fun ChatAppearanceSheet(
                 }
             }
 
-            SectionTitle(stringResource(R.string.chat_appearance_corner) + " · ${corner}dp")
+            SectionTitle(stringResource(R.string.chat_appearance_corner) + " · ${draft.bubbleCornerDp}dp")
             Slider(value = cornerDp, onValueChange = { cornerDp = it }, valueRange = 0f..28f)
 
             SectionTitle(stringResource(R.string.chat_background_title))
@@ -235,20 +285,7 @@ internal fun ChatAppearanceSheet(
                 TextButton(enabled = !saving, onClick = {
                     if (saving) return@TextButton
                     saving = true
-                    val next = current.copy(
-                            compactMessages = compactMessages,
-                            userBubbleFollowsSkin = userFollows,
-                            userBubbleColor = userColor.toArgb().toLong() and 0xFFFFFFFFL,
-                            userBubbleAlpha = userAlpha,
-                            assistantBubbleEnabled = assistantEnabled,
-                            assistantBubbleFollowsSkin = assistantFollows,
-                            assistantBubbleColor = assistantColor.toArgb().toLong() and 0xFFFFFFFFL,
-                            assistantBubbleAlpha = assistantAlpha,
-                            bubbleCornerDp = corner,
-                            backgroundImagePath = bgPath,
-                            backgroundBlurDp = bgBlur.roundToInt(),
-                            backgroundDim = bgDim
-                        )
+                    val next = draft
                     scope.launch {
                         var stagedPath: String? = null
                         try {
@@ -318,71 +355,36 @@ private fun AlphaSlider(value: Float, onValueChange: (Float) -> Unit) {
     }
 }
 
-/** 预览：一条我的气泡（右）与一条助手气泡（左，打开时才有）。 */
 @Composable
-private fun BubblePreview(
-    userColor: Color,
-    assistantEnabled: Boolean,
-    assistantColor: Color,
-    cornerDp: Int,
-    compact: Boolean
-) {
-    val horizontal = if (compact) Spacing.sm else Spacing.md
-    val vertical = if (compact) Spacing.xs else Spacing.sm
-    val shape = RoundedCornerShape(cornerDp.dp)
+private fun BubblePreview() {
+    val appearance = LocalChatAppearance.current
+    val horizontal = if (appearance.compactMessages) Spacing.sm else Spacing.md
+    val vertical = if (appearance.compactMessages) Spacing.xs else Spacing.sm
+    val shape = RoundedCornerShape(appearance.bubbleCornerDp.dp)
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(Radius.lg))
             .background(MaterialTheme.colorScheme.surface)
             .padding(Spacing.md),
         verticalArrangement = Arrangement.spacedBy(vertical)
     ) {
-        if (assistantEnabled) {
-            Box(
-                modifier = Modifier
-                    .clip(shape)
-                    .background(assistantColor)
-                    .padding(horizontal = horizontal, vertical = vertical)
-            ) {
-                PreviewBar(contentColor = assistantColor)
-            }
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End
-        ) {
-            Box(
-                modifier = Modifier
-                    .clip(shape)
-                    .background(userColor)
-                    .padding(horizontal = horizontal, vertical = vertical)
-            ) {
-                PreviewBar(contentColor = userColor)
-            }
-        }
-    }
-}
-
-/** 用与底色对比的色画两条小短条表示文字。 */
-@Composable
-private fun PreviewBar(contentColor: Color) {
-    val barColor =
-        if (contentColor.luminance() > 0.5f) Color.Black.copy(alpha = 0.5f) else Color.White.copy(alpha = 0.6f)
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Box(
-            modifier = Modifier
-                .width(96.dp)
-                .height(6.dp)
-                .clip(RoundedCornerShape(3.dp))
-                .background(barColor)
+        val bubble = appearance.assistantBubbleEnabled
+        Text(
+            text = stringResource(R.string.chat_role_assistant) + " · " + stringResource(R.string.common_preview),
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (bubble) chatAssistantBubbleTextColor() else MaterialTheme.colorScheme.onSurface,
+            modifier = if (bubble) Modifier.clip(shape).background(chatAssistantBubbleColor())
+                .padding(horizontal = horizontal, vertical = vertical) else Modifier
         )
-        Box(
-            modifier = Modifier
-                .width(56.dp)
-                .height(6.dp)
-                .clip(RoundedCornerShape(3.dp))
-                .background(barColor.copy(alpha = 0.6f))
+        Text(
+            text = stringResource(R.string.chat_appearance_user),
+            style = MaterialTheme.typography.bodyMedium,
+            color = chatUserBubbleTextColor(),
+            modifier = Modifier.align(Alignment.End)
+                .clip(shape)
+                .background(chatUserBubbleColor())
+                .padding(horizontal = horizontal, vertical = vertical)
         )
     }
 }
