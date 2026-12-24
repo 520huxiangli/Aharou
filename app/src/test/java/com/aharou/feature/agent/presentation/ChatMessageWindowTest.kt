@@ -111,7 +111,11 @@ class ChatMessageWindowTest {
                 assertEquals("059", hit.newerRowId)
                 window.page(hit, true)
                 val next = state.first { it.windowId != hit.windowId }
-                assertEquals("089", next.newerRowId)
+                // 080 是未选中的旧版本，向后补到 090 才有 30 条可见消息。
+                assertEquals("090", next.newerRowId)
+                val newerIds = next.messages.map { it.id }.filter { it > "059" }
+                assertEquals(30, newerIds.size)
+                assertFalse("080" in newerIds)
                 assertTrue(next.messages.any { it.id == "060" })
                 assertFalse(next.messages.any { it.id == "010" })
                 assertTrue(next.messages.none { msg -> next.messages.count { it.id == msg.id } > 1 })
