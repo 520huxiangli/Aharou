@@ -3,6 +3,7 @@ package com.aharou.feature.agent.domain.prompt
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.rule.RuleFiles
 import java.io.File
+import kotlinx.coroutines.CancellationException
 
 /**
  * 项目规则注入的字符预算与截断策略。
@@ -47,32 +48,45 @@ internal object RuleBudget {
         return Source(main, fragments)
     }
 
-    fun render(global: Source, project: Source): Rendered {
-        val first = renderLayer("~/.aharou", global, LAYER_CHARS)
-        // 工作区扣掉的是整段全局渲染长度，包括标题、补齐的围栏和截断说明，并非原稿长度。
-        val second = renderLayer("~/workspace", project, TOTAL_CHARS - (first.text?.length ?: 0))
-        return Rendered(first, second)
+    class Input(val name: String, val readPrefix: () -> String)
+
+    private fun local(file: File) = Input(file.name) {
+        file.reader().use { reader ->
+            val buffer = CharArray(DEFAULT_BUFFER_SIZE)
+            buildString {
+                while (length < FILE_READ_CHARS) {
+                    val count = reader.read(buffer, 0, minOf(buffer.size, FILE_READ_CHARS - length))
+                    if (count <= 0) break
+                    append(buffer, 0, count)
+                }
+            }
+        }
     }
 
-    private fun renderLayer(dirLabel: String, source: Source, budget: Int): Layer {
-        val (main, fragments) = source
+    fun render(global: Source, project: Source): Rendered {
+        val first = renderGlobal(global)
+        return Rendered(first, renderProject(first, project.main?.let(::local), project.fragments.map(::local)))
+    }
+
+    fun renderGlobal(global: Source): Layer =
+        renderLayer("~/.aharou", global.main?.let(::local), global.fragments.map(::local), LAYER_CHARS)
+
+    // 工作区扣掉的是整段全局渲染长度，包括标题、补齐的围栏和截断说明，并非原稿长度。
+    fun renderProject(global: Layer, main: Input?, fragments: List<Input>): Layer =
+        renderLayer("~/workspace", main, fragments, TOTAL_CHARS - (global.text?.length ?: 0))
+
+    private fun renderLayer(dirLabel: String, main: Input?, fragments: List<Input>, budget: Int): Layer {
         var partial = false
         var readFailed = false
-        fun read(file: File): String? = try {
-            file.reader().use { reader ->
-                val buffer = CharArray(DEFAULT_BUFFER_SIZE)
-                buildString {
-                    while (length < FILE_READ_CHARS) {
-                        val count = reader.read(buffer, 0, minOf(buffer.size, FILE_READ_CHARS - length))
-                        if (count <= 0) break
-                        append(buffer, 0, count)
-                    }
-                    if (length == FILE_READ_CHARS) partial = true
-                }.trim()
-            }
+        fun read(file: Input): String? = try {
+            val prefix = file.readPrefix()
+            if (prefix.length >= FILE_READ_CHARS) partial = true
+            prefix.take(FILE_READ_CHARS).trim()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             readFailed = true
-            FileLogger.w("SystemPromptProvider", "读取规则失败 ${file.absolutePath}: ${e.message}", e)
+            FileLogger.w("SystemPromptProvider", "读取规则失败 $dirLabel/${file.name}: ${e.javaClass.simpleName}")
             null
         }
         val body = buildString {

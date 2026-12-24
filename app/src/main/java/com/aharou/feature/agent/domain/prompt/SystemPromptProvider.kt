@@ -19,6 +19,7 @@ import com.aharou.feature.agent.domain.subagent.AgentDefinitionRepository
 import com.aharou.feature.agent.domain.subagent.AgentTeamRepository
 import com.aharou.feature.agent.domain.subagent.InjectPart
 import com.aharou.feature.agent.domain.subagent.SubAgentProfileMatcher
+import com.aharou.feature.settings.data.repository.ExecutionMode
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -55,6 +56,7 @@ class SystemPromptProvider @Inject constructor(
     private val sharedInbox: SharedInbox,
     private val containerProfileResolver: com.aharou.feature.agent.domain.container.ContainerProfileResolver, private val projectIndex: ProjectIndex,
     private val memoryPolicy: SessionMemoryPolicy,
+    private val remoteProjectRules: RemoteProjectRules,
 ) {
     // 抽象独立的 Source
     interface PromptSource {
@@ -176,8 +178,16 @@ class SystemPromptProvider @Inject constructor(
 
         override fun build(ctx: AgentContext): String? {
             val globalDir = containerInstaller.aharouDir
-            val projectDir = ctx.projectRoot.takeIf { it.isNotBlank() }?.let { File(it) }
             val global = RuleBudget.resolve(globalDir)
+            if (ctx.projectRoot.isBlank()) return RuleBudget.renderGlobal(global).text
+            val profile = containerProfileResolver.forWorkspace(ctx.projectRoot)
+            if (profile.mode == ExecutionMode.REMOTE_SSH) {
+                // 远程根路径可能与本地同名，且断线后要在下一轮重读，不能共用本地快照。
+                val first = RuleBudget.renderGlobal(global)
+                val second = remoteProjectRules.render(ctx.projectRoot, profile, first)
+                return combine(first.text, second)
+            }
+            val projectDir = File(ctx.projectRoot)
             val project = RuleBudget.resolve(projectDir)
             if (global.isEmpty && project.isEmpty) return null
 
@@ -185,11 +195,13 @@ class SystemPromptProvider @Inject constructor(
             snapshot?.takeIf { it.signature == signature }?.let { return it.content }
 
             val rendered = RuleBudget.render(global, project)
-            val content = listOfNotNull(rendered.global.text, rendered.project.text)
-                .takeIf { it.isNotEmpty() }?.joinToString("\n\n")
+            val content = combine(rendered.global.text, rendered.project.text)
             snapshot = ProjectRuleSnapshot(signature, content)
             return content
         }
+
+        private fun combine(global: String?, project: String?): String? =
+            listOfNotNull(global, project).takeIf { it.isNotEmpty() }?.joinToString("\n\n")
 
         /** 主规则与每个片段的路径 / mtime 都要进签名（片段再加长度），只盯主文件会让改片段不生效。 */
         private fun signatureOf(dir: File?, rules: RuleBudget.Source): String {
@@ -473,7 +485,7 @@ class SystemPromptProvider @Inject constructor(
         override fun build(ctx: AgentContext): String? {
             val profile = runCatching { containerProfileResolver.forWorkspace(ctx.projectRoot) }.getOrNull()
                 ?: return null
-            if (profile.mode != com.aharou.feature.settings.data.repository.ExecutionMode.REMOTE_SSH) return null
+            if (profile.mode != ExecutionMode.REMOTE_SSH) return null
             return """
                 [System] 当前执行环境：**远程 SSH 容器**（${profile.name}）。
                 命令、文件读写、git 都落在服务器上，`~/workspace` 是服务器上的工作区目录。

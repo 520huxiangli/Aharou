@@ -2,6 +2,7 @@ package com.aharou.feature.agent.domain.container
 
 import com.aharou.core.pure.validateContainerBinding
 import com.aharou.feature.settings.data.repository.ExecutionMode
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 /**
@@ -90,14 +91,17 @@ data class ContainerProfile(
 sealed interface RootfsSource {
     /** 内置：assets 里的 rootfs 文件（[ContainerProfile.BUILTIN_ALPINE] 用）。 */
     @Serializable
+    @SerialName("asset")
     data class Asset(val path: String) : RootfsSource
 
     /** 用户导入的 tar.gz，经 content uri 引用，解压到 filesDir/rootfs_<id>。 */
     @Serializable
+    @SerialName("local_file")
     data class LocalFile(val uri: String) : RootfsSource
 
     /** 远程 SSH：绑定工作区已配置的 SSH 通道（connectionId）+ 远程工作区路径，不导入本地 rootfs。 */
     @Serializable
+    @SerialName("remote_ssh")
     data class RemoteSsh(
         val connectionId: String,
         val remoteWorkspacePath: String

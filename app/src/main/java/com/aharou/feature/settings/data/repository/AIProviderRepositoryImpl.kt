@@ -26,6 +26,19 @@ import kotlinx.serialization.json.Json
 import javax.inject.Inject
 import javax.inject.Singleton
 
+internal fun decodeProviderMap(raw: String): Map<String, String>? {
+    if (raw.isEmpty()) return emptyMap()
+    return runCatching {
+        val entries = Json.decodeFromString<Map<String, String>>(raw)
+        val names = entries.keys.map { it.trim() }
+        require(names.none { it.isEmpty() } && names.distinct().size == entries.size)
+        entries
+    }.getOrNull()
+}
+
+internal fun preserveProviderMap(raw: String, replacement: Map<String, String>): Boolean =
+    raw.isNotEmpty() && replacement.isEmpty() && KeystoreCipher.decryptStringOrNull(raw)?.let(::decodeProviderMap) == null
+
 internal fun storedCredentialType(value: String): ProviderCredentialType =
     if (value.equals(AIProviderEntity.CREDENTIAL_OAUTH, ignoreCase = true)) ProviderCredentialType.OAUTH
     else ProviderCredentialType.API_KEY
@@ -91,10 +104,6 @@ class AIProviderRepositoryImpl @Inject constructor(
         private fun encodeMap(map: Map<String, String>): String =
             if (map.isEmpty()) "" else json.encodeToString(map)
 
-        private fun decodeMap(raw: String): Map<String, String> =
-            if (raw.isBlank()) emptyMap()
-            else runCatching { json.decodeFromString<Map<String, String>>(raw) }.getOrDefault(emptyMap())
-
     }
 
     override fun getAllProviders(): Flow<List<AIProviderConfig>> {
@@ -117,7 +126,7 @@ class AIProviderRepositoryImpl @Inject constructor(
             // 凭据由专用更新方法写入。表单可能早于刷新、切换或退出，不能回写其旧快照。
             val sortOrder = current?.sortOrder ?: (aiProviderDao.getMaxSortOrder() + 1)
             val form = provider.copy(sortOrder = sortOrder).sanitized()
-            val entity = form.toEntity(preservedCiphertextOf(provider, current))
+            val entity = form.toEntity(preservedCiphertextOf(form, current))
             val changedKey = current?.oauthAccountLabel == "OpenRouter" && current.oauthCredentialsCipher.isEmpty() &&
                 KeystoreCipher.decryptStringOrNull(current.apiKey)?.let { it != form.apiKey } == true
             FileLogger.i(TAG, "保存提供商 id=${provider.id} name=${provider.name} sortOrder=$sortOrder")
@@ -135,11 +144,14 @@ class AIProviderRepositoryImpl @Inject constructor(
         provider: AIProviderConfig,
         current: AIProviderEntity?
     ): Map<String, String> {
-        val fields = undecryptableFields[provider.id] ?: return emptyMap()
         if (current == null) {
             undecryptableFields.remove(provider.id)
             return emptyMap()
         }
+        // 映射在写事务中重新校验，不能只依赖展示时的失败标记（连续保存或未经过展示层时也要生效）。
+        val fields = undecryptableFields[provider.id]?.let { synchronized(it) { it.toMutableSet() } } ?: mutableSetOf()
+        if (preserveProviderMap(current.customHeaders, provider.customHeaders)) fields.add(FIELD_CUSTOM_HEADERS)
+        if (preserveProviderMap(current.scriptParams, provider.scriptParams)) fields.add(FIELD_SCRIPT_PARAMS)
         val plain = mapOf(
             FIELD_API_KEY to provider.apiKey,
             FIELD_API_KEYS to provider.apiKeys.toProviderKeyLines(),
@@ -239,8 +251,8 @@ class AIProviderRepositoryImpl @Inject constructor(
             proxyPort = proxyPort,
             proxyUsername = proxyUsername,
             proxyPassword = decryptedOrNull(proxyPassword, id, FIELD_PROXY_PASSWORD),
-            customHeaders = decodeMap(decryptedOrNull(customHeaders, id, FIELD_CUSTOM_HEADERS)),
-            scriptParams = decodeMap(decryptedOrNull(scriptParams, id, FIELD_SCRIPT_PARAMS)),
+            customHeaders = decodeProviderMap(decryptedOrNull(customHeaders, id, FIELD_CUSTOM_HEADERS)).orEmpty(),
+            scriptParams = decodeProviderMap(decryptedOrNull(scriptParams, id, FIELD_SCRIPT_PARAMS)).orEmpty(),
             customIcon = customIcon,
             fallbackProviderId = fallbackProviderId,
             fallbackModel = fallbackModel,

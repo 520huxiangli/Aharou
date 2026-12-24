@@ -2,6 +2,7 @@ package com.aharou.feature.agent.domain.tool.config
 
 import android.content.Context
 import com.aharou.core.config.ConfigAccess
+import com.aharou.core.config.ConfigCollection
 import com.aharou.core.config.confirm.ConfigAutoApprovePolicy
 import com.aharou.core.config.confirm.ConfigConfirmationGate
 import com.aharou.core.config.ConfigField
@@ -27,6 +28,7 @@ import com.aharou.feature.agent.domain.tool.ParameterType
 import com.aharou.feature.agent.domain.tool.ToolCapability
 import com.aharou.feature.agent.domain.tool.ToolParameter
 import com.aharou.feature.agent.domain.tool.ToolResult
+import com.aharou.feature.settings.data.ConfigPermissionFields
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObjectBuilder
@@ -92,6 +94,7 @@ class ConfigTool @Inject constructor(
     private val modelTest: ConfigModelTestAction,
     private val sessionSuggestions: ConfigSessionSuggestionFields,
     private val sessionMemory: ConfigSessionMemoryFields,
+    private val permissionFields: ConfigPermissionFields,
 ) : AgentTool() {
 
     private companion object {
@@ -170,12 +173,22 @@ class ConfigTool @Inject constructor(
         val path = (args["path"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
         return try {
             val registry = ConfigRegistry.get()
+            val projectBase = ConfigPermissionFields.PROJECT_RULES
+            val projectPath = path == projectBase || path.startsWith("$projectBase.")
+            val projectRules = permissionFields.forProject(caller?.projectRoot)
+            if (projectPath && projectRules == null) {
+                return ToolResult.Error("该集合仅可在所属项目中读写", "UNKNOWN_PATH")
+            }
+            val scopedCollection = projectRules?.takeIf { projectPath }
             val memoryPath = path == sessionMemory.basePath || path.startsWith("${sessionMemory.basePath}.")
             val suggestionPath = path == sessionSuggestions.basePath || path.startsWith("${sessionSuggestions.basePath}.")
             val scopedPath = memoryPath || suggestionPath
             val sessionFields = buildList {
                 if (action == "list" || suggestionPath) addAll(sessionSuggestions.forCaller(caller))
                 if (action == "list" || memoryPath) addAll(sessionMemory.forCaller(caller))
+                if (scopedCollection != null && path != projectBase) {
+                    addAll(scopedCollection.fields(path.removePrefix("$projectBase.").substringBefore('.')))
+                }
             }
             val sessionField = sessionFields.firstOrNull { it.path == path }
             if (scopedPath && (sessionField?.path != path || action !in setOf("get", "set", "reveal"))) {
@@ -183,8 +196,8 @@ class ConfigTool @Inject constructor(
             }
             when (action) {
                 "test_model" -> modelTest.execute(args)
-                "list" -> listFields(registry, sessionFields)
-                "get" -> getField(registry, path, sessionField)
+                "list" -> listFields(registry, sessionFields, projectRules)
+                "get" -> getField(registry, path, sessionField, scopedCollection)
                 "reveal" -> revealField(registry, path, sessionField)
                 "set" -> {
                     val raw = (args["value"] as? JsonPrimitive)?.contentOrNull
@@ -193,11 +206,11 @@ class ConfigTool @Inject constructor(
                 }
                 "add" -> {
                     val raw = (args["value"] as? JsonPrimitive)?.contentOrNull
-                    addChild(registry, path, raw, autoMode, caller)
+                    addChild(registry, path, raw, autoMode, caller, scopedCollection)
                 }
                 "remove" -> {
                     val id = (args["id"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-                    removeChild(registry, path, id, autoMode)
+                    removeChild(registry, path, id, autoMode, scopedCollection)
                 }
                 "logs" -> readLogs(
                     date = (args["date"] as? JsonPrimitive)?.contentOrNull,
@@ -241,7 +254,7 @@ class ConfigTool @Inject constructor(
         return ToolResult.Success(buildJsonObject { put("result", "$header\n\n${read.text}") })
     }
 
-    private fun listFields(registry: ConfigRegistry, sessionFields: List<ConfigField>): ToolResult {
+    private fun listFields(registry: ConfigRegistry, sessionFields: List<ConfigField>, projectRules: ConfigCollection?): ToolResult {
         val sb = StringBuilder("可用配置字段：\n")
         for (topic in registry.topics()) {
             if (topic == sessionSuggestions.basePath || topic == sessionMemory.basePath) {
@@ -252,7 +265,10 @@ class ConfigTool @Inject constructor(
                 }
                 continue
             }
-            val fields = registry.fields(topic).filter { it.access != ConfigAccess.HIDDEN }
+            val fields = if (topic == ConfigPermissionFields.PROJECT_RULES) {
+                if (projectRules == null) continue
+                projectRules.childIds().firstOrNull()?.let { projectRules.fields(it) }.orEmpty()
+            } else registry.fields(topic).filter { it.access != ConfigAccess.HIDDEN }
             if (fields.isEmpty()) {
                 // 空集合仍要列出来，否则使用者会以为这类配置不存在。
                 if (registry.collection(topic) != null) {
@@ -283,13 +299,13 @@ class ConfigTool @Inject constructor(
         ConfigSchema.Json -> "json"
     }
 
-    private fun getField(registry: ConfigRegistry, path: String, sessionField: ConfigField?): ToolResult {
+    private fun getField(registry: ConfigRegistry, path: String, sessionField: ConfigField?, scoped: ConfigCollection?): ToolResult {
         if (path.isBlank()) return ToolResult.Error("需要 path", "MISSING_PATH")
         val field = sessionField ?: registry.resolveField(path)
         if (field == null) {
             // 集合本身不是字段，但能被 get：返回子项 id 列表，供继续解析
             // `<集合名>.<id>.<子字段>`。
-            val coll = registry.collection(path)
+            val coll = scoped?.takeIf { it.basePath == path } ?: registry.collection(path)
             if (coll != null) {
                 return ToolResult.Success(buildJsonObject {
                     put("path", path)
@@ -301,7 +317,11 @@ class ConfigTool @Inject constructor(
             }
             // 集合里的一条记录（`<集合名>.<id>`）本身也不是字段：回这一条的全部子字段，
             // 免得只能靠 list 逐条猜叶子路径。敏感子字段同样只给打码值。
-            registry.collectionRecord(path)?.let { (recordColl, id) ->
+            val record = if (scoped == null) registry.collectionRecord(path) else {
+                val id = path.removePrefix("${scoped.basePath}.")
+                if (id in scoped.childIds()) scoped to id else null
+            }
+            record?.let { (recordColl, id) ->
                 val children = recordColl.fields(forId = id)
                     .filter { it.access != ConfigAccess.HIDDEN }
                 return ToolResult.Success(buildJsonObject {
@@ -477,9 +497,10 @@ class ConfigTool @Inject constructor(
         rawPayload: String?,
         autoMode: Boolean,
         caller: AgentContext?,
+        scoped: ConfigCollection?,
     ): ToolResult {
         if (basePath.isBlank()) return ToolResult.Error("需要 path（集合名，如 providers）", "MISSING_PATH")
-        val coll = registry.collection(basePath)
+        val coll = scoped?.takeIf { it.basePath == basePath } ?: registry.collection(basePath)
             ?: return ToolResult.Error("未知集合：$basePath（先用 action=list 看看）", "UNKNOWN_COLLECTION")
         if (!coll.addable) return ToolResult.Error("该集合不可新增：$basePath", "NOT_ADDABLE")
         val payload = rawPayload?.let { ConfigValue.decode(it) }
@@ -527,14 +548,20 @@ class ConfigTool @Inject constructor(
         }
     }
 
-    private suspend fun removeChild(registry: ConfigRegistry, basePath: String, id: String, autoMode: Boolean): ToolResult {
+    private suspend fun removeChild(registry: ConfigRegistry, basePath: String, id: String, autoMode: Boolean, scoped: ConfigCollection?): ToolResult {
         if (basePath.isBlank()) return ToolResult.Error("需要 path（集合名，如 providers）", "MISSING_PATH")
         if (id.isBlank()) return ToolResult.Error("remove 需要 id", "MISSING_ID")
-        val coll = registry.collection(basePath)
+        val coll = scoped?.takeIf { it.basePath == basePath } ?: registry.collection(basePath)
             ?: return ToolResult.Error("未知集合：$basePath（先用 action=list 看看）", "UNKNOWN_COLLECTION")
         if (!coll.removable) return ToolResult.Error("该集合不可删除：$basePath", "NOT_REMOVABLE")
         if (id !in coll.childIds()) {
             return ToolResult.Error("集合 $basePath 下没有 id=$id（先用 action=get 看子项）", "UNKNOWN_CHILD")
+        }
+        // 授权规则以小下标定位；等待确认期间列表可能被别的入口改动，确认后要核对还是同一条。
+        val expectedFields = if (basePath == "permission.rules" || basePath == ConfigPermissionFields.PROJECT_RULES) {
+            coll.fields(id).associate { it.path to it.read() }
+        } else {
+            null
         }
 
         val item = PendingConfigChangeItem(
@@ -552,6 +579,10 @@ class ConfigTool @Inject constructor(
         )
         return when (val outcome = ConfigConfirmationGate.requestConfirmation(change, autoMode)) {
             is ConfirmOutcome.Approved -> {
+                if (expectedFields != null) {
+                    val current = coll.fields(id).associate { it.path to it.read() }
+                    check(current == expectedFields) { "规则已变化，请重新读取" }
+                }
                 coll.remove(id)
                 appendCollectionAudit(basePath, id, adding = false, status = ConfigAuditStatus.APPLIED)
                 ToolResult.Success(buildJsonObject {

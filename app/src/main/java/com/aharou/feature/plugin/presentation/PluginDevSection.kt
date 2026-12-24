@@ -38,9 +38,7 @@ import androidx.compose.ui.unit.dp
 import com.aharou.R
 import com.aharou.core.theme.Spacing
 import com.aharou.core.theme.semanticColors
-import com.aharou.core.ui.AppSwitch
 import com.aharou.feature.plugin.domain.InstalledPlugin
-import com.aharou.feature.plugin.domain.PluginStatus
 import com.aharou.feature.settings.presentation.component.LazyGroupItem
 import com.aharou.feature.settings.presentation.component.McpPill
 import com.aharou.feature.settings.presentation.component.SettingsDivider
@@ -62,6 +60,7 @@ import compose.icons.feathericons.Tag
 internal fun DevPluginsPage(
     projects: List<PluginDevProject>,
     plugins: List<InstalledPlugin>,
+    toggleTargets: Map<String, Boolean>,
     devRootPath: String,
     listState: LazyListState,
     refreshing: Boolean,
@@ -97,11 +96,12 @@ internal fun DevPluginsPage(
                     key = { _, project -> project.dirName },
                     contentType = { _, _ -> "dev-row" }
                 ) { index, project ->
-                    val installed = plugins.firstOrNull { it.id == project.pluginId }
+                    val installed = project.installed(plugins)
                     LazyGroupItem(index = index, count = projects.size) {
                         DevPluginRow(
                             project = project,
                             installed = installed,
+                            toggleTarget = toggleTargets[project.pluginId],
                             onClick = { onOpenDetail(project) },
                             onSetEnabled = { onSetEnabled(project, it) }
                         )
@@ -116,6 +116,7 @@ internal fun DevPluginsPage(
 private fun DevPluginRow(
     project: PluginDevProject,
     installed: InstalledPlugin?,
+    toggleTarget: Boolean?,
     onClick: () -> Unit,
     onSetEnabled: (Boolean) -> Unit
 ) {
@@ -178,11 +179,7 @@ private fun DevPluginRow(
 
         Spacer(modifier = Modifier.width(Spacing.sm))
 
-        AppSwitch(
-            checked = installed?.record?.enabled == true,
-            onCheckedChange = onSetEnabled,
-            enabled = project.error == null && (installed == null || installed.status == PluginStatus.OK)
-        )
+        PluginToggleSwitch(installed, toggleTarget, enabled = project.error == null, onCheckedChange = onSetEnabled)
 
         Spacer(modifier = Modifier.width(Spacing.xs))
 
@@ -197,6 +194,7 @@ private fun DevPluginRow(
 
 @Composable
 private fun projectStatusText(project: PluginDevProject, installed: InstalledPlugin?): String = when {
+    project.error == "duplicate" -> stringResource(R.string.plugins_error_duplicate_id, project.pluginId)
     project.error != null -> stringResource(R.string.plugins_dev_invalid)
     installed != null -> stringResource(R.string.plugins_dev_installed, installed.record.version)
     else -> stringResource(R.string.plugins_dev_not_installed)
@@ -207,10 +205,12 @@ internal fun PluginDevDetailSection(
     project: PluginDevProject,
     plugins: List<InstalledPlugin>,
     devRootPath: String,
+    toggleTarget: Boolean?,
+    onSetEnabled: (Boolean) -> Unit,
     onInstall: () -> Unit
 ) {
     val languageTag = currentLanguageTag()
-    val installed = plugins.firstOrNull { it.id == project.pluginId }
+    val installed = project.installed(plugins)
 
     Column(
         modifier = Modifier
@@ -257,12 +257,7 @@ internal fun PluginDevDetailSection(
                     icon = FeatherIcons.Power,
                     title = stringResource(R.string.plugins_dev_detail_status),
                     trailing = {
-                        DevInfoValue(
-                            stringResource(
-                                if (installed.record.enabled) R.string.plugins_status_active
-                                else R.string.plugins_status_disabled
-                            )
-                        )
+                        PluginToggleSwitch(installed, toggleTarget, onCheckedChange = onSetEnabled)
                     }
                 )
             }
@@ -270,7 +265,7 @@ internal fun PluginDevDetailSection(
 
         if (project.error != null) {
             Text(
-                text = stringResource(R.string.plugins_dev_invalid),
+                text = projectStatusText(project, installed),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.error,
                 modifier = Modifier.padding(top = Spacing.md, start = Spacing.xs, end = Spacing.xs)
@@ -279,7 +274,7 @@ internal fun PluginDevDetailSection(
 
         Button(
             onClick = onInstall,
-            enabled = project.error == null,
+            enabled = project.error == null && toggleTarget == null,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(top = Spacing.lg)

@@ -2,6 +2,7 @@ package com.aharou.feature.agent.domain.session
 
 import com.aharou.feature.agent.data.local.dao.AgentMessageDao
 import com.aharou.feature.agent.data.local.dao.ChatSearchMatch
+import com.aharou.feature.agent.data.local.dao.ChatVariantVersion
 import com.aharou.feature.agent.data.local.dao.toEntity
 import com.aharou.feature.agent.data.local.database.AgentDatabase
 import com.aharou.feature.agent.data.local.entity.AgentMessageEntity
@@ -26,6 +27,8 @@ import java.util.PriorityQueue
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
+
+internal data class ChatCursor(val timestamp: Long, val id: String)
 
 @Singleton
 class MessagePersistenceUseCase @Inject constructor(
@@ -150,9 +153,21 @@ class MessagePersistenceUseCase @Inject constructor(
         invalidateHistory(sessionId)
     }
 
-    /** 当前会话的消息流（按时间取末段）。 */
-    fun messagesFlow(sessionId: String, limit: Int): Flow<List<AgentMessageEntity>> =
-        agentMessageDao.getMessagesBySessionPaged(sessionId, limit)
+    internal fun chatChanges() = agentDatabase.invalidationTracker.createFlow("agent_messages")
+
+    internal suspend fun chatRows(
+        sessionId: String, cursor: ChatCursor?, newer: Boolean, inclusive: Boolean, limit: Int,
+    ): List<AgentMessageEntity> {
+        val rows = when {
+            cursor == null -> agentMessageDao.chatTail(sessionId, limit)
+            newer -> agentMessageDao.chatAfter(sessionId, cursor.timestamp, cursor.id, inclusive, limit)
+            else -> agentMessageDao.chatBefore(sessionId, cursor.timestamp, cursor.id, limit)
+        }
+        return rows.map { it.forDisplay() }
+    }
+
+    internal suspend fun chatVersions(sessionId: String, groups: List<String>): Map<String, List<ChatVariantVersion>> =
+        agentMessageDao.chatVariantVersions(sessionId, groups).groupBy { it.variantGroupId }
 
     /** 一次性读取会话的全部消息，供子代理结果检查等「一次读全量」场景。 */
     suspend fun getMessagesOnce(sessionId: String): List<AgentMessageEntity> =

@@ -4340,4 +4340,14 @@
     <string name="terminal_close_running_confirm">标签「%1$s」仍在运行，关闭将终止其进程，确定继续？</string>
     <string name="terminal_paste">粘贴</string>
     <string name="terminal_scroll_to_bottom">回到底部</string>
+    <string name="music_player_close">关闭播放器</string>
+    <string name="music_player_now_playing">正在播放</string>
+    <string name="music_player_play">播放</string>
+    <string name="music_player_pause">暂停</string>
+    <string name="music_player_prev">上一首</string>
+    <string name="music_player_next">下一首</string>
+    <string name="music_player_failed">播放失败</string>
+    <string name="music_lyrics_empty">暂无歌词</string>
+    <string name="music_lyrics_mode">歌词</string>
+    <string name="music_lyrics_danmaku">弹幕</string>
 </resources>

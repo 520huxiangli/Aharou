@@ -4342,4 +4342,14 @@
     <string name="terminal_close_running_confirm">Tab \"%1$s\" is still running. Closing it will terminate its process. Continue?</string>
     <string name="terminal_paste">Paste</string>
     <string name="terminal_scroll_to_bottom">Scroll to bottom</string>
+    <string name="music_player_close">Close player</string>
+    <string name="music_player_now_playing">Now playing</string>
+    <string name="music_player_play">Play</string>
+    <string name="music_player_pause">Pause</string>
+    <string name="music_player_prev">Previous track</string>
+    <string name="music_player_next">Next track</string>
+    <string name="music_player_failed">Playback failed</string>
+    <string name="music_lyrics_empty">No lyrics</string>
+    <string name="music_lyrics_mode">Lyrics</string>
+    <string name="music_lyrics_danmaku">Danmaku</string>
 </resources>

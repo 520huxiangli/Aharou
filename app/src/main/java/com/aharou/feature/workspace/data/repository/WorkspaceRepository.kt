@@ -310,7 +310,7 @@ class WorkspaceRepository @Inject constructor(
             ?: emptyList()
         // 外部本地工作区：失联（目录被移动/删除）时保留记录并标记不可用，目录恢复后自动重新可用
         val external = externalMutex.withLock {
-            val records = readExternalWorkspaces()
+            val records = readExternalWorkspaces() ?: return@withLock emptyList()
             trees = records.filter { it.viaTree }.associate { it.path to it.uri }
             mapExternalWorkspaces(records) { path ->
                 if (path in trees) runCatching { treeAccess(path)?.available() == true }.getOrDefault(false)
@@ -490,7 +490,7 @@ class WorkspaceRepository @Inject constructor(
             return@withContext null
         }
         val accepted = externalMutex.withLock {
-            val records = readExternalWorkspaces()
+            val records = readExternalWorkspaces() ?: return@withLock false
             val previous = records.firstOrNull { it.path == path }
             val resolver = context.contentResolver
             val hadGrant = resolver.persistedUriPermissions.any { it.uri == uri }
@@ -536,7 +536,7 @@ class WorkspaceRepository @Inject constructor(
         if (isLocal() == (target.type == WorkspaceType.REMOTE)) return@withContext
         if (target.type == WorkspaceType.EXTERNAL_LOCAL) {
             val removed = externalMutex.withLock {
-                val records = readExternalWorkspaces()
+                val records = readExternalWorkspaces() ?: return@withLock false
                 val hit = records.firstOrNull { it.name == name && it.path == target.path } ?: return@withLock false
                 val remaining = records - hit
                 writeExternalWorkspaces(remaining)
@@ -624,7 +624,7 @@ class WorkspaceRepository @Inject constructor(
 
             WorkspaceType.EXTERNAL_LOCAL -> {
                 val renamed = externalMutex.withLock {
-                    val records = readExternalWorkspaces()
+                    val records = readExternalWorkspaces() ?: return@withLock false
                     if (records.none { it.path == target.path }) return@withLock false
                     writeExternalWorkspaces(
                         records.map { if (it.path == target.path) it.copy(name = newName) else it }
@@ -710,13 +710,14 @@ class WorkspaceRepository @Inject constructor(
         val viaTree: Boolean = false
     )
 
-    private suspend fun readExternalWorkspaces(): List<ExternalWorkspaceRecord> {
-        val raw = context.workspaceDataStore.data.first()[externalWorkspacesKey] ?: return emptyList()
-        return runCatching { json.decodeFromString<List<ExternalWorkspaceRecord>>(raw) }
-            .getOrElse {
-                FileLogger.w(TAG, "外部工作区记录解析失败，已忽略", it)
-                emptyList()
-            }
+    private suspend fun readExternalWorkspaces(): List<ExternalWorkspaceRecord>? = try {
+        val raw = context.workspaceDataStore.data.first()[externalWorkspacesKey]
+        if (raw == null) emptyList() else json.decodeFromString<List<ExternalWorkspaceRecord>>(raw)
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        FileLogger.w(TAG, "外部工作区记录不可用，保留原记录：${e.javaClass.simpleName}")
+        null
     }
 
     private suspend fun writeExternalWorkspaces(list: List<ExternalWorkspaceRecord>) {

@@ -67,6 +67,17 @@
     },
     "contributes": { "$ref": "#/definitions/contributes" }
   },
+  "if": {
+    "properties": {
+      "contributes": {
+        "anyOf": [
+          { "required": ["dashboards"], "properties": { "dashboards": { "minItems": 1 } } },
+          { "required": ["uiEntries"], "properties": { "uiEntries": { "contains": { "required": ["handler"] } } } }
+        ]
+      }
+    }
+  },
+  "then": { "required": ["runtime"] },
   "definitions": {
     "localizedText": {
       "oneOf": [
@@ -154,6 +165,25 @@
             }
           }
         },
+        "dashboards": {
+          "type": "array",
+          "maxItems": 2,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "title", "handler"],
+            "properties": {
+              "id": { "$ref": "#/definitions/shortId" },
+              "title": { "$ref": "#/definitions/localizedText" },
+              "handler": { "$ref": "#/definitions/handler" },
+              "refreshOn": {
+                "type": "array",
+                "uniqueItems": true,
+                "items": { "enum": ["session", "llm", "done", "manual", "button"] }
+              }
+            }
+          }
+        },
         "uiEntries": {
           "type": "array",
           "maxItems": 64,
@@ -161,6 +191,8 @@
             "type": "object",
             "additionalProperties": false,
             "required": ["id", "slot", "title"],
+            "if": { "properties": { "slot": { "const": "chat.input.toolbar" } } },
+            "then": { "required": ["handler"] },
             "oneOf": [
               { "required": ["page"] },
               { "required": ["handler"] },
@@ -178,6 +210,7 @@
                   "settings.help",
                   "drawer.footer",
                   "chat.header.menu",
+                  "chat.input.toolbar",
                   "chat.welcome",
                   "chat.session.menu",
                   "files.tree.menu",

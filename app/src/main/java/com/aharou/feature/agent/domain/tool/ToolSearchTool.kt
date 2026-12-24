@@ -82,13 +82,14 @@ class ToolSearchTool private constructor(
         val registry = toolRegistry.get()
         val ws = workspacePath?.trim().orEmpty()
         val manager = mcpManager?.get()
+        val disabled = registry.disabledBuiltins(workspacePath)
         val rawCatalog = if (ws.isNotEmpty() && manager != null && ws != manager.activeWorkspacePath) {
             // 后台会话工作区与当前全局活动工作区不一致时，按本会话所属工作区读取 MCP 目录，避免搜到其他项目的 server。
             val nonMcpDeferred = registry.getDeferredTools().filterNot { it.name.startsWith("mcp__") }
             (nonMcpDeferred + manager.getToolsForWorkspace(ws)).sortedBy { it.name }
         } else {
             registry.getDeferredTools()
-        }.filter { it.availableForCatalog() }
+        }.filter { it.name !in disabled && it.availableForCatalog() }
         val catalog = context?.agentDefinition?.let { def ->
             val allowed = def.filterToolNames(rawCatalog.map { it.name }).toSet()
             rawCatalog.filter { it.name in allowed }

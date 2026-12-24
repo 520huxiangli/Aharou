@@ -20,6 +20,7 @@ object PluginUiSlots {
 
     /** 聊天顶栏「更多」菜单底部。 */
     const val CHAT_HEADER_MENU = "chat.header.menu"
+    const val CHAT_INPUT_TOOLBAR = "chat.input.toolbar"
 
     /** 聊天空态建议区。 */
     const val CHAT_WELCOME = "chat.welcome"
@@ -38,12 +39,12 @@ object PluginUiSlots {
 
     val ALL = setOf(
         SETTINGS_GENERAL, SETTINGS_AI, SETTINGS_ENVIRONMENT, SETTINGS_PERMISSIONS, SETTINGS_DATA, SETTINGS_HELP,
-        DRAWER_FOOTER, CHAT_HEADER_MENU, CHAT_WELCOME, CHAT_SESSION_MENU, FILES_TREE_MENU, EDITOR_SELECTION_MENU,
+        DRAWER_FOOTER, CHAT_HEADER_MENU, CHAT_INPUT_TOOLBAR, CHAT_WELCOME, CHAT_SESSION_MENU, FILES_TREE_MENU, EDITOR_SELECTION_MENU,
         BACKUP_DATA
     )
 
     /** 这些槽位只接受动作入口，不提供页面或提示词。 */
-    val ACTION_ONLY = setOf(FILES_TREE_MENU, EDITOR_SELECTION_MENU)
+    val ACTION_ONLY = setOf(FILES_TREE_MENU, EDITOR_SELECTION_MENU, CHAT_INPUT_TOOLBAR)
 
     /** 这些槽位只接受数据选项：没有页面、没有 handler，由宿主渲染开关。 */
     val DATA_ONLY = setOf(BACKUP_DATA)
@@ -384,11 +385,12 @@ data class PluginManifest(
     val languageServers: List<PluginLanguageServerRef> = emptyList(),
     val configPage: String? = null,
     /** 内置图标名，或包内 `.png` / `.webp` 相对路径；缺省用宿主默认图标。 */
-    val icon: String? = null
+    val icon: String? = null,
+    val dashboards: List<PluginDashboardRef> = emptyList()
 ) {
     /** 清单声明的贡献总数。 */
     val contributionCount: Int
-        get() = skills.size + agents.size + workspaceTools.size + uiEntries.size +
+        get() = skills.size + agents.size + workspaceTools.size + uiEntries.size + dashboards.size +
             tools.size + hooks.size + chatTags.size + mcp.size + providers.size + sessions.size +
             (if (shizuku != null) 1 else 0) +
             (if (overlay != null) 1 + overlay.surfaces.size else 0) + (if (backup != null) 1 else 0) +

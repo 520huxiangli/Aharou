@@ -191,8 +191,21 @@ interface FileAccessProvider {
  * 前缀写进指纹本身（而不是只存裸 hex），将来若换算法（如 blake3），旧记录与新记录天然不可比，
  * 会退化成「未知版本」而不是**错误地判定为相等**——这是并发校验里更安全的失败方向。
  */
-internal fun sha256Fingerprint(bytes: ByteArray): String {
-    val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+internal fun sha256Fingerprint(bytes: ByteArray): String =
+    hexFingerprint(java.security.MessageDigest.getInstance("SHA-256").digest(bytes))
+
+internal fun sha256Fingerprint(input: InputStream): String {
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    val buffer = ByteArray(64 * 1024)
+    while (true) {
+        val count = input.read(buffer)
+        if (count < 0) break
+        digest.update(buffer, 0, count)
+    }
+    return hexFingerprint(digest.digest())
+}
+
+private fun hexFingerprint(digest: ByteArray): String {
     return buildString(digest.size * 2 + 7) {
         append("sha256:")
         for (b in digest) {

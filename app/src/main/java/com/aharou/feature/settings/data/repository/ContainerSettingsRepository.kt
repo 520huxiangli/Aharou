@@ -136,7 +136,6 @@ class ContainerSettingsRepository @Inject constructor(
             "${Build.FINGERPRINT}|${Build.VERSION.SDK_INT}|${Build.VERSION.INCREMENTAL}"
 
         val downloadedImageSerializer = ListSerializer(DownloadedImageRecord.serializer())
-        val profileSerializer = ListSerializer(ContainerProfile.serializer())
         val workspaceProfilesSerializer = MapSerializer(String.serializer(), String.serializer())
         val seccompVerdictsSerializer = MapSerializer(String.serializer(), String.serializer())
         val json = Json { ignoreUnknownKeys = true }
@@ -154,7 +153,7 @@ class ContainerSettingsRepository @Inject constructor(
      * 只有用户显式 add 过的工作区才会用别的容器。
      */
     val workspaceProfilesFlow: Flow<Map<String, String>> = context.containerDataStore.data.map { prefs ->
-        decodeWorkspaceProfiles(prefs[WORKSPACE_PROFILES_KEY])
+        decodeWorkspaceProfiles(prefs[WORKSPACE_PROFILES_KEY]).orEmpty()
     }
 
     /** 远程模式下的默认容器 id；无值时默认内置 Alpine。 */
@@ -220,12 +219,17 @@ class ContainerSettingsRepository @Inject constructor(
         raw?.let { runCatching { json.decodeFromString(seccompVerdictsSerializer, it) }.getOrNull() }
             ?: emptyMap()
 
-    /** 用户自定义 profile 列表（不含内置）。解析失败回退空列表。 */
+    /** 展示用列表：解析失败回退空列表。清理/删除必须改用 [customProfilesForCleanup]。 */
     val customProfilesFlow: Flow<List<ContainerProfile>> = context.containerDataStore.data.map { prefs ->
-        prefs[CUSTOM_PROFILES_KEY]?.let { raw ->
-            runCatching { json.decodeFromString(profileSerializer, raw) }.getOrNull()
-        } ?: emptyList()
+        ContainerProfileCodec.decode(prefs[CUSTOM_PROFILES_KEY]).orEmpty()
     }
+
+    /** 删除或清理前读取：解析失败返回 null，调用方必须跳过破坏性操作。 */
+    suspend fun customProfilesForCleanup(): List<ContainerProfile>? =
+        ContainerProfileCodec.decode(context.containerDataStore.data.first()[CUSTOM_PROFILES_KEY])
+
+    suspend fun downloadedImagesForCleanup(): List<DownloadedImageRecord>? =
+        decodeDownloadedImages(context.containerDataStore.data.first()[DOWNLOADED_IMAGES_KEY])
 
     /** 设备总内存（MB），只查一次：binder IPC，不必每次 flow 发射都问。 */
     private val totalMemMb: Int by lazy { deviceTotalMemMb(context) }
@@ -268,14 +272,17 @@ class ContainerSettingsRepository @Inject constructor(
      * 为某个工作区指定容器 profile（键归一化后落盘）。已存在则覆盖。
      * 传无意义的工作区路径时什么都不做，避免写入一条永远匹配不上的记录。
      */
-    suspend fun putWorkspaceProfile(workspacePath: String, profileId: String) {
-        val key = ContainerWorkspaceKeys.normalize(workspacePath) ?: return
+    suspend fun putWorkspaceProfile(workspacePath: String, profileId: String): Boolean {
+        val key = ContainerWorkspaceKeys.normalize(workspacePath) ?: return false
+        var saved = false
         context.containerDataStore.edit { prefs ->
-            val current = decodeWorkspaceProfiles(prefs[WORKSPACE_PROFILES_KEY])
+            val current = decodeWorkspaceProfiles(prefs[WORKSPACE_PROFILES_KEY]) ?: return@edit
             prefs[WORKSPACE_PROFILES_KEY] = json.encodeToString(
                 workspaceProfilesSerializer, current + (key to profileId)
             )
+            saved = true
         }
+        return saved
     }
 
     /** 去掉某个工作区的容器覆盖（归一化后匹配）；返回是否真的删掉了一条。 */
@@ -283,7 +290,7 @@ class ContainerSettingsRepository @Inject constructor(
         val key = ContainerWorkspaceKeys.normalize(workspacePath) ?: return false
         var removed = false
         context.containerDataStore.edit { prefs ->
-            val current = decodeWorkspaceProfiles(prefs[WORKSPACE_PROFILES_KEY])
+            val current = decodeWorkspaceProfiles(prefs[WORKSPACE_PROFILES_KEY]) ?: return@edit
             if (key !in current) return@edit
             removed = true
             prefs[WORKSPACE_PROFILES_KEY] = json.encodeToString(
@@ -293,10 +300,11 @@ class ContainerSettingsRepository @Inject constructor(
         return removed
     }
 
-    /** 解析覆盖表 JSON；历史/损坏数据回退空表（等同于没配覆盖，走全局默认）。 */
-    private fun decodeWorkspaceProfiles(raw: String?): Map<String, String> =
-        raw?.let { runCatching { json.decodeFromString(workspaceProfilesSerializer, it) }.getOrNull() }
-            ?: emptyMap()
+    private fun decodeWorkspaceProfiles(raw: String?): Map<String, String>? =
+        if (raw == null) emptyMap() else runCatching { json.decodeFromString(workspaceProfilesSerializer, raw) }.getOrNull()
+
+    private fun decodeDownloadedImages(raw: String?): List<DownloadedImageRecord>? =
+        if (raw == null) emptyList() else runCatching { json.decodeFromString(downloadedImageSerializer, raw) }.getOrNull()
 
     /**
      * 首次启动（或旧版本升级）兜底：把内置 Alpine 补入列表（若缺），保证列表始终有内置项。
@@ -306,14 +314,10 @@ class ContainerSettingsRepository @Inject constructor(
     suspend fun ensureBuiltinDefault() {
         context.containerDataStore.edit { prefs ->
             if (prefs[INITIALIZED_KEY] == true) return@edit
+            val current = ContainerProfileCodec.decode(prefs[CUSTOM_PROFILES_KEY]) ?: return@edit
             prefs[INITIALIZED_KEY] = true
-            val current = prefs[CUSTOM_PROFILES_KEY]?.let { raw ->
-                runCatching { json.decodeFromString(profileSerializer, raw) }.getOrNull()
-            } ?: emptyList()
             if (current.none { it.id == ContainerProfile.BUILTIN_ID }) {
-                prefs[CUSTOM_PROFILES_KEY] = json.encodeToString(
-                    profileSerializer, listOf(ContainerProfile.BUILTIN_ALPINE) + current
-                )
+                prefs[CUSTOM_PROFILES_KEY] = ContainerProfileCodec.encode(listOf(ContainerProfile.BUILTIN_ALPINE) + current)
             }
         }
     }
@@ -326,13 +330,9 @@ class ContainerSettingsRepository @Inject constructor(
     suspend fun ensureProfileDisplayOrder() {
         context.containerDataStore.edit { prefs ->
             if (prefs[ORDER_MIGRATED_KEY] == true) return@edit
+            val current = ContainerProfileCodec.decode(prefs[CUSTOM_PROFILES_KEY]) ?: return@edit
+            prefs[CUSTOM_PROFILES_KEY] = ContainerProfileCodec.encode(current.sortedByDescending { it.createdAt })
             prefs[ORDER_MIGRATED_KEY] = true
-            val current = prefs[CUSTOM_PROFILES_KEY]?.let { raw ->
-                runCatching { json.decodeFromString(profileSerializer, raw) }.getOrNull()
-            } ?: emptyList()
-            prefs[CUSTOM_PROFILES_KEY] = json.encodeToString(
-                profileSerializer, current.sortedByDescending { it.createdAt }
-            )
         }
     }
 
@@ -342,12 +342,10 @@ class ContainerSettingsRepository @Inject constructor(
      */
     suspend fun reorderCustomProfiles(orderedIds: List<String>) {
         context.containerDataStore.edit { prefs ->
-            val current = prefs[CUSTOM_PROFILES_KEY]?.let { raw ->
-                runCatching { json.decodeFromString(profileSerializer, raw) }.getOrNull()
-            } ?: emptyList()
+            val current = ContainerProfileCodec.decode(prefs[CUSTOM_PROFILES_KEY]) ?: return@edit
             val byId = current.associateBy { it.id }
             val ordered = orderedIds.mapNotNull { byId[it] } + current.filterNot { it.id in orderedIds }
-            prefs[CUSTOM_PROFILES_KEY] = json.encodeToString(profileSerializer, ordered)
+            prefs[CUSTOM_PROFILES_KEY] = ContainerProfileCodec.encode(ordered)
         }
     }
 
@@ -362,42 +360,43 @@ class ContainerSettingsRepository @Inject constructor(
 
     /** 已下载镜像记录列表（按 entryId 去重，最新覆盖旧的）。 */
     val downloadedImagesFlow: Flow<List<DownloadedImageRecord>> = context.containerDataStore.data.map { prefs ->
-        prefs[DOWNLOADED_IMAGES_KEY]?.let { raw ->
-            runCatching { json.decodeFromString(downloadedImageSerializer, raw) }.getOrNull()
-        } ?: emptyList()
+        decodeDownloadedImages(prefs[DOWNLOADED_IMAGES_KEY]).orEmpty()
     }
 
-    suspend fun upsertDownloadedImage(record: DownloadedImageRecord) {
+    suspend fun upsertDownloadedImage(record: DownloadedImageRecord): Boolean {
+        var saved = false
         context.containerDataStore.edit { prefs ->
-            val current = prefs[DOWNLOADED_IMAGES_KEY]?.let { raw ->
-                runCatching { json.decodeFromString(downloadedImageSerializer, raw) }.getOrNull()
-            } ?: emptyList()
+            val current = decodeDownloadedImages(prefs[DOWNLOADED_IMAGES_KEY]) ?: return@edit
             val merged = current.filterNot { it.entryId == record.entryId } + record
             prefs[DOWNLOADED_IMAGES_KEY] = json.encodeToString(downloadedImageSerializer, merged)
+            saved = true
         }
+        return saved
     }
 
-    suspend fun removeDownloadedImage(entryId: String) {
+    suspend fun removeDownloadedImage(entryId: String): Boolean {
+        var saved = false
         context.containerDataStore.edit { prefs ->
-            val current = prefs[DOWNLOADED_IMAGES_KEY]?.let { raw ->
-                runCatching { json.decodeFromString(downloadedImageSerializer, raw) }.getOrNull()
-            } ?: emptyList()
+            val current = decodeDownloadedImages(prefs[DOWNLOADED_IMAGES_KEY]) ?: return@edit
             prefs[DOWNLOADED_IMAGES_KEY] =
                 json.encodeToString(downloadedImageSerializer, current.filterNot { it.entryId == entryId })
+            saved = true
         }
+        return saved
     }
 
     /** 批量移除已下载镜像记录：只做一次读改写，避免逐条写触发多次 DataStore 发射。 */
-    suspend fun removeDownloadedImages(entryIds: Collection<String>) {
-        if (entryIds.isEmpty()) return
+    suspend fun removeDownloadedImages(entryIds: Collection<String>): Boolean {
+        if (entryIds.isEmpty()) return true
         val targets = entryIds.toSet()
+        var saved = false
         context.containerDataStore.edit { prefs ->
-            val current = prefs[DOWNLOADED_IMAGES_KEY]?.let { raw ->
-                runCatching { json.decodeFromString(downloadedImageSerializer, raw) }.getOrNull()
-            } ?: emptyList()
+            val current = decodeDownloadedImages(prefs[DOWNLOADED_IMAGES_KEY]) ?: return@edit
             prefs[DOWNLOADED_IMAGES_KEY] =
                 json.encodeToString(downloadedImageSerializer, current.filterNot { it.entryId in targets })
+            saved = true
         }
+        return saved
     }
 
     /**
@@ -406,11 +405,10 @@ class ContainerSettingsRepository @Inject constructor(
      * 位置规则：列表顺序由用户拖拽决定（存储顺序即显示顺序），故新增插到最前（沿用旧的「新建在前」观感），
      * 编辑原地替换、不动位置。
      */
-    suspend fun upsertCustomProfile(profile: ContainerProfile) {
+    suspend fun upsertCustomProfile(profile: ContainerProfile): Boolean {
+        var saved = false
         context.containerDataStore.edit { prefs ->
-            val current = prefs[CUSTOM_PROFILES_KEY]?.let { raw ->
-                runCatching { json.decodeFromString(profileSerializer, raw) }.getOrNull()
-            } ?: emptyList()
+            val current = ContainerProfileCodec.decode(prefs[CUSTOM_PROFILES_KEY]) ?: return@edit
             val existing = current.firstOrNull { it.id == profile.id }
             val final = when {
                 profile.createdAt != 0L -> profile
@@ -422,17 +420,20 @@ class ContainerSettingsRepository @Inject constructor(
             } else {
                 listOf(final) + current
             }
-            prefs[CUSTOM_PROFILES_KEY] = json.encodeToString(profileSerializer, merged)
+            prefs[CUSTOM_PROFILES_KEY] = ContainerProfileCodec.encode(merged)
+            saved = true
         }
+        return saved
     }
 
-    suspend fun deleteCustomProfile(id: String) {
+    suspend fun deleteCustomProfile(id: String): Boolean {
+        var saved = false
         context.containerDataStore.edit { prefs ->
-            val current = prefs[CUSTOM_PROFILES_KEY]?.let { raw ->
-                runCatching { json.decodeFromString(profileSerializer, raw) }.getOrNull()
-            } ?: emptyList()
+            val current = ContainerProfileCodec.decode(prefs[CUSTOM_PROFILES_KEY]) ?: return@edit
             prefs[CUSTOM_PROFILES_KEY] =
-                json.encodeToString(profileSerializer, current.filterNot { it.id == id })
+                ContainerProfileCodec.encode(current.filterNot { it.id == id })
+            saved = true
         }
+        return saved
     }
 }

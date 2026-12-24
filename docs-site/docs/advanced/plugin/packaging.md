@@ -70,7 +70,7 @@ demo-kit-1.0.0.zip
 2. 将项目目录放入容器的 `~/.aharou/plugin-dev/<项目名>/`，每个目录均须包含 `plugin.json`；
 3. 回到插件页，在「开发中」标签页打开项目详情，点击「安装」或「重载」。开启期间保存文件将自动重载，下拉该列表可重新扫描目录。
 
-侧载不参与在线更新，普通 `.zip` 导入仍可使用。侧载打包会跳过 `node_modules`、`.git` 等目录，但最终仍受上述安装限制约束。
+侧载版本与正式安装的同名插件使用不同的安装身份和数据目录。保存后只重载侧载版本，不会替换正式版本。侧载不参与在线更新，普通 `.zip` 导入仍可使用。侧载打包会跳过 `node_modules`、`.git` 等目录，但最终仍受上述安装限制约束。
 
 远程 SSH 模式下，`~/.aharou/plugin-dev` 位于远端服务器上。
 
@@ -82,7 +82,7 @@ demo-kit-1.0.0.zip
 | plugin.json 缺少 / 无效字段 | 提示中会写出具体路径，请按 [清单参考](/advanced/plugin/manifest) 对照 |
 | 此版本不支持的字段 / 内容类型 | 使用了当前版本未实现的能力；未知字段不会被忽略 |
 | hooks 或 uiEntries 声明了 handler 但未声明运行时 | 带 handler 的贡献均需要 `runtime`，请在清单中补充入口 |
-| `uiEntries` 的 `slot` 无效 | 仅可取 `settings.general` / `settings.ai` / `settings.environment` / `settings.permissions` / `settings.data` / `settings.help` / `drawer.footer` / `chat.header.menu` / `chat.welcome` / `chat.session.menu` / `files.tree.menu` / `editor.selection.menu` / `backup.data` |
+| `uiEntries` 的 `slot` 无效 | 仅可取 `settings.general` / `settings.ai` / `settings.environment` / `settings.permissions` / `settings.data` / `settings.help` / `drawer.footer` / `chat.header.menu` / `chat.input.toolbar` / `chat.welcome` / `chat.session.menu` / `files.tree.menu` / `editor.selection.menu` / `backup.data` |
 | `uiEntries` 的 `page` 不是 HTML | `page` 必须指向包内 `.html` 或 `.htm` |
 | `uiEntries` 同时声明或缺少入口类型 | `page`、`handler` 必须且只能出现一个 |
 | `uiEntries` 在设置页槽位使用 handler | `settings.*` 槽位只接受 `page` 入口 |

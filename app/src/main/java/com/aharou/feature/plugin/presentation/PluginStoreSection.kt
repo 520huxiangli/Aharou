@@ -58,6 +58,7 @@ import coil.compose.AsyncImage
 import com.aharou.R
 import com.aharou.core.theme.Spacing
 import com.aharou.core.theme.semanticColors
+import com.aharou.core.ui.LoadingSkeleton
 import com.aharou.core.ui.SegmentedTabs
 import com.aharou.feature.plugin.data.market.OperitMarketListing
 import com.aharou.feature.settings.presentation.component.LazyGroupItem
@@ -187,12 +188,7 @@ private fun AharouStorePage(
         ) {
             when {
                 state.loading && state.items.isEmpty() -> item(key = "loading", contentType = "loading") {
-                    Box(
-                        modifier = Modifier.fillParentMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.dp)
-                    }
+                    LoadingSkeleton(Modifier.fillParentMaxSize())
                 }
                 indexError != null && state.items.isEmpty() -> item(key = "error", contentType = "empty") {
                     StoreErrorState(

@@ -45,6 +45,7 @@ import com.aharou.feature.agent.domain.tool.editor.EditFileTool
 import com.aharou.feature.agent.domain.tool.git.GitBlameTool
 import com.aharou.feature.agent.domain.tool.dependency.DependencyCheckTool
 import com.aharou.feature.agent.domain.tool.device.DeviceTool
+import com.aharou.feature.music.domain.MusicTool
 import com.aharou.feature.agent.domain.tool.device.PhoneCallTool
 import com.aharou.feature.agent.domain.tool.container.ExecuteCommandTool
 import com.aharou.feature.agent.domain.tool.container.TerminalSessionTool
@@ -64,6 +65,7 @@ import com.aharou.feature.agent.domain.personal.PersonalContextTool
 import com.aharou.feature.agent.domain.prompt.SystemPromptProvider
 import com.aharou.feature.agent.domain.workflow.AgentWorkflow
 import com.aharou.feature.agent.domain.tool.ToolPermissionManager
+import com.aharou.feature.agent.domain.permission.PermissionRulesRepository
 import com.aharou.feature.agent.domain.permission.ToolPermissionPolicyEngine
 import com.aharou.feature.agent.domain.tool.ToolCallGuard
 import com.aharou.feature.agent.domain.tool.ToolCallIdempotencyStore
@@ -502,9 +504,11 @@ object AgentModule {
         gitBlameTool: GitBlameTool,
         mcpAppTool: McpAppTool,
         appKnowledgeTool: AppKnowledgeTool,
-        guard: ToolCallGuard
+        musicTool: MusicTool,
+        guard: ToolCallGuard,
+        permissionRules: PermissionRulesRepository,
     ): ToolRegistry {
-        return ToolRegistry(guard).apply {
+        return ToolRegistry(guard, permissionRules).apply {
             register("readFile", readFileTool)
             register("sendFile", sendFileTool)
             register("sendToChat", sendImFileTool)
@@ -547,6 +551,7 @@ object AgentModule {
             register("git_blame", gitBlameTool)
             register("mcp_app", mcpAppTool)
             register("app_knowledge", appKnowledgeTool)
+            register("music", musicTool)
         }
     }
 

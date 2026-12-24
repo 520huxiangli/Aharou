@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.aharou.core.datastore.preferencesCorruptionHandler
+import com.aharou.core.util.FileLogger
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -32,12 +33,12 @@ class PluginOverlayPositionRepository @Inject constructor(
 
     suspend fun get(pluginId: String, surfaceId: String): PluginOverlayPosition? {
         val all = context.pluginOverlayPositionDataStore.data.first()[KEY]
-        return decode(all)[key(pluginId, surfaceId)]
+        return decode(all)?.get(key(pluginId, surfaceId))
     }
 
     suspend fun save(pluginId: String, surfaceId: String, x: Int, y: Int) {
         context.pluginOverlayPositionDataStore.edit { prefs ->
-            val next = decode(prefs[KEY]).toMutableMap()
+            val next = decode(prefs[KEY])?.toMutableMap() ?: return@edit
             next[key(pluginId, surfaceId)] = PluginOverlayPosition(x, y)
             prefs[KEY] = json.encodeToString(next)
         }
@@ -45,11 +46,14 @@ class PluginOverlayPositionRepository @Inject constructor(
 
     private fun key(pluginId: String, surfaceId: String): String = "$pluginId:$surfaceId"
 
-    private fun decode(raw: String?): Map<String, PluginOverlayPosition> {
-        if (raw.isNullOrBlank()) return emptyMap()
+    private fun decode(raw: String?): Map<String, PluginOverlayPosition>? {
+        if (raw == null) return emptyMap()
         return runCatching {
             json.decodeFromString<Map<String, PluginOverlayPosition>>(raw)
-        }.getOrDefault(emptyMap())
+        }.getOrElse {
+            FileLogger.w("PluginOverlayPosition", "悬浮窗位置无法解析，保留原记录")
+            null
+        }
     }
 
     private companion object {

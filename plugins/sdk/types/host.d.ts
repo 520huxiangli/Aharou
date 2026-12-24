@@ -1,10 +1,8 @@
 // 宿主插件 API 的类型参考（仓库内文件，不是 npm 包，没有构建流程）。
-//
 // 事实源按优先级：
 //   1. app/src/main/java/com/aharou/feature/plugin/domain/PluginHostApiCatalog.kt   —— 哪些方法、谁能调
 //   2. app/src/main/java/com/aharou/feature/plugin/runtime/PluginHostApiDispatcher.kt —— 参数键与返回结构
 //   3. presentation/PluginWebBridge.kt、overlay/PluginOverlayBridge.kt           —— 页面/浮层专属方法
-//
 // 方法名与可用来源由 scripts/check-page-bridge.py 对账（只对方法名，不校验类型）；
 // 改宿主方法或参数时同步改这份声明，否则作者看到的类型会跟实现漂移。
 //
@@ -14,6 +12,7 @@
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
 export type JsonObject = { [key: string]: JsonValue };
+export * from "./dashboard";
 
 /** 无参数方法；调用时传也可以，多传的键会被宿主忽略。 */
 export type NoParams = Record<string, never>;

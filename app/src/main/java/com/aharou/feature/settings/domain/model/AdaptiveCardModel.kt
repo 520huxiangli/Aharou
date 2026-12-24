@@ -31,7 +31,9 @@ data class DashboardContext(
     val buttonTitle: String = "",
     val buttonValue: String = "",
     /** 卡片里输入框的当前值，键为元素 id；脚本侧通过 AICODE_INPUT_<ID> 读到。 */
-    val inputs: Map<String, String> = emptyMap()
+    val inputs: Map<String, String> = emptyMap(),
+    val contextUsedTokens: Int = 0,
+    val contextLimitTokens: Int = 0
 )
 
 /**
@@ -357,7 +359,8 @@ data class StatusDotElement(
  * 键值对明细列表。
  */
 data class FactSetElement(
-    val facts: List<FactItem> = emptyList()
+    val facts: List<FactItem> = emptyList(),
+    val fontSizeSp: Float? = null
 ) : AdaptiveCardElement
 
 /**
@@ -471,7 +474,8 @@ data class ActionButtonElement(
     val color: CardColor = CardColor.Accent,
     val padding: CardPadding? = null,
     val margin: CardPadding? = null,
-    val disabled: Boolean = false
+    val disabled: Boolean = false,
+    val id: String? = null
 ) : AdaptiveCardElement
 
 /**

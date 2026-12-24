@@ -30,7 +30,6 @@ import com.aharou.feature.agent.domain.container.LinuxContainerEngine
 import com.aharou.feature.settings.data.repository.AgentSoundSettingsRepository
 import com.aharou.feature.settings.data.repository.DefaultModelSettingsRepository
 import com.aharou.feature.settings.data.repository.GeneralSettingsRepository
-import com.aharou.feature.settings.data.repository.KeepaliveSettingsRepository
 import com.aharou.feature.settings.data.repository.ModelReasoningEffortRepository
 import com.aharou.feature.settings.data.repository.StartupSessionMode
 import com.aharou.feature.agent.domain.model.AgentContext
@@ -128,12 +127,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
-import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.BufferedOutputStream
@@ -177,7 +174,6 @@ class AIAgentViewModel @Inject constructor(
     private val agentSoundSettings: AgentSoundSettingsRepository,
     private val agentCompletedNotifier: AgentCompletedNotifier,
     private val generalSettingsRepository: GeneralSettingsRepository,
-    private val keepaliveSettings: KeepaliveSettingsRepository,
     private val subAgentEventBus: SubAgentEventBus,
     private val subAgentRunLifecycle: com.aharou.feature.agent.domain.subagent.SubAgentRunLifecycle,
     private val agentNotificationCenter: AgentNotificationCenter,
@@ -248,10 +244,6 @@ class AIAgentViewModel @Inject constructor(
             .apply { setReferenceCounted(false) }
     }
 
-    /** 设置里用户手动开启的常驻保活；agent 任务收尾时不能把它一并关掉。 */
-    @Volatile
-    private var userKeepaliveEnabled = false
-
     /** WakeLock 续期协程：单次 acquire 的超时覆盖不了超长任务，需在到期前重新续上。 */
     private var wakeLockRenewJob: Job? = null
 
@@ -305,14 +297,6 @@ class AIAgentViewModel @Inject constructor(
         }
         com.aharou.feature.agent.domain.runtime.AgentRuntimeStatus.setActive(active)
     }
-
-    private val _messageLimit = MutableStateFlow<Map<String, Int>>(emptyMap())
-    private val defaultLimit = 30
-    // 已真正加载过的分页上限（key = 会话 id）；写入发生在 Default 调度器（见 messagesState），故用并发映射。
-    private val loadedMessageLimits = java.util.concurrent.ConcurrentHashMap<String, Int>()
-
-    /** 聊天记录搜索定位时预留的分页余量（条数上限与防抖在 [ChatSearchController]）。 */
-    private val messageLimitMargin = 5
 
     /**
      * 各会话各自的输入草稿，按会话区分持久化到磁盘：进程重启后草稿依然保留。
@@ -567,16 +551,11 @@ class AIAgentViewModel @Inject constructor(
     /** 单次工具耗时（毫秒）：key = 工具消息 id，本次进程内有效（见 [SessionRunRegistry.toolDurations]）。 */
     val toolDurations = runRegistry.toolDurations
 
-    fun loadMoreMessages() {
-        val sid = _currentSessionId.value ?: return
-        val state = messagesState.value
-        if (state.sessionId != sid || !state.loaded || !state.hasMore) return
-        val currentLimit = _messageLimit.value[sid] ?: defaultLimit
-        // 上次抬升的上限还没查完（loadedMessageLimits 未跟上）时直接返回，拦住快速滚动连发的重复全表查询。
-        if (loadedMessageLimits[sid] != currentLimit) return
-        // 按当前上限比例递增（封顶 90）：折叠后可见项很少时，定步长 30 要连续补载很多次。
-        _messageLimit.value = _messageLimit.value +
-            (sid to (currentLimit + (currentLimit / 2).coerceIn(30, 90)))
+    fun pageMessages(state: ChatMessagesState, newer: Boolean) = messageWindow.page(state, newer)
+
+    fun showLatestMessages() {
+        chatSearch.consumePendingScroll()
+        messageWindow.latest()
     }
 
     /** 容器初始化实时进度（解压/部署/装包），AI 页底部气泡展示。 */
@@ -616,13 +595,18 @@ class AIAgentViewModel @Inject constructor(
         }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+    private val _sessionListLoaded = MutableStateFlow(false)
+    val sessionListLoaded: StateFlow<Boolean> = _sessionListLoaded
+
     /**
      * 会话按工作区分组（文件夹 = 工作区 = 仓库）。侧边栏要看其他文件夹里有什么，
      * 而 [sessions] 只含当前工作区，所以这里单独走一次全量查询。
      */
     val sessionsByWorkspace: StateFlow<Map<String, List<ChatSession>>> = chatSessionDao
         .getAllRootSessions()
-        .map { list -> list.map { it.toDomain() }.groupBy { it.workspacePath } }
+        .map { list ->
+            list.map { it.toDomain() }.groupBy { it.workspacePath }.also { _sessionListLoaded.value = true }
+        }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
     /**
@@ -648,27 +632,10 @@ class AIAgentViewModel @Inject constructor(
 
     fun clearChatSearch() = chatSearch.clear()
 
-    /**
-     * 打开一条搜索命中：切到对应会话，把该会话分页上限抬到足够包含目标消息，并登记待定位消息。
-     * 实际滚动由聊天页在消息就绪后完成。搜索词与结果保留，重开侧边栏仍停在结果列表。
-     */
     fun openChatSearchHit(hit: ChatSearchHit) {
         selectSession(hit.sessionId)
-        viewModelScope.launch {
-            val timestamp = withContext(Dispatchers.IO) {
-                agentMessageDao.getMessageById(hit.messageId)?.timestamp
-            }
-            if (timestamp != null) {
-                val needed = withContext(Dispatchers.IO) {
-                    agentMessageDao.countMessagesFromTimestamp(hit.sessionId, timestamp)
-                } + messageLimitMargin
-                val current = _messageLimit.value[hit.sessionId] ?: defaultLimit
-                if (needed > current) {
-                    _messageLimit.value = _messageLimit.value + (hit.sessionId to needed)
-                }
-            }
-            chatSearch.markPendingScroll(hit.sessionId, hit.messageId)
-        }
+        chatSearch.markPendingScroll(hit.sessionId, hit.messageId)
+        messageWindow.open(hit)
     }
 
     // ── 文件浏览（侧边栏「文件」Tab）：状态与操作整块在 [FileBrowseController] ──
@@ -752,38 +719,8 @@ class AIAgentViewModel @Inject constructor(
     /** 消息变体：每个变体组当前展示的版本在组内排序后的下标（见 [applyVariantSelection]）。 */
     private val _variantSelections = MutableStateFlow<Map<String, Int>>(emptyMap())
 
-    /**
-     * 当前会话的消息状态：会话切换时自动切换到对应历史，并携带所属会话 id 与 loaded 标志，
-     * 使 UI 能区分「切换/冷启动加载中」与「空会话」——避免先闪 Welcome 或上一个会话的消息再突然刷新。
-     * 过滤掉「纯工具调用」的空助手行（content 为空、仅用于回放配对，不应显示为气泡）。
-     */
-    val messagesState: StateFlow<ChatMessagesState> = combine(
-        _currentSessionId,
-        _messageLimit,
-        _variantSelections
-    ) { id, limitMap, selections -> Triple(id, limitMap[id] ?: defaultLimit, selections) }
-        .flatMapLatest { (id, limit, selections) ->
-            if (id == null) flowOf(ChatMessagesState(null, emptyList(), loaded = false))
-            else messagePersistenceUseCase.messagesFlow(id, limit).map { list ->
-                ChatMessagesState(
-                    sessionId = id,
-                    messages = applyVariantSelection(
-                        messagePersistenceUseCase.restoreAll(list).filterNot {
-                            it.role == MessageRole.ASSISTANT.name &&
-                                !it.content.hasVisibleContent() && it.reasoning.isNullOrEmpty() && it.attachmentsJson.isNullOrBlank()
-                        },
-                        selections
-                    ),
-                    loaded = true,
-                    hasMore = list.size >= limit,
-                    isLoadingMore = false,
-                    limit = limit
-                )
-            }.onEach { loadedMessageLimits[id] = limit }
-        }
-        // restoreAll 内部已逐条切 Dispatchers.IO，这里用 Default 承接附件 JSON 解析等 CPU 工作，避免嵌套线程切换。
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ChatMessagesState(null, emptyList(), loaded = false))
+    private val messageWindow = ChatMessageWindow(_currentSessionId, messagePersistenceUseCase, _variantSelections)
+    val messagesState: StateFlow<ChatMessagesState> = messageWindow.state(viewModelScope)
 
     val runningTool: StateFlow<List<RunningToolOutput>> =
         turnRuntime.runningTool(_currentSessionId, viewModelScope)
@@ -924,7 +861,7 @@ class AIAgentViewModel @Inject constructor(
 
     /** 任务开始：拿 CPU 唤醒锁并拉起前台保活通知，避免熄屏或切后台时进程被挂起、回收。 */
     private fun acquireKeepalive() {
-        TerminalKeepaliveService.enablePersistent(context)
+        TerminalKeepaliveService.startSession(context, TerminalKeepaliveService.AGENT_SESSION_KEY)
         runCatching { wakeLock.acquire(KEEPALIVE_TIMEOUT_MS) }
             .onFailure { FileLogger.e(TAG, "acquire wakeLock failed", it) }
         if (wakeLockRenewJob?.isActive != true) wakeLockRenewJob = runRegistry.executionScope.launch {
@@ -932,16 +869,14 @@ class AIAgentViewModel @Inject constructor(
         }
     }
 
-    /** 任务收尾：释放唤醒锁；仅当既无后台终端任务、用户也没手动开保活时才停前台服务。 */
+    /** 所有 AI 任务只占一次登记，常驻和后台终端由服务独立管理。 */
     private fun releaseKeepalive() {
         wakeLockRenewJob?.cancel().also { wakeLockRenewJob = null }
         if (wakeLock.isHeld) {
             runCatching { wakeLock.release() }
                 .onFailure { FileLogger.e(TAG, "release wakeLock failed", it) }
         }
-        if (!userKeepaliveEnabled && !terminalSessionManager.hasBackgroundTabs()) {
-            TerminalKeepaliveService.disablePersistent(context)
-        }
+        TerminalKeepaliveService.stopSession(context, TerminalKeepaliveService.AGENT_SESSION_KEY)
     }
 
     private companion object {
@@ -996,13 +931,12 @@ class AIAgentViewModel @Inject constructor(
         // 横幅与一键重试仍在；末条不再是错误行（已重试或继续对话）时清除该会话的错误态。
         viewModelScope.launch {
             _currentSessionId.filterNotNull().flatMapLatest { id ->
-                agentMessageDao.getMessagesBySessionPaged(id, 1)
-            }.collect { list ->
-                val sessionId = _currentSessionId.value ?: return@collect
+                agentMessageDao.observeLastError(id).map { id to it }
+            }.collect { (sessionId, error) ->
+                if (sessionId != _currentSessionId.value) return@collect
                 if (sessionJobs[sessionId]?.isCompleted == false || sessionId in stoppingSessions) return@collect
                 val state = _agentStates.value[sessionId]
                 if (state is AgentUIState.Loading || state is AgentUIState.Streaming) return@collect
-                val error = list.lastOrNull()?.error
                 if (error.isNullOrBlank()) {
                     if (state is AgentUIState.Error) setAgentState(sessionId, AgentUIState.Idle)
                 } else {
@@ -1085,7 +1019,6 @@ class AIAgentViewModel @Inject constructor(
         sharedInboxDelivery.bind { path -> deliverInboxToDefaultSession(path) }
         // 后台命令（notify=true）结束回调：注入消息并触发 AI 新一轮。
         scope.launch { terminalSessionProvider.tabFinishedEvents.collect { handleBackgroundCommandFinished(it) } }
-        scope.launch { keepaliveSettings.enabledFlow.collect { userKeepaliveEnabled = it } }
         // 子代理生命周期事件：SPAWNED 起子会话工作流、STOPPED 停、COMPLETED/FAILED 通知父会话、DELETED 清状态。
         scope.launch {
             subAgentEventBus.events.collect { event ->
@@ -1483,7 +1416,10 @@ class AIAgentViewModel @Inject constructor(
             pluginRunStateStore.started(sessionId)
             currentJob.invokeOnCompletion {
                 runRegistry.executionScope.launch {
-                    if (sessionJobs[sessionId] !== currentJob) return@launch
+                    if (sessionJobs[sessionId] !== currentJob) {
+                        if (!stopController.stoppingAll && sessionJobs.values.none { !it.isCompleted }) releaseKeepalive()
+                        return@launch
+                    }
                     sessionJobs.remove(sessionId)
                     _activeAgentSessions.value = _activeAgentSessions.value - sessionId
                     pluginRunStateStore.finished(sessionId, "completed", null)
@@ -2190,25 +2126,23 @@ class AIAgentViewModel @Inject constructor(
         val sessionId = _currentSessionId.value ?: return@launch
         val target = agentMessageDao.getMessageById(messageId) ?: return@launch
         if (target.sessionId != sessionId || target.role != MessageRole.ASSISTANT.name) return@launch
-        val all = agentMessageDao.getMessagesBySessionOnce(sessionId)
-        val userMessage = all.lastOrNull {
-            it.role == MessageRole.USER.name && !it.isCompactionMarker && !it.isContextSummary
-        } ?: return@launch
+        val userMessage = agentMessageDao.lastUserRequest(sessionId) ?: return@launch
         val groupId = target.variantGroupId ?: target.id
-        val members = all.filter { it.variantGroupId == groupId }
+        val members = agentMessageDao.variantRows(sessionId, groupId)
         // 老版本重排过提问，所选旧回答可能更早，用整组的最后输出限定最近一轮。
         if ((members.maxOfOrNull { it.timestamp } ?: target.timestamp) <= userMessage.timestamp) return@launch
         cancelRunningTurn(sessionId)
         val prepared = restoreAttachmentRequest(context, userMessage.content, userMessage.attachmentsJson)
-        val turnIds = members.ifEmpty { all.filter { it.timestamp > userMessage.timestamp && it.role != MessageRole.USER.name } }.map { it.id }
+        val turnIds = if (members.isNotEmpty()) members.map { it.id }
+            else agentMessageDao.turnIdsAfter(sessionId, userMessage.timestamp)
         val existingIndices = members.map { it.variantIndex }.distinct()
         val nextIndex = nextVariantIndex(existingIndices)
         val selectedIds = members.filter { it.variantIndex == target.variantIndex }.map { it.id }
+        val lastBefore = agentMessageDao.latestRowCursor(sessionId) ?: return@launch
         if (members.isEmpty()) agentMessageDao.assignVariant(turnIds, groupId, 0, excluded = true)
         else agentMessageDao.updateContextExcluded(turnIds, excluded = true)
         messagePersistenceUseCase.invalidateHistory(sessionId)
         setAgentState(sessionId, AgentUIState.Idle)
-        val known = all.mapTo(hashSetOf()) { it.id }
         var assigned = false
         try {
             executeAgentRequestStream(
@@ -2217,10 +2151,26 @@ class AIAgentViewModel @Inject constructor(
                 inputAttachments = prepared.attachments, targetSessionId = sessionId,
                 replayUserMessageId = userMessage.id
             ).join()
-            val newIds = agentMessageDao.getMessagesBySessionOnce(sessionId).asSequence()
-                .dropWhile { it.id in known }.takeWhile { it.role != MessageRole.USER.name }
-                .filter { it.id !in known && it.variantGroupId == null && it.error.isNullOrBlank() }
-                .map { it.id }.toList()
+            // 只从跑之前最后一行之后增量取新消息，长会话不再整段重读。
+            val newIds = mutableListOf<String>()
+            var afterTime = lastBefore.timestamp
+            var afterId = lastBefore.id
+            var reachedNewUser = false
+            while (!reachedNewUser) {
+                val page = agentMessageDao.getPageBySessionAfter(sessionId, afterTime, afterId, 64)
+                if (page.isEmpty()) break
+                for (row in page) {
+                    if (row.role == MessageRole.USER.name) {
+                        reachedNewUser = true
+                        break
+                    }
+                    if (row.variantGroupId == null && row.error.isNullOrBlank()) newIds.add(row.id)
+                }
+                val tail = page.last()
+                afterTime = tail.timestamp
+                afterId = tail.id
+                if (page.size < 64) break
+            }
             if (newIds.isNotEmpty()) {
                 agentMessageDao.assignVariant(newIds, groupId, nextIndex, excluded = false)
                 assigned = true
@@ -2237,8 +2187,7 @@ class AIAgentViewModel @Inject constructor(
     fun selectMessageVariant(groupId: String, position: Int) {
         viewModelScope.launch {
             val sessionId = _currentSessionId.value ?: return@launch
-            val members = agentMessageDao.getMessagesBySessionOnce(sessionId)
-                .filter { it.variantGroupId == groupId }
+            val members = agentMessageDao.variantMembers(sessionId, groupId)
             val indices = members.map { it.variantIndex }.distinct().sorted()
             if (indices.isEmpty()) return@launch
             val clamped = position.coerceIn(0, indices.size - 1)
@@ -2255,8 +2204,7 @@ class AIAgentViewModel @Inject constructor(
     fun deleteMessageVariant(groupId: String, position: Int) {
         viewModelScope.launch {
             val sessionId = _currentSessionId.value ?: return@launch
-            val members = agentMessageDao.getMessagesBySessionOnce(sessionId)
-                .filter { it.variantGroupId == groupId }
+            val members = agentMessageDao.variantMembers(sessionId, groupId)
             val indices = members.map { it.variantIndex }.distinct().sorted()
             if (indices.size <= 1) return@launch
             val removed = indices[position.coerceIn(0, indices.size - 1)]

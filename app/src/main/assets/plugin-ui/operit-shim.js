@@ -24,7 +24,7 @@ const { AsyncLocalStorage } = require('async_hooks');
 
 const JSONRPC_VERSION = '2.0';
 const HOST_PREFIX = 'host.';
-const INVOKE_METHODS = new Set(['tool.invoke', 'hook.invoke', 'ui.invoke']);
+const INVOKE_METHODS = new Set(['tool.invoke', 'hook.invoke', 'ui.invoke', 'dashboard.invoke']);
 /** shim 内置处理的 `ui.invoke` handler 名：插件没注册同名 handler 时由路线表接手。 */
 const COMPOSE_UI_HANDLERS = new Set(['ui.render', 'ui.dispatch', 'ui.routes', 'ui.jsbridge']);
 const DEFAULT_LANG = 'en';

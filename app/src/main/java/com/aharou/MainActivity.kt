@@ -783,8 +783,8 @@ fun AppNavigation(
     // 侧栏内容：modal 抽屉与大屏常驻栏共用同一份，不在两处重复几十行参数。
     val drawerBody: @Composable () -> Unit = {
         ChatDrawerContent(
-            sessions = sessions,
-            workspaces = allWorkspaces,
+            sessions = sessions, workspaces = allWorkspaces,
+            sessionListLoaded = agentViewModel.sessionListLoaded.collectAsStateWithLifecycle().value,
             currentWorkspacePath = currentWorkspace?.path ?: "",
             currentSessionId = currentSessionId,
             agentStates = agentStates,

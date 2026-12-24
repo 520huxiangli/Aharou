@@ -32,6 +32,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,7 +57,11 @@ import com.aharou.feature.settings.domain.model.TabSetElement
 import com.aharou.feature.settings.domain.model.TextSize
 import com.aharou.feature.settings.domain.model.TextWeight
 import compose.icons.FeatherIcons
+import compose.icons.feathericons.Activity
+import compose.icons.feathericons.BarChart2
+import compose.icons.feathericons.Clock
 import compose.icons.feathericons.Copy
+import compose.icons.feathericons.Database
 import compose.icons.feathericons.ExternalLink
 import compose.icons.feathericons.HelpCircle
 
@@ -287,6 +292,9 @@ private fun RenderPillsTabBar(
     }
 }
 
+internal val LocalPanelSubmit = staticCompositionLocalOf<((String) -> Unit)?> { null }
+internal val LocalPanelBusy = staticCompositionLocalOf { false }
+
 @Composable
 internal fun RenderActionButton(
     element: ActionButtonElement,
@@ -295,9 +303,10 @@ internal fun RenderActionButton(
     modifier: Modifier = Modifier
 ) {
     val (bgColor, _) = resolveContainerColors(element.style)
-    // 禁用态改用 disabled 控件的次级色；submit 与 refresh 走同一条回调，都是重跑脚本
-    val fgColor = if (element.disabled) MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f) else resolveColor(element.color, false)
-    val effectiveBg = if (element.disabled) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f) else if (element.style == ContainerStyle.DEFAULT) fgColor.copy(alpha = 0.12f) else bgColor
+    val submit = LocalPanelSubmit.current
+    val disabled = element.disabled || LocalPanelBusy.current
+    val fgColor = if (disabled) MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f) else resolveColor(element.color, false)
+    val effectiveBg = if (disabled) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f) else if (element.style == ContainerStyle.DEFAULT) fgColor.copy(alpha = 0.12f) else bgColor
     val isRefresh = element.actionType.lowercase().let { it == "refresh" || it == "submit" }
 
     val action: AdaptiveCardAction? = when (element.actionType.lowercase()) {
@@ -314,7 +323,14 @@ internal fun RenderActionButton(
             .clip(RoundedCornerShape(Radius.sm))
             .applyMargin(element.margin)
             .applyPadding(element.padding)
-            .clickable(enabled = !element.disabled) { if (isRefresh) onRefresh(element.title, element.value) else action?.let(onAction) },
+            .clickable(enabled = !disabled) {
+                when {
+                    submit != null && element.actionType.equals("submit", ignoreCase = true) ->
+                        submit(element.id ?: element.value ?: element.title)
+                    isRefresh -> onRefresh(element.title, element.value)
+                    else -> action?.let(onAction)
+                }
+            },
         shape = RoundedCornerShape(Radius.sm),
         color = effectiveBg,
         border = if (element.style == ContainerStyle.DEFAULT) null
@@ -348,6 +364,10 @@ internal fun resolveIcon(name: String): ImageVector? {
     return when (name.trim().lowercase()) {
         "external-link", "externallink", "link" -> FeatherIcons.ExternalLink
         "copy" -> FeatherIcons.Copy
+        "clock" -> FeatherIcons.Clock
+        "database" -> FeatherIcons.Database
+        "bar-chart", "bar-chart-2" -> FeatherIcons.BarChart2
+        "activity" -> FeatherIcons.Activity
         "help", "help-circle", "question" -> FeatherIcons.HelpCircle
         else -> null
     }

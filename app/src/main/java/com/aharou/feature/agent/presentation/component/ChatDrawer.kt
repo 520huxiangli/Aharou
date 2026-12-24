@@ -37,7 +37,6 @@ import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -81,6 +80,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import com.aharou.core.theme.Radius
 import com.aharou.core.theme.Spacing
 import com.aharou.core.theme.semanticColors
+import com.aharou.core.ui.LoadingSkeleton
 import com.aharou.core.ui.SegmentedTabs
 import com.aharou.feature.agent.domain.export.ExportFormat
 import com.aharou.core.ui.rememberImeBottomInset
@@ -189,6 +189,7 @@ fun ChatDrawerContent(
     onStopCurrentSessions: suspend () -> Unit = {},
     /** 插件外部会话的点击；宿主能真正渲染外部会话时传进来，未接入时留空，列表照常展示但点击不切换。 */
     onSelectExternalSession: ((ExternalSessionSummary) -> Unit)? = null,
+    sessionListLoaded: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     // 每个会话的已读时间：晚于它且不是当前会话 → 标题后画未读点。
@@ -347,7 +348,9 @@ fun ChatDrawerContent(
 
         Box(modifier = Modifier.weight(1f)) {
             when (selectedTab) {
-                0 -> SessionListTab(
+                0 -> if (!sessionListLoaded && sessions.isEmpty() && !externalSessions.hasContent && searchQuery.isBlank()) {
+                    LoadingSkeleton(Modifier.fillMaxSize().padding(horizontal = Spacing.lg))
+                } else SessionListTab(
                     sessions = sessions,
                     workspaces = workspaces,
                     currentWorkspacePath = currentWorkspacePath,

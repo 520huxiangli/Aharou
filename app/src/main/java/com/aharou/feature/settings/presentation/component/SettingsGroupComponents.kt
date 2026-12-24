@@ -31,6 +31,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import com.aharou.core.ui.ChevronRotationStyle
 import com.aharou.core.ui.ExpandableChevronIcon
+import com.aharou.core.ui.pressFeedback
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
@@ -211,7 +212,7 @@ fun SettingsRow(
 ) {
     val baseModifier = modifier
         .fillMaxWidth()
-        .let { if (onClick != null && enabled) it.clickable { onClick() } else it }
+        .let { if (onClick != null && enabled) it.pressFeedback(onClick) else it }
         .padding(horizontal = Spacing.lg, vertical = 11.dp)
     Row(
         modifier = baseModifier.alpha(if (enabled) 1f else 0.5f),

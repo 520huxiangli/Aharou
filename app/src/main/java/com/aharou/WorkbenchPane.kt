@@ -8,6 +8,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.hilt.navigation.compose.hiltViewModel
+import com.aharou.core.ui.fadeOnChange
 import com.aharou.feature.credentials.presentation.CredentialViewModel
 import com.aharou.feature.credentials.presentation.component.CredentialScreen
 import com.aharou.feature.editor.presentation.CodeEditorScreen
@@ -51,7 +52,7 @@ internal fun WorkbenchPaneContent(
     pluginHost: com.aharou.feature.plugin.presentation.PluginHostState? = null,
     modifier: Modifier = Modifier
 ) {
-    Box(modifier = modifier) {
+    Box(modifier = modifier.fadeOnChange(kind)) {
         when (kind) {
             WorkbenchPaneKind.NONE -> Unit
 

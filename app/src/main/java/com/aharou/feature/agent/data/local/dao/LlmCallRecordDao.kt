@@ -82,8 +82,50 @@ data class RecentCallRecord(
     val providerName: String?
 )
 
+data class SessionDashboardUsage(
+    val callCount: Int,
+    val totalCachedTokens: Long,
+    val modelDurationMillis: Long,
+    val avgTtfbMillis: Double?,
+    val outputTokensPerSecond: Double?,
+    val messageCount: Int,
+    val userTurnCount: Int,
+    val lastInputTokens: Int?,
+    val lastOutputTokens: Int?,
+    val lastCachedTokens: Int?
+)
+
 @Dao
 interface LlmCallRecordDao {
+    @Query("SELECT MAX(id) FROM llm_call_records WHERE sessionId = :sessionId")
+    fun observeLastCallId(sessionId: String): Flow<Long?>
+
+    // 消息列表只加载一段；次数取整段会话，速度只用成功且有首字计时的聊天请求。
+    @Query(
+        """
+        WITH latest AS (
+            SELECT inputTokens, outputTokens, cachedInputTokens FROM llm_call_records
+            WHERE sessionId = :sessionId AND kind = 'chat' AND status = 'success' ORDER BY id DESC LIMIT 1
+        )
+        SELECT COUNT(*) AS callCount,
+               COALESCE(SUM(cachedInputTokens), 0) AS totalCachedTokens,
+               COALESCE(SUM(CASE WHEN status = 'success' THEN durationMillis END), 0) AS modelDurationMillis,
+               AVG(ttfbMillis) AS avgTtfbMillis,
+               1000.0 * SUM(CASE WHEN timed THEN outputTokens END) /
+                   NULLIF(SUM(CASE WHEN timed THEN durationMillis - ttfbMillis END), 0) AS outputTokensPerSecond,
+               (SELECT COUNT(*) FROM agent_messages WHERE sessionId = :sessionId) AS messageCount,
+               (SELECT COUNT(*) FROM agent_messages WHERE sessionId = :sessionId AND role = 'USER') AS userTurnCount,
+               (SELECT inputTokens FROM latest) AS lastInputTokens,
+               (SELECT outputTokens FROM latest) AS lastOutputTokens,
+               (SELECT cachedInputTokens FROM latest) AS lastCachedTokens
+        FROM (
+            SELECT cachedInputTokens, status, durationMillis, ttfbMillis, outputTokens,
+                   kind = 'chat' AND status = 'success' AND outputTokens > 0 AND durationMillis > ttfbMillis AS timed
+            FROM llm_call_records WHERE sessionId = :sessionId
+        )
+        """
+    )
+    suspend fun getSessionDashboardUsage(sessionId: String): SessionDashboardUsage
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(record: LlmCallRecordEntity)

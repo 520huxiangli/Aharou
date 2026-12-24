@@ -2,6 +2,7 @@ package com.aharou.feature.agent.domain.mcp
 
 import com.aharou.core.security.KeystoreCipher
 import com.aharou.core.util.FileLogger
+import com.aharou.core.util.readConfigOrNull
 import com.aharou.core.util.writeTextSafely
 import com.aharou.core.watch.FileChangeHub
 import com.aharou.feature.agent.domain.container.ContainerInstaller
@@ -37,7 +38,9 @@ import kotlinx.serialization.json.add
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
@@ -174,21 +177,40 @@ class McpConfigRepository @Inject constructor(
     private suspend fun load(file: File): String = withContext(Dispatchers.IO) {
         // 只读加载：文件不存在时返回默认配置，不主动创建目录/文件，
         // 避免在 projectsRoot 下误建 .aicode 目录被工作区扫描器当成工作区。
-        if (file.isFile) {
-            return@withContext runCatching { file.readText() }.getOrElse {
-                FileLogger.w(TAG, "读取 ${file.name} 失败，回退默认配置: ${it.message}")
-                DEFAULT_JSON
-            }
-        }
-        DEFAULT_JSON
+        file.readConfigOrNull(TAG, { DEFAULT_JSON }) { it } ?: DEFAULT_JSON
     }
 
-    /** 写入配置文件；失败不抛（该目录被绑进容器，权限可能被容器内 root 环境改坏）。 */
-    private fun writeFile(file: File, json: String): Boolean = file.writeTextSafely(json, TAG)
+    private data class DiskConfig(val raw: String, val servers: List<McpServerConfig>)
 
-    /** 读磁盘原文当作合并基：读不到就当作首次写入，不传基。 */
-    private suspend fun previousRawOf(file: File): String? = withContext(Dispatchers.IO) {
-        runCatching { if (file.isFile) file.readText() else null }.getOrNull()
+    /** 展示时可以忽略无法识别的条目，写回时则不能让这些条目随整表重建而消失。 */
+    private fun readForWrite(file: File): DiskConfig? =
+        file.readConfigOrNull(TAG, { DiskConfig(DEFAULT_JSON, emptyList()) }) { raw ->
+            val root = JSON.parseToJsonElement(raw).jsonObject
+            require(root.isEmpty() || "mcpServers" in root)
+            val entries = root["mcpServers"]?.jsonObject ?: JsonObject(emptyMap())
+            entries.values.forEach { validateFields(it.jsonObject) }
+            val servers = parseServers(entries)
+            require(servers.size == entries.size)
+            DiskConfig(raw, servers)
+        }
+
+    private fun validateFields(server: JsonObject) {
+        val command = (server["command"] as? JsonPrimitive)?.contentOrNull
+        val url = (server["url"] as? JsonPrimitive)?.contentOrNull
+        // 同时带两种入口时无法无损往返，宁可拒绝写入也不能丢掉其中一种。
+        require(command.isNullOrBlank() || url.isNullOrBlank())
+        server.forEach { (key, value) ->
+            when (key) {
+                "command", "url", "transport" -> require(value.jsonPrimitive.contentOrNull != null)
+                "enabled", "keepAlive", "encrypted" -> require(value.jsonPrimitive.booleanOrNull != null)
+                "args", "disabledTools" -> require(value.jsonArray.all { it.jsonPrimitive.contentOrNull != null })
+                "env", "headers" -> require(value.jsonObject.values.all { it.jsonPrimitive.contentOrNull != null })
+                "oauth" -> value.jsonObject.forEach { (field, item) ->
+                    if (field == "expiresAt") require(item.jsonPrimitive.longOrNull != null)
+                    else require(item.jsonPrimitive.contentOrNull != null)
+                }
+            }
+        }
     }
 
     /** 全局 MCP 配置流。 */
@@ -232,45 +254,33 @@ class McpConfigRepository @Inject constructor(
      */
     suspend fun updateGlobalServers(
         transform: (List<McpServerConfig>) -> List<McpServerConfig>?
-    ): McpUpdateOutcome = mutex.withLock {
-        val diskJson = withContext(Dispatchers.IO) { load(globalFile) }
-        val next = transform(parse(diskJson)) ?: return@withLock McpUpdateOutcome.NOT_FOUND
-        writeGlobalLocked(next)
-    }
+    ): McpUpdateOutcome = update(globalFile, globalState, transform = transform)
 
     suspend fun updateProjectServers(
         workspacePath: String,
         transform: (List<McpServerConfig>) -> List<McpServerConfig>?
+    ): McpUpdateOutcome = update(projectFileForPath(workspacePath), getProjectState(workspacePath), transform = transform)
+
+    private suspend fun update(
+        file: File,
+        state: MutableStateFlow<String?>,
+        replaceAll: Boolean = false,
+        transform: (List<McpServerConfig>) -> List<McpServerConfig>?
     ): McpUpdateOutcome = mutex.withLock {
-        val diskJson = withContext(Dispatchers.IO) { load(projectFileForPath(workspacePath)) }
-        val next = transform(parse(diskJson)) ?: return@withLock McpUpdateOutcome.NOT_FOUND
-        writeProjectLocked(workspacePath, next)
-    }
-
-    private suspend fun writeGlobalLocked(servers: List<McpServerConfig>): McpUpdateOutcome {
-        val previous = previousRawOf(globalFile)
-        val json = withContext(Dispatchers.IO) { serialize(servers, previous) }
-        return if (withContext(Dispatchers.IO) { writeFile(globalFile, json) }) {
-            globalState.value = json
-            selfChanges.tryEmit(Unit)
-            McpUpdateOutcome.OK
-        } else {
-            FileLogger.w(TAG, "全局 MCP 配置未能落盘，保持原状态")
-            McpUpdateOutcome.WRITE_FAILED
+        val disk = withContext(Dispatchers.IO) { readForWrite(file) } ?: return@withLock McpUpdateOutcome.WRITE_FAILED
+        // 整表替换依赖调用方的内存快照；外部改过文件时先刷新，让调用方重试。
+        if (replaceAll && disk.raw != (state.value ?: DEFAULT_JSON)) {
+            state.value = disk.raw
+            FileLogger.w(TAG, "MCP 配置在内存外被改动，已刷新，拒绝本次覆盖；请重试")
+            return@withLock McpUpdateOutcome.WRITE_FAILED
         }
-    }
-
-    private suspend fun writeProjectLocked(workspacePath: String, servers: List<McpServerConfig>): McpUpdateOutcome {
-        val target = projectFileForPath(workspacePath)
-        val previous = previousRawOf(target)
-        val json = withContext(Dispatchers.IO) { serialize(servers, previous) }
-        return if (withContext(Dispatchers.IO) { writeFile(target, json) }) {
-            getProjectState(workspacePath).value = json
+        val next = transform(disk.servers) ?: return@withLock McpUpdateOutcome.NOT_FOUND
+        withContext(Dispatchers.IO) {
+            val json = serialize(next, disk.raw)
+            if (!file.writeTextSafely(json, TAG)) return@withContext McpUpdateOutcome.WRITE_FAILED
+            state.value = json
             selfChanges.tryEmit(Unit)
             McpUpdateOutcome.OK
-        } else {
-            FileLogger.w(TAG, "项目 MCP 配置未能落盘（$workspacePath），保持原状态")
-            McpUpdateOutcome.WRITE_FAILED
         }
     }
 
@@ -297,73 +307,16 @@ class McpConfigRepository @Inject constructor(
 
     /** @return 是否真的落盘成功。写失败时只记日志、保留原状态，调用方必须据此报错——
      *  否则工具会回「添加成功」而磁盘上什么都没变。 */
-    suspend fun setGlobalServers(servers: List<McpServerConfig>): Boolean {
-        return mutex.withLock {
-            // 写前与磁盘对齐：调用方拿的是内存快照，而用户可能在容器里直接改过 mcp.json，
-            // 直接用旧快照整表覆盖会把他刚删/刚加的 server 抹掉（已发生过：删了 bot 又自己回来）。
-            if (!alignWithDiskLocked()) return@withLock false
-            // serialize 会做 Keystore 加密，放到 IO 线程；别在（可能为 Main 的）调用方线程上做。
-            val previous = previousRawOf(globalFile)
-            val json = withContext(Dispatchers.IO) { serialize(servers, previous) }
-            if (withContext(Dispatchers.IO) { writeFile(globalFile, json) }) {
-                globalState.value = json
-                selfChanges.tryEmit(Unit)
-                true
-            } else {
-                FileLogger.w(TAG, "全局 MCP 配置未能落盘，保持原状态")
-                false
-            }
-        }
-    }
+    suspend fun setGlobalServers(servers: List<McpServerConfig>): Boolean =
+        update(globalFile, globalState, replaceAll = true) { servers } == McpUpdateOutcome.OK
 
     /** @return 是否真的落盘成功（口径同 [setGlobalServers]）。 */
     suspend fun setProjectServers(
         servers: List<McpServerConfig>,
         workspacePath: String = workspaceRepository.currentPath()
-    ): Boolean {
-        return mutex.withLock {
-            if (!alignWithDiskLocked(workspacePath)) return@withLock false
-            val target = projectFileForPath(workspacePath)
-            val previous = previousRawOf(target)
-            val json = withContext(Dispatchers.IO) { serialize(servers, previous) }
-            if (withContext(Dispatchers.IO) { writeFile(target, json) }) {
-                getProjectState(workspacePath).value = json
-                selfChanges.tryEmit(Unit)
-                true
-            } else {
-                FileLogger.w(TAG, "项目 MCP 配置未能落盘（$workspacePath），保持原状态")
-                false
-            }
-        }
-    }
-
-    /**
-     * 写前对齐：磁盘内容与内存不一致（外部直接改过文件）时，以磁盘为准刷新内存并拒绝本次写入。
-     *
-     * 拒绝而不是合并：调用方拿的是整表快照，合并语义不明确；让它重试一次，第二次读到新内存后
-     * 自然基于最新内容做修改。
-     *
-     * @return true 表示内存与磁盘一致，可以继续写。
-     */
-    private suspend fun alignWithDiskLocked(workspacePath: String? = null): Boolean {
-        val onDisk = withContext(Dispatchers.IO) { load(globalFile) }
-        if (onDisk != (globalState.value ?: DEFAULT_JSON)) {
-            globalState.value = onDisk
-            FileLogger.w(TAG, "全局 MCP 配置在内存外被改动，已以磁盘为准刷新，拒绝本次覆盖；请重试")
-            return false
-        }
-        if (workspacePath != null) {
-            val state = getProjectState(workspacePath)
-            if (state.value == null) return true
-            val projectOnDisk = withContext(Dispatchers.IO) { load(projectFileForPath(workspacePath)) }
-            if (projectOnDisk != state.value) {
-                state.value = projectOnDisk
-                FileLogger.w(TAG, "项目 MCP 配置在内存外被改动（$workspacePath），已刷新，拒绝本次覆盖；请重试")
-                return false
-            }
-        }
-        return true
-    }
+    ): Boolean = update(projectFileForPath(workspacePath), getProjectState(workspacePath), replaceAll = true) {
+        servers
+    } == McpUpdateOutcome.OK
 
     internal val pluginServerChanges: Flow<List<McpServerConfig>>
         get() = pluginServers.changes
@@ -498,11 +451,14 @@ class McpConfigRepository @Inject constructor(
 
     fun parse(raw: String): List<McpServerConfig> {
         val root = runCatching { JSON.parseToJsonElement(raw).jsonObject }.getOrElse {
-            FileLogger.w(TAG, "MCP 配置 JSON 解析失败: ${it.message}")
+            FileLogger.w(TAG, "MCP 配置 JSON 解析失败: ${it.javaClass.simpleName}")
             return emptyList()
         }
         val servers = (root["mcpServers"] as? JsonObject) ?: return emptyList()
+        return parseServers(servers)
+    }
 
+    private fun parseServers(servers: JsonObject): List<McpServerConfig> {
         return servers.mapNotNull { (name, element) ->
             val obj = element as? JsonObject ?: return@mapNotNull null
             val enabled = (obj["enabled"] as? JsonPrimitive)?.booleanOrNull ?: true

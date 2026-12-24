@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.aharou.core.datastore.preferencesCorruptionHandler
+import com.aharou.core.util.FileLogger
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -38,11 +39,11 @@ class PluginOverlayPermissionRepository @Inject constructor(
     private val json = Json { ignoreUnknownKeys = true }
 
     val grants: Flow<Map<String, PluginOverlayGrant>> =
-        context.pluginOverlayDataStore.data.map { prefs -> decode(prefs[KEY]) }
+        context.pluginOverlayDataStore.data.map { prefs -> decode(prefs[KEY]).orEmpty() }
 
     suspend fun grant(pluginId: String, now: Long = System.currentTimeMillis()) {
         context.pluginOverlayDataStore.edit { prefs ->
-            val next = decode(prefs[KEY]).toMutableMap()
+            val next = decode(prefs[KEY])?.toMutableMap() ?: return@edit
             next[pluginId] = PluginOverlayGrant(grantedAt = now)
             prefs[KEY] = json.encodeToString(next)
         }
@@ -50,7 +51,7 @@ class PluginOverlayPermissionRepository @Inject constructor(
 
     suspend fun revoke(pluginId: String) {
         context.pluginOverlayDataStore.edit { prefs ->
-            val next = decode(prefs[KEY]).toMutableMap()
+            val next = decode(prefs[KEY])?.toMutableMap() ?: return@edit
             if (next.remove(pluginId) != null) prefs[KEY] = json.encodeToString(next)
         }
     }
@@ -58,11 +59,14 @@ class PluginOverlayPermissionRepository @Inject constructor(
     suspend fun isGranted(pluginId: String): Boolean =
         grants.first().containsKey(pluginId)
 
-    private fun decode(raw: String?): Map<String, PluginOverlayGrant> {
-        if (raw.isNullOrBlank()) return emptyMap()
+    private fun decode(raw: String?): Map<String, PluginOverlayGrant>? {
+        if (raw == null) return emptyMap()
         return runCatching {
             json.decodeFromString<Map<String, PluginOverlayGrant>>(raw)
-        }.getOrDefault(emptyMap())
+        }.getOrElse {
+            FileLogger.w("PluginOverlayPermission", "插件授权无法解析，保留原记录")
+            null
+        }
     }
 
     private companion object {

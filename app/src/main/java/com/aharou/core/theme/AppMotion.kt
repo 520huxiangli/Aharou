@@ -1,11 +1,19 @@
 package com.aharou.core.theme
 
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
+import android.view.accessibility.AccessibilityManager
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Easing
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -53,15 +61,29 @@ val LocalAppMotion = staticCompositionLocalOf { AppMotion() }
 @Composable
 fun rememberAppMotion(): AppMotion {
     val context = LocalContext.current
-    val animationsEnabled = remember(context) {
-        runCatching {
-            Settings.Global.getFloat(
-                context.contentResolver,
-                Settings.Global.ANIMATOR_DURATION_SCALE
-            )
-        }.getOrDefault(1f) > 0f
+    val resolver = context.contentResolver
+    val accessibility = context.getSystemService(AccessibilityManager::class.java)
+    fun motionEnabled() = accessibility?.isTouchExplorationEnabled != true && runCatching {
+        Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f
+    }.getOrDefault(true)
+
+    var enabled by remember(context) { mutableStateOf(motionEnabled()) }
+    DisposableEffect(context) {
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) { enabled = motionEnabled() }
+        }
+        val listener = AccessibilityManager.TouchExplorationStateChangeListener { enabled = motionEnabled() }
+        val registered = runCatching {
+            resolver.registerContentObserver(Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE), false, observer)
+        }.isSuccess
+        accessibility?.addTouchExplorationStateChangeListener(listener)
+        enabled = motionEnabled()
+        onDispose {
+            if (registered) resolver.unregisterContentObserver(observer)
+            accessibility?.removeTouchExplorationStateChangeListener(listener)
+        }
     }
-    return if (animationsEnabled) AppMotion() else AppMotion().instant
+    return remember(enabled) { if (enabled) AppMotion() else AppMotion().instant }
 }
 
 val MaterialTheme.appMotion: AppMotion

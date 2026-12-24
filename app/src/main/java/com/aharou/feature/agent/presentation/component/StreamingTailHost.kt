@@ -17,6 +17,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.aharou.R
+import com.aharou.core.ui.fadeOnChange
 import com.aharou.feature.agent.presentation.AIAgentViewModel
 import com.aharou.feature.agent.presentation.AgentUIMessage
 import com.aharou.feature.agent.presentation.MessageRole
@@ -210,7 +211,7 @@ internal fun StreamingTailHost(
         else -> TailKind.NONE
     }
 
-    Column {
+    Column(modifier = Modifier.fadeOnChange(tailKind)) {
         if (showReasoning) {
             val reasoningLive = reasoningTiming != null && reasoningTiming?.second == null &&
                 !showStreaming && preparingTool == null

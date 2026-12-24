@@ -3,6 +3,7 @@ package com.aharou.feature.plugin.runtime
 import android.content.Context
 import com.aharou.core.security.KeystoreCipher
 import com.aharou.core.util.FileLogger
+import com.aharou.core.util.readConfigOrNull
 import com.aharou.feature.plugin.domain.PluginHostException
 import com.aharou.feature.plugin.domain.PluginManager
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -40,7 +41,7 @@ internal object KeystoreSecretCipher : PluginSecretCipher {
 @Serializable
 private data class SecretFile(
     val schema: Int = SECRET_SCHEMA,
-    val values: Map<String, String> = emptyMap()
+    val values: Map<String, String>
 )
 
 private const val SECRET_SCHEMA = 1
@@ -75,7 +76,7 @@ class PluginSecretStore internal constructor(
     suspend fun get(pluginId: String, key: String): JsonElement = withContext(Dispatchers.IO) {
         requireActive(pluginId)
         val name = requireKey(key)
-        val encrypted = load(fileFor(pluginId))[name]
+        val encrypted = load(fileFor(pluginId))?.get(name)
         buildJsonObject { put("value", encrypted?.let(cipher::decrypt).orEmpty()) }
     }
 
@@ -89,7 +90,7 @@ class PluginSecretStore internal constructor(
             }
             writeMutex.withLock {
                 val file = fileFor(pluginId)
-                val values = load(file)
+                val values = loadForWrite(file)
                 values[name] = cipher.encrypt(value)
                 save(file, values)
             }
@@ -102,7 +103,7 @@ class PluginSecretStore internal constructor(
         val name = requireKey(key)
         writeMutex.withLock {
             val file = fileFor(pluginId)
-            val values = load(file)
+            val values = loadForWrite(file)
             if (values.remove(name) != null) save(file, values)
         }
         buildJsonObject { put("ok", true) }
@@ -111,7 +112,7 @@ class PluginSecretStore internal constructor(
     /** 列出全部键名（按字典序），不返回值。 */
     suspend fun list(pluginId: String): JsonElement = withContext(Dispatchers.IO) {
         requireActive(pluginId)
-        val keys = load(fileFor(pluginId)).keys.sorted()
+        val keys = load(fileFor(pluginId)).orEmpty().keys.filter { KEY_PATTERN.matches(it) }.sorted()
         buildJsonObject { put("keys", JsonArray(keys.map { JsonPrimitive(it) })) }
     }
 
@@ -128,21 +129,16 @@ class PluginSecretStore internal constructor(
 
     private fun fileFor(pluginId: String): File = File(rootDir, "$pluginId.json")
 
-    /** 文件不存在或内容损坏时按空处理；只保留合法键名，手工改坏的文件不会带出非法键。 */
-    private fun load(file: File): MutableMap<String, String> {
-        if (!file.isFile) return mutableMapOf()
-        val parsed = try {
-            JSON.decodeFromString<SecretFile>(file.readText(Charsets.UTF_8))
-        } catch (e: Exception) {
-            FileLogger.e(TAG, "插件密钥文件无法读取或解析，按空处理: ${file.name}", e)
-            return mutableMapOf()
+    private fun load(file: File): Map<String, String>? =
+        file.readConfigOrNull(TAG, { emptyMap() }) { raw ->
+            val parsed = JSON.decodeFromString<SecretFile>(raw)
+            require(parsed.schema == SECRET_SCHEMA)
+            parsed.values
         }
-        if (parsed.schema != SECRET_SCHEMA) {
-            FileLogger.w(TAG, "插件密钥文件版本不支持，按空处理: ${file.name}")
-            return mutableMapOf()
-        }
-        return parsed.values.filterKeys { KEY_PATTERN.matches(it) }.toMutableMap()
-    }
+
+    private fun loadForWrite(file: File): MutableMap<String, String> =
+        load(file)?.takeIf { values -> values.keys.all { KEY_PATTERN.matches(it) } }?.toMutableMap()
+            ?: throw PluginHostException("STORAGE_FAILED", "secret store is unreadable")
 
     private fun save(file: File, values: Map<String, String>) {
         val dir = file.parentFile

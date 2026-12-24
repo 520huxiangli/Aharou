@@ -147,7 +147,8 @@ class ConfigContainerFields @Inject constructor(
         profile(id) ?: throw ConfigError.InvalidValue("容器 profile 不存在：$id")
 
     private fun mutate(id: String, transform: (ContainerProfile) -> ContainerProfile) {
-        runBlocking { containerSettings.upsertCustomProfile(transform(require(id))) }
+        val saved = runBlocking { containerSettings.upsertCustomProfile(transform(require(id))) }
+        if (!saved) throw ConfigError.InvalidValue("容器配置写入失败")
     }
 
     private fun strOf(v: ConfigValue): String =
@@ -352,13 +353,16 @@ class ConfigContainerFields @Inject constructor(
                 isBuiltin = false,
                 mode = mode,
             )
-            runBlocking { containerSettings.upsertCustomProfile(profile) }
+            val saved = runBlocking { containerSettings.upsertCustomProfile(profile) }
+            if (!saved) throw ConfigError.InvalidValue("容器配置写入失败")
             return profile.id
         }
 
         override fun remove(id: String) {
             require(id)
-            runBlocking { containerSettings.deleteCustomProfile(id) }
+            if (!runBlocking { containerSettings.deleteCustomProfile(id) }) {
+                throw ConfigError.InvalidValue("容器配置写入失败")
+            }
         }
     }
 
@@ -396,7 +400,9 @@ class ConfigContainerFields @Inject constructor(
                 writer = { v ->
                     val target = strOf(v).trim()
                     require(target)
-                    runBlocking { containerSettings.putWorkspaceProfile(forId, target) }
+                    if (!runBlocking { containerSettings.putWorkspaceProfile(forId, target) }) {
+                        throw ConfigError.InvalidValue("容器配置写入失败")
+                    }
                 },
             ),
         )
@@ -413,7 +419,9 @@ class ConfigContainerFields @Inject constructor(
             require(profileId)
             val key = ContainerWorkspaceKeys.normalize(workspace)
                 ?: throw ConfigError.InvalidValue("工作区路径不合法：$workspace")
-            runBlocking { containerSettings.putWorkspaceProfile(key, profileId) }
+            if (!runBlocking { containerSettings.putWorkspaceProfile(key, profileId) }) {
+                throw ConfigError.InvalidValue("容器配置写入失败")
+            }
             return key
         }
 

@@ -61,7 +61,8 @@ class ProviderDashboardRunner @Inject constructor(
     private val keyRotator: ProviderKeyRotator,
     private val workspaceRepository: WorkspaceRepository,
     private val fileAccess: FileAccessProvider,
-    private val pathHomeResolver: PathHomeResolver
+    private val pathHomeResolver: PathHomeResolver,
+    private val callRecords: com.aharou.feature.agent.data.local.dao.LlmCallRecordDao
 ) {
     companion object {
         private const val TAG = "ProviderDashboardRunner"
@@ -139,7 +140,7 @@ class ProviderDashboardRunner @Inject constructor(
                 "image", "img", "icon" -> parseImage(obj)
                 "tabset", "tabs" -> parseTabSet(obj)
                 "tab" -> parseTab(obj)
-                "button", "actionbutton", "action" -> parseActionButton(obj)
+                "button", "actionbutton", "action", "actionsubmit", "action.submit", "input.submit", "submit" -> parseActionButton(obj)
                 "input.text", "inputtext", "textinput" -> parseInput(obj, number = false)
                 "input.number", "inputnumber", "numberinput" -> parseInput(obj, number = true)
                 "textblock", "text" -> parseTextBlock(obj)
@@ -401,7 +402,7 @@ class ProviderDashboardRunner @Inject constructor(
                     }
                 }
             }
-            return FactSetElement(facts = facts)
+            return FactSetElement(facts, parseSpOrNull(obj["fontSize"] ?: obj["size"])?.takeIf { it.isFinite() && it > 0f })
         }
 
         private fun parseDivider(obj: JsonObject): DividerElement {
@@ -532,18 +533,18 @@ class ProviderDashboardRunner @Inject constructor(
         }
 
         private fun parseActionButton(obj: JsonObject): ActionButtonElement? {
-            val title = (obj["title"] ?: obj["label"])?.primitiveStringOrNull().orEmpty()
+            val title = (obj["title"] ?: obj["label"] ?: obj["text"])?.primitiveStringOrNull().orEmpty()
             if (title.isBlank()) return null
             val type = obj["type"]?.primitiveStringOrNull()?.trim()?.lowercase() ?: "button"
             val actionType = when {
                 type.contains("openurl") || type == "url" || type == "link" -> "openUrl"
                 type.contains("copy") -> "copy"
                 type.contains("refresh") -> "refresh"
-                type == "submit" || type == "input.submit" -> "submit"
+                type == "submit" || type == "input.submit" || type == "actionsubmit" || type == "action.submit" -> "submit"
                 else -> {
-                    val action = obj["action"]?.primitiveStringOrNull()?.trim()?.lowercase()
+                    val action = (obj["actionType"] ?: obj["action"])?.primitiveStringOrNull()?.trim()?.lowercase()
                     when {
-                        action == "copy" || action == "copyToClipboard" -> "copy"
+                        action == "copy" || action == "copytoclipboard" -> "copy"
                         action == "refresh" || action == "reload" -> "refresh"
                         action == "submit" || action == "send" -> "submit"
                         else -> "openUrl"
@@ -560,6 +561,7 @@ class ProviderDashboardRunner @Inject constructor(
             val disabled = obj["disabled"]?.primitiveBooleanOrNull() ?: false
             return ActionButtonElement(
                 title = title,
+                id = obj["id"]?.primitiveStringOrNull()?.trim()?.takeIf { it.isNotEmpty() },
                 actionType = actionType,
                 url = url,
                 value = value,
@@ -743,7 +745,7 @@ class ProviderDashboardRunner @Inject constructor(
         }
     }
 
-    private fun buildEnvPrefix(provider: AIProviderConfig, context: DashboardContext? = null): String {
+    private suspend fun buildEnvPrefix(provider: AIProviderConfig, context: DashboardContext? = null): String {
         val effectiveModel = context?.model?.ifBlank { null }
             ?: provider.selectedModel.ifBlank { provider.defaultModel }
         // 多 Key 模式下查当前活动的条目，否则面板会报一个已被切走的 Key 的余额。
@@ -781,6 +783,15 @@ class ProviderDashboardRunner @Inject constructor(
             envs.add("AICODE_LAST_CACHED_TOKENS=${context.lastCachedTokens}")
             envs.add("AICODE_TOTAL_INPUT_TOKENS=${context.totalInputTokens}")
             envs.add("AICODE_TOTAL_OUTPUT_TOKENS=${context.totalOutputTokens}")
+            val usage = context.sessionId.takeIf { it.isNotBlank() }?.let { callRecords.getSessionDashboardUsage(it) }
+            envs.add("AICODE_TOTAL_CACHED_TOKENS=${usage?.totalCachedTokens ?: 0}")
+            envs.add("AICODE_CALL_COUNT=${usage?.callCount ?: 0}")
+            envs.add("AICODE_MODEL_DURATION_MS=${usage?.modelDurationMillis ?: 0}")
+            envs.add("AICODE_AVG_TTFB_MS=${usage?.avgTtfbMillis ?: 0.0}")
+            envs.add("AICODE_OUTPUT_TPS=${usage?.outputTokensPerSecond ?: 0.0}")
+            envs.add("AICODE_CONTEXT_USED_TOKENS=${context.contextUsedTokens}")
+            envs.add("AICODE_CONTEXT_LIMIT_TOKENS=${context.contextLimitTokens}")
+            envs.add("AICODE_USER_TURN_COUNT=${usage?.userTurnCount ?: 0}")
             envs.add("AICODE_MODEL_CONTEXT_TOKENS=${context.modelContextTokens}")
             envs.add("AICODE_MODEL_MAX_INPUT_TOKENS=${context.modelMaxInputTokens}")
             envs.add("AICODE_MODEL_MAX_OUTPUT_TOKENS=${context.modelMaxOutputTokens}")
@@ -790,7 +801,7 @@ class ProviderDashboardRunner @Inject constructor(
             envs.add("AICODE_MODEL_SUPPORTS_TOOLS=${context.modelSupportsTools}")
             envs.add("AICODE_MODEL_SUPPORTS_VISION=${context.modelSupportsVision}")
             envs.add("AICODE_MODEL_SUPPORTS_REASONING=${context.modelSupportsReasoning}")
-            envs.add("AICODE_MESSAGE_COUNT=${context.messageCount}")
+            envs.add("AICODE_MESSAGE_COUNT=${usage?.messageCount ?: context.messageCount}")
             envs.add("AICODE_AGENT_STATE=${shellQuote(context.agentState)}")
             envs.add("AICODE_SESSION_MODE=${shellQuote(context.sessionMode)}")
             envs.add("AICODE_REASONING_EFFORT=${shellQuote(context.reasoningEffort)}")

@@ -871,9 +871,8 @@ class StatefulAgentWorkflow @Inject constructor(
         actionQueue: ArrayDeque<AgentAction>,
         emit: suspend (AgentEvent) -> Unit
     ) {
-        val gate = PermissionGate(policyEngine, permissionManager, fileAccess, receiptRepository) {
-            remoteDeviceSettings.current().enabled
-        }
+        val gate = PermissionGate(policyEngine, permissionManager, fileAccess, receiptRepository) { remoteDeviceSettings.current().enabled }
+        val disabled = toolRegistry.disabledBuiltins(currentContext.projectRoot)
         val approved = mutableListOf<ToolCall>()
         val rejectedResults = mutableMapOf<String, ToolBatchResult>()
         val asks = mutableListOf<Pair<ToolCall, PermissionVerdict.Ask>>()
@@ -887,7 +886,7 @@ class StatefulAgentWorkflow @Inject constructor(
             if (toolCall.id in rejectedResults) return@forEach
             val tool = toolsByName[toolCall.name]
             val vaultDenied = tool != null && !tool.acceptsSecrets && vault.hasPlaceholders(toolCall.arguments)
-            val verdict = if (tool == null) {
+            val verdict = if (tool == null || toolCall.name in disabled) {
                 // 不在允许清单里的调用：不问权限、也不执行，直接回一条错误结果。
                 PermissionVerdict.Deny("工具「${toolCall.name}」在当前会话不可用（不在允许的工具清单内）。", TOOL_NOT_ALLOWED_CODE)
             } else if (vaultDenied) {
@@ -975,7 +974,7 @@ class StatefulAgentWorkflow @Inject constructor(
                             } else {
                                 val tool = toolsByName[toolCall.name]
                                 val execute: suspend () -> ToolRunResult = { when {
-                                    tool == null -> ToolRunResult(toolError(toolCall, "工具「${toolCall.name}」在当前会话不可用（不在允许的工具清单内）。", TOOL_NOT_ALLOWED_CODE), true)
+                                    tool == null || toolCall.name in toolRegistry.disabledBuiltins(currentContext.projectRoot) -> ToolRunResult(toolError(toolCall, "工具「${toolCall.name}」在当前会话不可用（不在允许的工具清单内）。", TOOL_NOT_ALLOWED_CODE), true)
                                     tool is StreamingAgentTool -> runToolStream(tool, toolCall, currentContext) { emit(it) }
                                     else -> runToolSync(tool, toolCall, currentContext)
                                 } }

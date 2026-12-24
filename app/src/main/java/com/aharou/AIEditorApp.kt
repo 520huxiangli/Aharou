@@ -11,6 +11,9 @@ import android.os.Process
 import androidx.compose.foundation.ComposeFoundationFlags
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.hilt.work.HiltWorkerFactory
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.work.Configuration
 import com.aharou.core.net.AppProxy
 import com.aharou.core.db.DatabaseVersionGuard
@@ -80,6 +83,7 @@ class AIEditorApp : Application(), Configuration.Provider {
         private const val CRASH_RESET_WINDOW_MS = 10_000L
         /** 密集崩溃达到 3 次触发硬熔断退出，杜绝死循环。 */
         private const val MAX_CONSECUTIVE_CRASHES = 3
+        private const val SSH_KEEPALIVE_SESSION_KEY = "ssh"
 
         /** 当前导航路由（MainActivity 写入），崩溃时随报告带出，用于定位崩溃页面。 */
         @Volatile
@@ -495,7 +499,7 @@ class AIEditorApp : Application(), Configuration.Provider {
             keepaliveSettings.enabledFlow.distinctUntilChanged().collect { enabled ->
                 if (enabled) {
                     TerminalKeepaliveService.enablePersistent(this@AIEditorApp)
-                    // WorkManager 兜底：周期检查服务存活，被杀后自动拉起。
+                    // WorkManager 只能在系统允许后台启动时尝试拉起。
                     KeepaliveWorker.schedule(this@AIEditorApp)
                 } else if (last == true) {
                     TerminalKeepaliveService.disablePersistent(this@AIEditorApp)
@@ -515,19 +519,19 @@ class AIEditorApp : Application(), Configuration.Provider {
             }
         }
         // 远程 SSH 连接期间维持前台服务：否则远程模式下的空闲会话切后台会被冻结、连接被切断。
-        // 用会话计数（而非用户常驻开关）表达，连接断开即释放，不影响用户对保活开关的选择。
         appScope.launch {
-            var held = false
             remoteSshConnection.connectionState.collect { state ->
-                val connected = state == com.aharou.feature.agent.domain.container.ConnectionState.CONNECTED
-                if (connected && !held) {
-                    held = TerminalKeepaliveService.startSession(this@AIEditorApp)
-                } else if (!connected && held) {
-                    TerminalKeepaliveService.stopSession(this@AIEditorApp)
-                    held = false
+                if (state == com.aharou.feature.agent.domain.container.ConnectionState.CONNECTED) {
+                    TerminalKeepaliveService.startSession(this@AIEditorApp, SSH_KEEPALIVE_SESSION_KEY)
+                } else {
+                    TerminalKeepaliveService.stopSession(this@AIEditorApp, SSH_KEEPALIVE_SESSION_KEY)
                 }
             }
         }
+        // 后台拉起可能被系统拒绝，回到前台时仅补还没结束的请求，不依赖 SSH 再次变更连接态。
+        ProcessLifecycleOwner.get().lifecycle.addObserver(LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) TerminalKeepaliveService.resumeSessions(this@AIEditorApp)
+        })
         // 跨设备协作：配置里开着就恢复前台服务，否则不拉起（关着就不该占一条常驻通知）。
         appScope.launch {
             runCatching { remoteDeviceController.startIfEnabled() }

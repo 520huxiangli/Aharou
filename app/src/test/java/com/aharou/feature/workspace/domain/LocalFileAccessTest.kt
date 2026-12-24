@@ -37,6 +37,17 @@ class LocalFileAccessTest {
         return LocalFileAccess(pathMapper)
     }
 
+    @Test
+    fun fingerprint_matchesByteArrayForEmptyExactAndPartialBlocks() {
+        val access = newAccess()
+        val file = tmp.newFile("fingerprint.bin")
+        for (size in listOf(0, 65536, 3 * 65536 + 19)) {
+            val bytes = ByteArray(size) { (it * 31).toByte() }
+            file.writeBytes(bytes)
+            assertEquals(sha256Fingerprint(bytes), access.fingerprint(file.name))
+        }
+    }
+
     // ---------- readFile / writeFile ----------
 
     @Test

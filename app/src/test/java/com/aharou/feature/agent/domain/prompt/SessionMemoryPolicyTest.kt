@@ -89,7 +89,7 @@ class SessionMemoryPolicyTest {
         every { inbox.dropDelivered("/test", 1, "system_prompt", "root") } returns Unit
         every { rules.listRules() } returns listOf(RuleRepository.RuleEntry("code-review", "review", "rule-marker"))
         val provider = SystemPromptProvider(context, mockk(), mockk(), archive, mockk(), mockk(), mockk(), mockk(),
-            catalog, rules, dao, inbox, mockk(), mockk(), policy)
+            catalog, rules, dao, inbox, mockk(), mockk(), policy, mockk())
         val ctx = AgentContext(null, null, "/test", null, currentUserText = "code review", sessionId = "root")
         policy.setMode("root", SessionMemoryMode.INDEPENDENT)
         val snapshot = requireNotNull(provider.turnDynamicPrefixBlock(ctx))
@@ -119,7 +119,7 @@ class SessionMemoryPolicyTest {
             listOf(global.copy(name = "project-item", scope = MemoryScope.PROJECT))
         val provider = SystemPromptProvider(
             context, mockk(), repository, mockk(), mockk(), mockk(), mockk(), mockk(), catalog,
-            mockk(), dao, mockk(), mockk(), mockk(), policy
+            mockk(), dao, mockk(), mockk(), mockk(), policy, mockk()
         )
         val ctx = AgentContext(null, null, "/test", null, sessionId = "child")
         val messages = listOf(AgentMessage.UserMessage(content = "fixture"))

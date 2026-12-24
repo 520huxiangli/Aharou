@@ -14,6 +14,7 @@ data class PluginInstallOrigin(
 ) {
     companion object {
         const val KIND_LOCAL = "local"
+        const val KIND_DEV = "dev"
         const val KIND_INDEX = "index"
     }
 }

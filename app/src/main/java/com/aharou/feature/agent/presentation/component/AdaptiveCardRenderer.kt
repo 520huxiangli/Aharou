@@ -318,6 +318,7 @@ private fun RenderRow(
             val childModifier = when {
                 weight != null -> Modifier.weight(weight)
                 child is ColumnElement || child is ColumnSetElement -> Modifier.weight(1f)
+                child is TextBlockElement && child.horizontalAlignment?.trim()?.lowercase() in setOf("right", "end") -> Modifier.weight(1f)
                 else -> Modifier
             }
             Box(modifier = childModifier) {
@@ -647,12 +648,12 @@ private fun RenderFactSet(
             ) {
                 Text(
                     text = fact.title,
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = element.fontSizeSp?.sp ?: 12.sp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
                     text = fact.value,
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = element.fontSizeSp?.sp ?: 12.sp),
                     fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.onSurface,
                     textAlign = TextAlign.End

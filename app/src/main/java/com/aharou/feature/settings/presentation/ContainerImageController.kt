@@ -26,7 +26,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -145,8 +144,12 @@ class ContainerImageController @Inject constructor(
         scope.launch(Dispatchers.IO) {
             runCatching {
                 sweepLock.withLock {
-                    val records = containerSettings.downloadedImagesFlow.first()
-                    val profiles = containerSettings.customProfilesFlow.first()
+                    val records = containerSettings.downloadedImagesForCleanup()
+                    val profiles = containerSettings.customProfilesForCleanup()
+                    if (records == null || profiles == null) {
+                        FileLogger.w(TAG, "镜像或容器记录无法解析，跳过启动清理")
+                        return@withLock
+                    }
                     val keep = buildSet {
                         records.mapNotNullTo(this) { localPath(it.fileUri) }
                         profiles.mapNotNullTo(this) { (it.rootfsSource as? RootfsSource.LocalFile)?.uri?.let(::localPath) }
@@ -167,9 +170,9 @@ class ContainerImageController @Inject constructor(
     }.getOrNull()?.takeIf { it.isNotBlank() }
 
     /** 该文件是否已被某个自定义容器当作 rootfs 使用；命中返回容器名。 */
-    private suspend fun containerUsing(fileUri: String): String? {
+    private fun containerUsing(profiles: List<ContainerProfile>, fileUri: String): String? {
         val target = localPath(fileUri) ?: return null
-        return containerSettings.customProfilesFlow.first()
+        return profiles
             .firstOrNull { profile ->
                 val uri = (profile.rootfsSource as? RootfsSource.LocalFile)?.uri ?: return@firstOrNull false
                 localPath(uri) == target
@@ -266,11 +269,17 @@ class ContainerImageController @Inject constructor(
                 extraArgs = ContainerProfile.DEFAULT_PROOT_ARGS,
                 isBuiltin = false
             )
-            containerSettings.upsertCustomProfile(profile)
+            if (!containerSettings.upsertCustomProfile(profile)) {
+                FileLogger.w(TAG, "容器配置无法写入，已取消导入镜像 $entryId")
+                return@launch
+            }
             // 保留已下载记录（含下载时的版本号，供「有新版」判定），仅标记已导入；UI 状态不消失。
-            containerSettings.upsertDownloadedImage(
-                DownloadedImageRecord(entryId, fileUri, version = record?.version.orEmpty(), installed = true)
-            )
+            if (!containerSettings.upsertDownloadedImage(
+                    DownloadedImageRecord(entryId, fileUri, version = record?.version.orEmpty(), installed = true)
+                )) {
+                FileLogger.w(TAG, "下载记录无法写入，未标记已导入：$entryId")
+                return@launch
+            }
             _download.value = ContainerImageDownloadUiState.Idle
         }
     }
@@ -286,7 +295,12 @@ class ContainerImageController @Inject constructor(
             cancelDownload()
         }
         scope.launch {
-            containerUsing(record.fileUri)?.let { owner ->
+            val profiles = containerSettings.customProfilesForCleanup()
+            if (profiles == null) {
+                FileLogger.w(TAG, "容器配置无法解析，已取消删除镜像 $entryId")
+                return@launch
+            }
+            containerUsing(profiles, record.fileUri)?.let { owner ->
                 _deleteBlocked.value = owner
                 FileLogger.w(TAG, "拒绝删除镜像 $entryId：已被容器「$owner」使用")
                 return@launch
@@ -295,7 +309,9 @@ class ContainerImageController @Inject constructor(
                 val file = File(Uri.parse(record.fileUri).path ?: return@runCatching)
                 if (file.parentFile?.name == "rootfs_images") file.delete()
             }
-            containerSettings.removeDownloadedImage(entryId)
+            if (!containerSettings.removeDownloadedImage(entryId)) {
+                FileLogger.w(TAG, "删除后下载记录无法写入：$entryId")
+            }
         }
     }
 
@@ -311,7 +327,12 @@ class ContainerImageController @Inject constructor(
         val downloading = (_download.value as? ContainerImageDownloadUiState.Downloading)?.entryId
         if (downloading != null && targets.any { it.first == downloading }) cancelDownload()
         scope.launch {
-            val inUse = containerSettings.customProfilesFlow.first().mapNotNull { profile ->
+            val profiles = containerSettings.customProfilesForCleanup()
+            if (profiles == null) {
+                FileLogger.w(TAG, "容器配置无法解析，已取消批量删除镜像")
+                return@launch
+            }
+            val inUse = profiles.mapNotNull { profile ->
                 (profile.rootfsSource as? RootfsSource.LocalFile)?.let { src -> localPath(src.uri)?.let { it to profile.name } }
             }
             val (removable, blocked) = targets.partition { (_, record) ->
@@ -324,8 +345,10 @@ class ContainerImageController @Inject constructor(
                     if (file.parentFile?.name == "rootfs_images") file.delete()
                 }
             }
-            if (removable.isNotEmpty()) {
-                containerSettings.removeDownloadedImages(removable.map { it.first })
+            if (removable.isNotEmpty() &&
+                !containerSettings.removeDownloadedImages(removable.map { it.first })
+            ) {
+                FileLogger.w(TAG, "批量删除后下载记录无法写入：${removable.size} 条")
             }
             if (blocked.isNotEmpty()) {
                 val names = blocked.mapNotNull { (_, record) ->

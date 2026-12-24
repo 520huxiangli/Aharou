@@ -51,6 +51,7 @@ private enum class PluginHostPage { List, Detail, StoreDetail, OperitDetail, Dev
 @Composable
 internal fun PluginScreenHost(viewModel: PluginsViewModel = hiltViewModel()) {
     val plugins by viewModel.plugins.collectAsStateWithLifecycle()
+    val toggleTargets by viewModel.toggleTargets.collectAsStateWithLifecycle()
     val publishState by viewModel.publishState.collectAsStateWithLifecycle()
     val publishExport by viewModel.publishExport.collectAsStateWithLifecycle()
     val shareContext = androidx.compose.ui.platform.LocalContext.current
@@ -79,7 +80,6 @@ internal fun PluginScreenHost(viewModel: PluginsViewModel = hiltViewModel()) {
     val languageTag = currentLanguageTag()
     val selectedPlugin = plugins.firstOrNull { it.id == selectedPluginId }
     val currentDevProject = devProjects.firstOrNull { it.dirName == selectedDevProject?.dirName }
-        ?: selectedDevProject
 
     val zipLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         uri?.let(viewModel::import)
@@ -110,6 +110,7 @@ internal fun PluginScreenHost(viewModel: PluginsViewModel = hiltViewModel()) {
                 )
                 PluginsSection(
                     plugins = plugins,
+                    toggleTargets = toggleTargets,
                     loaded = loaded,
                     devMode = devMode,
                     devProjects = devProjects,
@@ -122,20 +123,12 @@ internal fun PluginScreenHost(viewModel: PluginsViewModel = hiltViewModel()) {
                         selectedDevProject = it
                         page = PluginHostPage.DevDetail
                     },
-                    onSetDevEnabled = { project, enabled ->
-                        val installed = plugins.firstOrNull { it.id == project.pluginId }
-                        when {
-                            installed != null -> if (installed.status == com.aharou.feature.plugin.domain.PluginStatus.OK) {
-                                viewModel.setEnabled(installed.id, enabled)
-                            }
-                            enabled && project.error == null -> viewModel.installDevProject(project)
-                        }
-                    },
+                    onSetDevEnabled = viewModel::setDevEnabled,
                     onOpenDetail = {
                         selectedPluginId = it.id
                         page = PluginHostPage.Detail
                     },
-                    onToggleEnabled = { plugin, enabled -> viewModel.setEnabled(plugin.id, enabled) },
+                    onToggleEnabled = viewModel::setEnabled,
                     onShowStorePreview = viewModel::showPreview,
                     onOpenStoreDetail = {
                         selectedStoreItem = it
@@ -183,7 +176,8 @@ internal fun PluginScreenHost(viewModel: PluginsViewModel = hiltViewModel()) {
                         val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
                         PluginDetailSection(
                             plugin = plugin,
-                            onToggleEnabled = { viewModel.setEnabled(plugin.id, it) },
+                            toggleTarget = toggleTargets[plugin.id],
+                            onToggleEnabled = { viewModel.setEnabled(plugin, it) },
                             bridgeFactory = { pluginPage, post, onClosePage ->
                                 viewModel.createWebBridge(
                                     page = pluginPage,
@@ -285,6 +279,8 @@ internal fun PluginScreenHost(viewModel: PluginsViewModel = hiltViewModel()) {
                             project = project,
                             plugins = plugins,
                             devRootPath = viewModel.devRootPath,
+                            toggleTarget = toggleTargets[project.pluginId],
+                            onSetEnabled = { viewModel.setDevEnabled(project, it) },
                             onInstall = { viewModel.installDevProject(project) }
                         )
                     }

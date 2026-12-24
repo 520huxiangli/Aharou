@@ -4,7 +4,8 @@
 不引入 jsonschema 等第三方库，内置一个覆盖本仓库 Schema 实际用到的关键字子集的最小校验器：
 $ref / type / required / properties / additionalProperties / propertyNames /
 enum / const / pattern / minLength / maxLength / minItems / maxItems / items /
-minimum / maximum / oneOf。Schema 里出现没实现的关键字会提示一次（跳过，不改判定）。
+minimum / maximum / oneOf / anyOf / if / then / contains / uniqueItems。
+Schema 里出现没实现的关键字会提示一次（跳过，不改判定）。
 
 只报告不阻断：这是给插件作者本地自查与 CI 用的静态校验，安装流程不调用它，
 校验失败也不会让插件装不上。字段事实源仍是 PluginManifestParser（解析器更严格，
@@ -38,7 +39,7 @@ USAGE = (
 IMPLEMENTED = {
     "$ref", "type", "required", "properties", "additionalProperties", "propertyNames",
     "enum", "const", "pattern", "minLength", "maxLength", "minItems", "maxItems",
-    "items", "minimum", "maximum", "oneOf",
+    "items", "minimum", "maximum", "oneOf", "anyOf", "if", "then", "contains", "uniqueItems",
 }
 IGNORED = {"description", "title", "$schema", "$id", "default", "definitions", "$defs"}
 
@@ -153,6 +154,16 @@ class Validator:
 
         label = path or "清单"
 
+        def matches(candidate, condition) -> bool:
+            local_errors: list[str] = []
+            self.validate(candidate, condition, path, local_errors, depth + 1)
+            return not local_errors
+
+        if "if" in schema and "then" in schema and matches(value, schema["if"]):
+            self.validate(value, schema["then"], path, errors, depth + 1)
+        if "anyOf" in schema and not any(matches(value, branch) for branch in schema["anyOf"]):
+            errors.append("%s：不符合 anyOf 的任何一种形态" % label)
+
         if "const" in schema and not json_equal(value, schema["const"]):
             errors.append(
                 "%s：只能是 %s，当前是 %s"
@@ -203,6 +214,13 @@ class Validator:
                 errors.append("%s：不能大于 %s" % (label, schema["maximum"]))
 
         if isinstance(value, list):
+            if "contains" in schema and not any(matches(item, schema["contains"]) for item in value):
+                errors.append("%s：缺少符合 contains 的项目" % label)
+            if schema.get("uniqueItems") is True:
+                for i, item in enumerate(value):
+                    if any(json_equal(item, previous) for previous in value[:i]):
+                        errors.append("%s：数组项不能重复" % index_path(path, i))
+                        break
             if isinstance(schema.get("minItems"), int) and len(value) < schema["minItems"]:
                 errors.append("%s：至少要有 %d 项" % (label, schema["minItems"]))
             if isinstance(schema.get("maxItems"), int) and len(value) > schema["maxItems"]:

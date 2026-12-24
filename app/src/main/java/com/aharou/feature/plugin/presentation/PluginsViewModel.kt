@@ -13,6 +13,7 @@ import com.aharou.feature.agent.domain.shizuku.ShizukuManager
 import com.aharou.feature.agent.domain.shizuku.ShizukuState
 import com.aharou.feature.agent.domain.session.AgentRunStateStore
 import com.aharou.feature.plugin.data.PluginBackupPermissionRepository
+import com.aharou.feature.plugin.data.PluginDevIdentity
 import com.aharou.feature.plugin.data.PluginDevPackageBuilder
 import com.aharou.feature.plugin.data.PluginDevSettingsRepository
 import com.aharou.feature.plugin.data.PluginOverlayPermissionRepository
@@ -34,6 +35,7 @@ import com.aharou.core.identity.UserIdentityStore
 import com.aharou.feature.plugin.domain.PluginLifecycleCoordinator
 import com.aharou.feature.plugin.domain.PluginManager
 import com.aharou.feature.plugin.domain.PluginPublisher
+import com.aharou.feature.plugin.domain.PluginStatus
 import com.aharou.feature.plugin.domain.PluginPreview
 import com.aharou.feature.plugin.domain.PluginPreviewResult
 import com.aharou.feature.plugin.domain.PluginPage
@@ -55,11 +57,14 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -71,6 +76,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -93,6 +100,7 @@ sealed interface PluginImportState {
         val error: PluginError? = null,
         /** 开发者侧载来源目录名；普通 zip 导入为 null。 */
         val sourceDirName: String? = null,
+        val sourceModified: Long? = null,
         /** 在线安装的来源；本地导入保持默认 local。 */
         val origin: PluginInstallOrigin = PluginInstallOrigin(),
         /** 非官方在线安装需要使用者手动输入该插件的源码仓库地址。 */
@@ -128,8 +136,14 @@ data class PluginDevProject(
     val error: String? = null,
     val name: LocalizedText? = null,
     val description: LocalizedText? = null,
-    val publisher: String? = null
-)
+    val publisher: String? = null,
+    val sourceId: String = ""
+) {
+    internal val identity = sourceId.takeIf { it.isNotEmpty() }?.let { PluginDevIdentity(it, dirName) }
+
+    internal fun installed(plugins: List<InstalledPlugin>): InstalledPlugin? =
+        plugins.firstOrNull { identity?.owns(it.record) == true }
+}
 
 /**
  * 同 ID 替换时来源是否变化：索引来源、源码仓库或官方标记任一不同，
@@ -172,6 +186,10 @@ class PluginsViewModel @Inject constructor(
 ) : ViewModel() {
 
     val plugins: StateFlow<List<InstalledPlugin>> = manager.plugins
+    private val devToggleTargets = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    val toggleTargets: StateFlow<Map<String, Boolean>> = combine(lifecycleCoordinator.toggleTargets, devToggleTargets) { active, dev ->
+        active + dev
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
     /** 上传插件到官方索引的结果文案；null 表示没有进行中的上传，空串表示进行中。 */
     private val _publishState = MutableStateFlow<String?>(null)
@@ -270,7 +288,8 @@ class PluginsViewModel @Inject constructor(
     private var runtimeStatusJob: Job? = null
 
     private var devWatcherJob: Job? = null
-    private val devLastLoaded = mutableMapOf<String, Long>()
+    private val devLastLoaded = ConcurrentHashMap<String, Long>()
+    private val devScanMutex = Mutex()
 
     init {
         viewModelScope.launch(Dispatchers.IO) { manager.ensureLoaded() }
@@ -388,10 +407,10 @@ class PluginsViewModel @Inject constructor(
                         state.preview.installedVersion
                     )
                     state.sourceDirName?.let { dirName ->
-                        devLastLoaded[dirName] = devDirModified(dirName)
-                        refreshDevProjects()
+                        devLastLoaded[result.pluginId] = state.sourceModified ?: devDirModified(dirName)
                     }
                     _importState.value = PluginImportState.Idle
+                    if (state.sourceDirName != null && _devMode.value) scanDevChanges()
                 }
                 is PluginInstallResult.Failed -> _importState.update { current ->
                     (current as? PluginImportState.Preview)?.copy(installing = false, error = result.error) ?: current
@@ -422,7 +441,13 @@ class PluginsViewModel @Inject constructor(
         trustedSource: Boolean = false,
         operitReport: OperitImportReport? = null
     ) {
-        if (_importState.value !is PluginImportState.Idle && _importState.value !is PluginImportState.Failed) return
+        val current = _importState.value
+        if (current !is PluginImportState.Idle && current !is PluginImportState.Failed) {
+            if ((current as? PluginImportState.Preview)?.preview?.token != preview.token) {
+                viewModelScope.launch { manager.discard(preview.token) }
+            }
+            return
+        }
         _importState.value = PluginImportState.Preview(
             preview = preview,
             origin = origin,
@@ -437,10 +462,13 @@ class PluginsViewModel @Inject constructor(
     /** 关闭预览 / 错误提示；预览中的暂存包同时丢弃。 */
     fun dismissImport() {
         val state = _importState.value
-        if (state is PluginImportState.Preview && state.installing) return
+        if (state is PluginImportState.Reading || (state is PluginImportState.Preview && state.installing)) return
         _importState.value = PluginImportState.Idle
         if (state is PluginImportState.Preview) {
-            viewModelScope.launch { manager.discard(state.preview.token) }
+            viewModelScope.launch(Dispatchers.IO) {
+                manager.discard(state.preview.token)
+                if (state.sourceDirName != null && _devMode.value) scanDevChanges()
+            }
         }
     }
 
@@ -512,7 +540,10 @@ class PluginsViewModel @Inject constructor(
         viewModelScope.launch(Dispatchers.IO) {
             _devRefreshing.value = true
             try {
-                _devProjects.value = scanDevProjects()
+                devScanMutex.withLock {
+                    val projects = scanDevProjects()
+                    if (_devMode.value) _devProjects.value = projects
+                }
             } finally {
                 _devRefreshing.value = false
             }
@@ -521,32 +552,65 @@ class PluginsViewModel @Inject constructor(
 
     /** 从开发目录打 zip 后走现有预览流程，安装仍需使用者在预览里确认。 */
     fun installDevProject(project: PluginDevProject) {
+        val identity = project.identity ?: return
+        if (!_devMode.value || project.error != null || identity.id in toggleTargets.value) return
         if (_importState.value !is PluginImportState.Idle && _importState.value !is PluginImportState.Failed) return
         _importState.value = PluginImportState.Reading
+        devToggleTargets.update { it + (identity.id to true) }
         viewModelScope.launch(Dispatchers.IO) {
-            val zip = File(context.cacheDir, "plugin-dev-${project.dirName}.zip")
-            val result = try {
-                PluginDevPackageBuilder.zip(File(manager.devDir, project.dirName), zip)
-                zip.inputStream().use { manager.preview(it) }
-            } catch (e: Exception) {
-                FileLogger.w(TAG, "打包开发插件失败: ${project.dirName}", e)
-                PluginPreviewResult.Failed(listOf(PluginError(PluginErrorCode.ARCHIVE_UNREADABLE)))
+            try {
+                val modified = devDirModified(project.dirName)
+                _importState.value = when (val result = previewDevProject(identity, autoReload = false)) {
+                    is PluginPreviewResult.Ready -> PluginImportState.Preview(
+                        preview = result.preview,
+                        sourceDirName = project.dirName,
+                        sourceModified = modified,
+                        origin = identity.origin
+                    )
+                    is PluginPreviewResult.Failed -> PluginImportState.Failed(result.errors)
+                }
             } finally {
-                zip.delete()
-            }
-            _importState.value = when (result) {
-                is PluginPreviewResult.Ready -> PluginImportState.Preview(
-                    preview = result.preview,
-                    sourceDirName = project.dirName
-                )
-                is PluginPreviewResult.Failed -> PluginImportState.Failed(result.errors)
+                devToggleTargets.update { it - identity.id }
             }
         }
     }
 
-    fun setEnabled(id: String, enabled: Boolean) {
-        viewModelScope.launch(Dispatchers.IO) {
-            lifecycleCoordinator.setEnabled(id, enabled)
+    private suspend fun previewDevProject(identity: PluginDevIdentity, autoReload: Boolean): PluginPreviewResult = try {
+        val zip = File.createTempFile("plugin-dev-", ".zip", context.cacheDir)
+        try {
+            PluginDevPackageBuilder.zipDev(File(manager.devDir, identity.dirName), zip, identity)
+            zip.inputStream().use { manager.previewDev(it, identity, autoReload) }
+        } finally {
+            zip.delete()
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        FileLogger.w(TAG, "打包开发插件失败: ${identity.dirName}", e)
+        PluginPreviewResult.Failed(listOf(PluginError(PluginErrorCode.ARCHIVE_UNREADABLE)))
+    }
+
+    fun setDevEnabled(project: PluginDevProject, enabled: Boolean) {
+        if (!_devMode.value || project.error != null) return
+        val installed = project.installed(plugins.value)
+        if (installed != null) setEnabled(installed, enabled)
+        else if (enabled) installDevProject(project)
+    }
+
+    fun setEnabled(plugin: InstalledPlugin, enabled: Boolean) {
+        if (plugin.status != PluginStatus.OK) return
+        viewModelScope.launch {
+            val result = try {
+                lifecycleCoordinator.setEnabled(plugin.id, enabled, plugin)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FileLogger.w(TAG, "切换插件失败: ${plugin.id}", e)
+                false
+            }
+            if (result == false) {
+                android.widget.Toast.makeText(context, R.string.plugins_error_storage_failed, android.widget.Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -595,27 +659,35 @@ class PluginsViewModel @Inject constructor(
     /** 扫描开发目录：每个含 plugin.json 的子目录视为一个项目。 */
     private fun scanDevProjects(): List<PluginDevProject> {
         manager.ensureLoaded()
-        val installed = manager.plugins.value.associate { it.id to it.record.version }
+        val installed = manager.plugins.value.associateBy { it.id }
         return manager.devDir.listFiles().orEmpty()
-            .filter { it.isDirectory }
+            .filter { it.isDirectory && !Files.isSymbolicLink(it.toPath()) }
             .map { dir ->
                 val manifestFile = File(dir, "plugin.json")
                 val parsed = runCatching {
-                    if (manifestFile.isFile) PluginManifestParser.parse(manifestFile.readText()) else null
+                    if (manifestFile.isFile && !Files.isSymbolicLink(manifestFile.toPath()) &&
+                        manifestFile.length() <= PluginManifestParser.MAX_MANIFEST_BYTES
+                    ) PluginManifestParser.parse(manifestFile.readText()) else null
                 }.getOrNull()
-                val lastModified = dir.walkTopDown().filter { it.isFile }
-                    .maxOfOrNull { it.lastModified() } ?: 0L
+                val lastModified = devDirModified(dir.name)
                 when (parsed) {
-                    is ManifestParseResult.Success -> PluginDevProject(
-                        dirName = dir.name,
-                        pluginId = parsed.manifest.id,
-                        version = parsed.manifest.version.toString(),
-                        installedVersion = installed[parsed.manifest.id],
-                        lastModified = lastModified,
-                        name = parsed.manifest.name,
-                        description = parsed.manifest.description,
-                        publisher = parsed.manifest.publisher
-                    )
+                    is ManifestParseResult.Success -> {
+                        val identity = PluginDevIdentity(parsed.manifest.id, dir.name)
+                        val record = installed[identity.id]?.record
+                        val conflict = record != null && !identity.owns(record)
+                        PluginDevProject(
+                            dirName = dir.name,
+                            pluginId = identity.id,
+                            sourceId = identity.sourceId,
+                            version = parsed.manifest.version.toString(),
+                            installedVersion = record?.version?.takeUnless { conflict },
+                            lastModified = lastModified,
+                            error = if (conflict) "duplicate" else null,
+                            name = parsed.manifest.name,
+                            description = parsed.manifest.description,
+                            publisher = parsed.manifest.publisher
+                        )
+                    }
                     else -> PluginDevProject(
                         dirName = dir.name,
                         pluginId = "",
@@ -647,23 +719,24 @@ class PluginsViewModel @Inject constructor(
     }
 
     /** 重扫开发目录；已安装项目内容或版本有变化时重新打包替换。 */
-    private suspend fun scanDevChanges() {
+    private suspend fun scanDevChanges() = devScanMutex.withLock {
         val projects = scanDevProjects()
+        if (!_devMode.value) return@withLock
         _devProjects.value = projects
         projects.forEach { project ->
             if (project.error != null) return@forEach
-            val baseline = devLastLoaded[project.dirName]
+            val baseline = devLastLoaded[project.pluginId]
             val versionChanged = project.installedVersion != null &&
                 project.installedVersion != project.version
             if (baseline == null && !versionChanged) {
-                if (project.installedVersion != null) devLastLoaded[project.dirName] = project.lastModified
+                if (project.installedVersion != null) devLastLoaded[project.pluginId] = project.lastModified
                 return@forEach
             }
             if (project.installedVersion != null &&
                 (versionChanged || project.lastModified > (baseline ?: 0L))
             ) {
                 if (reloadDevProject(project)) {
-                    devLastLoaded[project.dirName] = project.lastModified
+                    devLastLoaded[project.pluginId] = project.lastModified
                     FileLogger.i(TAG, "开发插件已重载: ${project.dirName}")
                 }
             }
@@ -671,14 +744,11 @@ class PluginsViewModel @Inject constructor(
     }
 
     private suspend fun reloadDevProject(project: PluginDevProject): Boolean {
-        val zip = File(context.cacheDir, "plugin-dev-${project.dirName}.zip")
+        val identity = project.identity ?: return false
+        val preview = previewDevProject(identity, autoReload = true) as? PluginPreviewResult.Ready ?: return false
         return try {
-            PluginDevPackageBuilder.zip(File(manager.devDir, project.dirName), zip)
-            val preview = zip.inputStream().use { manager.preview(it) }
-            if (preview !is PluginPreviewResult.Ready) return false
-            if (preview.preview.manifest.id != project.pluginId) return false
-            if (preview.preview.installedVersion == null) return false
-            when (val result = manager.install(preview.preview.token)) {
+            if (!_devMode.value) return false
+            when (val result = manager.install(preview.preview.token, identity.origin)) {
                 is PluginInstallResult.Installed -> {
                     lifecycleCoordinator.syncProviders(result.pluginId)
                     pluginHookDispatcher.dispatchPluginInstalled(
@@ -689,16 +759,20 @@ class PluginsViewModel @Inject constructor(
                 }
                 is PluginInstallResult.Failed -> false
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             FileLogger.w(TAG, "自动重载开发插件失败: ${project.dirName}", e)
             false
         } finally {
-            zip.delete()
+            withContext(NonCancellable) { manager.discard(preview.preview.token) }
         }
     }
 
     private fun devDirModified(dirName: String): Long =
-        File(manager.devDir, dirName).walkTopDown().filter { it.isFile }
+        File(manager.devDir, dirName).walkTopDown()
+            .onEnter { it.name !in DEV_IGNORED_NAMES && !Files.isSymbolicLink(it.toPath()) }
+            .filter { it.isFile && !Files.isSymbolicLink(it.toPath()) }
             .maxOfOrNull { it.lastModified() } ?: 0L
 
     /** 准备依赖：在本地容器、插件安装目录执行；同一插件不并发启动两次。 */

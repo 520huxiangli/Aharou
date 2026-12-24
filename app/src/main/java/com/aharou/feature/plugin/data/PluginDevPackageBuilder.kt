@@ -1,8 +1,15 @@
 package com.aharou.feature.plugin.data
 
+import com.aharou.feature.plugin.domain.ManifestParseResult
+import com.aharou.feature.plugin.domain.PluginManifestParser
 import java.io.File
+import java.nio.file.Files
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 
 /**
  * 把开发者目录打成插件包，复用现有 zip 校验与安装管线。
@@ -16,28 +23,45 @@ object PluginDevPackageBuilder {
     private val LIMITS = PluginPackageReader.Limits()
     private val SKIPPED_DIRS = setOf(".git", "node_modules", ".venv", "__pycache__", ".idea")
 
-    fun zip(sourceDir: File, target: File) {
+    fun zip(sourceDir: File, target: File) = pack(sourceDir, target, null)
+
+    internal fun zipDev(sourceDir: File, target: File, identity: PluginDevIdentity) {
+        require(sourceDir.name == identity.dirName && !Files.isSymbolicLink(sourceDir.toPath()))
+        val manifest = File(sourceDir, PluginPackageReader.MANIFEST_FILE)
+        require(manifest.isFile && !Files.isSymbolicLink(manifest.toPath()))
+        require(manifest.length() <= PluginManifestParser.MAX_MANIFEST_BYTES)
+        val text = manifest.readText()
+        val parsed = PluginManifestParser.parse(text)
+        require(parsed is ManifestParseResult.Success && parsed.manifest.id == identity.sourceId)
+        val original = Json.parseToJsonElement(text).jsonObject
+        val dev = JsonObject(original + ("id" to JsonPrimitive(identity.id))).toString().toByteArray()
+        require(dev.size <= PluginManifestParser.MAX_MANIFEST_BYTES)
+        pack(sourceDir, target, dev)
+    }
+
+    private fun pack(sourceDir: File, target: File, devManifest: ByteArray?) {
         require(sourceDir.isDirectory) { "not a directory: ${sourceDir.path}" }
         target.parentFile?.mkdirs()
         var files = 0
         var bytes = 0L
         ZipOutputStream(target.outputStream().buffered()).use { zip ->
             sourceDir.walkTopDown()
-                .filter { file ->
-                    file.isFile && file.relativeTo(sourceDir).invariantSeparatorsPath
-                        .split('/').none { it in SKIPPED_DIRS }
-                }
+                .onEnter { it == sourceDir || (it.name !in SKIPPED_DIRS && !Files.isSymbolicLink(it.toPath())) }
+                .filter { it.isFile && !Files.isSymbolicLink(it.toPath()) }
                 .sortedBy { it.relativeTo(sourceDir).invariantSeparatorsPath }
                 .forEach { file ->
                     if (file.canonicalFile.toPath().startsWith(sourceDir.canonicalFile.toPath()).not()) return@forEach
                     files++
-                    bytes += file.length()
-                    if (file.length() > LIMITS.maxEntryBytes) throw IllegalArgumentException("file too large: ${file.name}")
+                    val name = file.relativeTo(sourceDir).invariantSeparatorsPath
+                    val replacement = devManifest?.takeIf { name == PluginPackageReader.MANIFEST_FILE }
+                    val length = replacement?.size?.toLong() ?: file.length()
+                    bytes += length
+                    if (length > LIMITS.maxEntryBytes) throw IllegalArgumentException("file too large: ${file.name}")
                     if (files > LIMITS.maxEntries) throw IllegalArgumentException("too many files")
                     if (bytes > LIMITS.maxTotalBytes) throw IllegalArgumentException("package too large")
-                    val name = file.relativeTo(sourceDir).invariantSeparatorsPath
                     zip.putNextEntry(ZipEntry(name))
-                    file.inputStream().buffered().use { it.copyTo(zip) }
+                    if (replacement != null) zip.write(replacement)
+                    else file.inputStream().buffered().use { it.copyTo(zip) }
                     zip.closeEntry()
                 }
         }

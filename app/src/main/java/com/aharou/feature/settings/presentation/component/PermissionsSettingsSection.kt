@@ -59,6 +59,9 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun PermissionsSection(
     projectName: String?,
+    projectPath: String?,
+    toolNames: () -> List<String>,
+    onDisable: suspend (String?, String, Boolean) -> Boolean,
     projectRules: List<PermissionRule>,
     globalRules: List<PermissionRule>,
     disableSafetyInterception: Boolean,
@@ -109,6 +112,10 @@ internal fun PermissionsSection(
         )
         AnimatedVisibility(visible = projectExpanded) {
             SettingsGroup {
+                if (projectName != null && !projectPath.isNullOrBlank()) {
+                    BuiltinToolPicker(projectPath, projectRules, toolNames, onDisable)
+                    SettingsDivider()
+                }
                 if (projectRules.isEmpty()) {
                     RuleEmptyHint(stringResource(R.string.perm_no_project_rules))
                 } else {
@@ -131,6 +138,8 @@ internal fun PermissionsSection(
         )
         AnimatedVisibility(visible = globalExpanded) {
             SettingsGroup {
+                BuiltinToolPicker(null, globalRules, toolNames, onDisable)
+                SettingsDivider()
                 if (globalRules.isEmpty()) {
                     RuleEmptyHint(stringResource(R.string.perm_no_global_rules))
                 } else {

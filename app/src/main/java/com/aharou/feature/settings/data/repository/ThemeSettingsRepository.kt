@@ -9,12 +9,17 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.aharou.core.datastore.preferencesCorruptionHandler
 import com.aharou.core.theme.CustomSkin
 import com.aharou.core.theme.CustomSkinJson
+import com.aharou.core.util.FileLogger
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.decodeFromJsonElement
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -88,21 +93,34 @@ class ThemeSettingsRepository @Inject constructor(
 
     /** 新建或覆盖一条自定义皮肤，并立即选中它。 */
     suspend fun upsertCustomSkin(skin: CustomSkin) {
-        val existing = customSkinsFlow.first()
-        val updated = existing.filterNot { it.id == skin.id } + skin
-        context.themeDataStore.edit {
-            it[CUSTOM_SKINS_KEY] = CustomSkinJson.encodeToString(updated)
-            it[THEME_SKIN_KEY] = skin.id
-            it.remove(THEME_PRESET_KEY)
+        context.themeDataStore.edit { prefs ->
+            val existing = skinsForUpdate(prefs[CUSTOM_SKINS_KEY]) ?: return@edit
+            val updated = existing.filterNot { it.id == skin.id } + skin
+            prefs[CUSTOM_SKINS_KEY] = CustomSkinJson.encodeToString(updated)
+            prefs[THEME_SKIN_KEY] = skin.id
+            prefs.remove(THEME_PRESET_KEY)
         }
     }
 
     /** 删除一条自定义皮肤；若正被选中则回退默认皮肤。 */
     suspend fun deleteCustomSkin(id: String) {
-        val remaining = customSkinsFlow.first().filterNot { it.id == id }
         context.themeDataStore.edit { prefs ->
-            prefs[CUSTOM_SKINS_KEY] = CustomSkinJson.encodeToString(remaining)
+            val existing = skinsForUpdate(prefs[CUSTOM_SKINS_KEY]) ?: return@edit
+            prefs[CUSTOM_SKINS_KEY] = CustomSkinJson.encodeToString(existing.filterNot { it.id == id })
             if (prefs[THEME_SKIN_KEY] == id) prefs.remove(THEME_SKIN_KEY)
+        }
+    }
+
+    private fun skinsForUpdate(raw: String?): List<CustomSkin>? {
+        if (raw == null) return emptyList()
+        return runCatching {
+            // CustomSkin 的缺省 id 每次都会重建，不能在修改其它皮肤时把临时 id 固化。
+            val items = CustomSkinJson.parseToJsonElement(raw) as JsonArray
+            require(items.all { item -> ((item as JsonObject)["id"] as? JsonPrimitive)?.isString == true })
+            CustomSkinJson.decodeFromJsonElement<List<CustomSkin>>(items)
+        }.getOrElse {
+            FileLogger.w("ThemeSettings", "自定义皮肤无法解析，保留原记录和选择")
+            null
         }
     }
 

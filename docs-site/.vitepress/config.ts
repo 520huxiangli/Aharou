@@ -64,6 +64,7 @@ export default defineConfig({
               text: 'Core Workflows',
               items: [
                 { text: 'Chat Interface', link: '/en/guide/chat' },
+                { text: 'Music Player & Lyric Danmaku', link: '/en/guide/music' },
                 { text: 'Home-screen Widget', link: '/en/guide/widget' }
               ]
             },
@@ -144,6 +145,7 @@ export default defineConfig({
           text: '核心工作流',
           items: [
             { text: '聊天界面导览', link: '/guide/chat' },
+            { text: '音乐播放与歌词弹幕', link: '/guide/music' },
             { text: '三种模式（Build / Plan / Auto）', link: '/guide/modes' },
             { text: '检查点与撤销', link: '/guide/checkpoint' },
             { text: '终端', link: '/guide/terminal' },

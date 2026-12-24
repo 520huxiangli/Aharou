@@ -10,6 +10,29 @@ import com.aharou.feature.plugin.runtime.PluginTerminalRunner
 import com.aharou.feature.plugin.runtime.PluginTipManager
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
+
+internal class PluginToggleRequests {
+    private val pending = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    val targets = pending.asStateFlow()
+
+    suspend fun run(id: String, enabled: Boolean, action: suspend () -> Boolean): Boolean? {
+        while (true) {
+            val current = pending.value
+            if (id in current) return null
+            if (pending.compareAndSet(current, current + (id to enabled))) break
+        }
+        return try {
+            action()
+        } finally {
+            pending.update { it - id }
+        }
+    }
+}
 
 /**
  * 插件启停与卸载的统一协调器。
@@ -30,22 +53,31 @@ class PluginLifecycleCoordinator @Inject constructor(
     private val tipManager: PluginTipManager
 ) {
 
-    suspend fun setEnabled(id: String, enabled: Boolean) {
-        if (!enabled) pluginHookDispatcher.dispatchPluginDisabled(id)
-        if (manager.setEnabled(id, enabled)) {
-            if (enabled) {
-                syncProviders(id)
-                pluginHookDispatcher.dispatchPluginEnabled(id)
-            } else {
-                removeProviders(id)
+    private val requests = PluginToggleRequests()
+    val toggleTargets = requests.targets
+
+    /** 同 ID 的重复点击返回 null，不排队执行过期意图；false 代表写入失败。 */
+    suspend fun setEnabled(id: String, enabled: Boolean, expected: InstalledPlugin? = null): Boolean? =
+        requests.run(id, enabled) {
+            withContext(Dispatchers.IO) {
+                manager.ensureLoaded()
+                val plugin = manager.plugins.value.firstOrNull { it.id == id } ?: return@withContext false
+                if (expected != null && !manager.sameInstallation(plugin.record, expected.record)) return@withContext false
+                if (plugin.record.enabled == enabled) return@withContext true
+                if (!enabled) pluginHookDispatcher.dispatchPluginDisabled(id)
+                if (!manager.setEnabled(id, enabled, plugin.record)) return@withContext false
+                if (enabled) {
+                    syncProviders(id)
+                    pluginHookDispatcher.dispatchPluginEnabled(id)
+                } else {
+                    removeProviders(id)
+                    pluginTerminalRunner.closePlugin(id)
+                    tipManager.dismissPlugin(id)
+                    overlayManager.closePlugin(id)
+                }
+                true
             }
         }
-        if (!enabled) {
-            pluginTerminalRunner.closePlugin(id)
-            tipManager.dismissPlugin(id)
-            overlayManager.closePlugin(id)
-        }
-    }
 
     suspend fun uninstall(id: String) {
         pluginHookDispatcher.dispatchPluginUninstalled(id)

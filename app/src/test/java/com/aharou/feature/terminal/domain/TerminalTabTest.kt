@@ -48,7 +48,10 @@ class TerminalTabTest {
         val context = mockk<android.content.Context>()
         mockkObject(TerminalKeepaliveService.Companion)
         try {
-            every { TerminalKeepaliveService.startSession(context, any()) } answers { secondArg<String?>() != "/failed" }
+            val keys = mutableListOf<String>()
+            every { TerminalKeepaliveService.startSession(context, capture(keys), any()) } answers {
+                arg<String?>(2) != "/failed"
+            }
             every { TerminalKeepaliveService.stopSession(context, any()) } returns Unit
             val tabs = listOf(
                 tab("a", isBackground = true, workspacePath = "/a"),
@@ -59,13 +62,31 @@ class TerminalTabTest {
             tabs.forEach { it.registerKeepalive(context) }
             tabs.forEach { it.releaseKeepalive(context) }
             tabs.reversed().forEach { it.releaseKeepalive(context) }
-            verify(exactly = 3) { TerminalKeepaliveService.startSession(context, any()) }
-            verify(exactly = 1) { TerminalKeepaliveService.stopSession(context, "/a") }
-            verify(exactly = 1) { TerminalKeepaliveService.stopSession(context, "/b") }
+            verify(exactly = 3) { TerminalKeepaliveService.startSession(context, any(), any()) }
+            assertEquals(3, keys.distinct().size)
+            verify(exactly = 1) { TerminalKeepaliveService.stopSession(context, keys[0]) }
+            verify(exactly = 1) { TerminalKeepaliveService.stopSession(context, keys[1]) }
             verify(exactly = 2) { TerminalKeepaliveService.stopSession(context, any()) }
         } finally {
             unmockkObject(TerminalKeepaliveService.Companion)
         }
+    }
+
+    @Test
+    fun keepaliveDuplicateRequestsAndLateStopsAreIdempotent() {
+        val registry = KeepaliveSessions()
+        assertTrue(registry.register("agent", null))
+        assertFalse(registry.register("agent", null))
+        registry.register("first", "/work")
+        registry.register("second", "/work")
+        val before = registry.snapshot()
+        assertTrue(registry.remove("first"))
+        assertFalse(registry.remove("first"))
+        assertEquals(listOf("", "/work", "/work"), before)
+        assertEquals(listOf("", "/work"), registry.snapshot())
+        registry.remove("agent")
+        registry.remove("second")
+        assertTrue(registry.snapshot().isEmpty())
     }
 
     private fun tabInfo(id: String) = TabInfo(

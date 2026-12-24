@@ -105,6 +105,7 @@ import com.aharou.feature.agent.presentation.AgentUIState
 import com.aharou.feature.agent.presentation.AIAgentViewModel
 import com.aharou.feature.agent.presentation.MessageRole
 import com.aharou.feature.agent.presentation.QueuedRequest
+import com.aharou.feature.music.presentation.MusicChatPlayer
 import com.aharou.feature.agent.presentation.WorkflowStatus
 import com.aharou.feature.agent.presentation.REASONING_CONTENT_TYPE
 import com.aharou.feature.agent.presentation.hasVisibleContent
@@ -199,10 +200,7 @@ fun AIChatPanel(
     val currentSessionId by viewModel.currentSessionId.collectAsStateWithLifecycle()
     // 软打断后 agentState 立即回到 Idle，但协程仍在后台跑当前这一步；长按强打断的入口要靠它保底。
     val activeAgentSessions by viewModel.activeAgentSessions.collectAsStateWithLifecycle()
-    // 工具卡片入场调度：只排本次浏览期间新追加到尾部的 TOOL 消息，逐个错开淡入。
-    // 换会话时调度器重建，新会话的存量消息不入场。
-    val entryScheduler = remember(currentSessionId) { MessageEntryScheduler() }
-    val messageEntryDelays = remember(messages, entryScheduler) { entryScheduler.schedule(messages) }
+    val messageEntryDelays = rememberMessageEntryDelays(currentSessionId, messagesState)
     val currentSessionState by viewModel.currentSessionState.collectAsStateWithLifecycle()
     val currentSession = currentSessionState
     val sessionInputTokens = currentSession?.totalInputTokens ?: 0
@@ -451,6 +449,8 @@ fun AIChatPanel(
             lastCachedTokens = effLastCached.coerceAtLeast(0),
             totalInputTokens = currentSession?.totalInputTokens ?: 0,
             totalOutputTokens = currentSession?.totalOutputTokens ?: 0,
+            contextUsedTokens = contextUsages[currentSessionId]?.takeIf { sessionLastInputTokens > 0 || isBusy }?.inputTokens ?: sessionLastInputTokens,
+            contextLimitTokens = activeModelMetadata?.let { com.aharou.feature.settings.domain.model.ModelContextPolicy.effectiveInputBudget(it) } ?: 0,
             modelContextTokens = activeModelMetadata?.contextTokens ?: 0,
             modelMaxInputTokens = activeModelMetadata?.inputTokens ?: 0,
             modelMaxOutputTokens = activeModelMetadata?.outputTokens ?: 0,
@@ -622,7 +622,8 @@ fun AIChatPanel(
     // 视口，靠锚点没变就能认出来，据此不和「用户上滑看历史」混为一谈。
     var scrollGestureStart by remember { mutableStateOf<ScrollGestureStart?>(null) }
     val deadbandPx = with(LocalDensity.current) { AUTO_SCROLL_DEADBAND_DP.roundToPx() }
-    val userScrollConnection = remember(listState) {
+    var pagingDirection by remember(currentSessionId) { mutableStateOf<Boolean?>(null) }
+    val userScrollConnection = remember(listState, currentSessionId) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (source == NestedScrollSource.UserInput && available.y != 0f) {
@@ -633,6 +634,7 @@ fun AIChatPanel(
                             following = followBottom,
                         )
                     }
+                    pagingDirection = available.y < 0f
                     userScrollGesture = true
                     followBottom = false
                 }
@@ -653,8 +655,10 @@ fun AIChatPanel(
 
     // key 必须带上 inputBarReservePx：闭包捕获的是创建时的值，用无 key 的 remember 会让
     // 判定永远停在首帧的兜底留白（156dp）上，面板展开把悬浮层顶高后仍按旧安全区算。
+    val latestMessagesState = rememberUpdatedState(messagesState)
     val isAtBottom by remember(inputBarReservePx, deadbandPx) {
         derivedStateOf {
+            if (latestMessagesState.value.hasNewer) return@derivedStateOf false
             val layout = listState.layoutInfo
             // 列表还没测量（首帧、或消息未就绪期间 LazyColumn 未挂载）时 layoutInfo 为空、
             // canScrollForward 恒 false。此时不能判「在底部」——从别的页面返回的首帧会因此
@@ -760,22 +764,13 @@ fun AIChatPanel(
         }
     }
 
-    // 锚点式常驻校准循环：锚点 = 最后内容底部恰好停在悬浮层（输入框）上沿。
-    // scrollToItem(最后一项, Int.MAX_VALUE) 会被 LazyColumn clamp 到可滚的最底部
-    // （contentPadding 底部预留 reserve 保证），即最后一项底部停在悬浮层上沿，
-    // 数学上任何时刻都成立——消息足够时，最后一条消息永不落入输入框之下，
-    // 且不依赖“最后可见项 == 最后一项”的高度假设（高度跳变时也不会算错目标）。
-    // 每帧检查最后可见项：跟丢（最后一项被整条推出视口）才 scrollToItem 回锚点；
-    // 被增长推下则只按超出量平移，且超出不足一个死区就不动——死区挡掉 md 异步重排的
-    // 亚像素抖动，平移量与内容增量也对得上，不会「补一下又被顶回去」。
-    // 只向下校准：内容变矮（流式结束、折叠）时保持当前位置，避免「往回滚」与拉锯。
-    // reserve 经 State 传递：下面这个 lambda 只创建一次，直接捕获局部 Int 会一直用首帧的兜底值。
+    // 只向下校准，避免异步重排来回拉扯。常驻闭包通过 State 取最新的留白和会话窗口。
     val reservePxState = rememberUpdatedState(inputBarReservePx)
     val deadbandPxState = rememberUpdatedState(deadbandPx)
     val busyState = rememberUpdatedState(isBusy)
     val calibrateToAnchor: suspend () -> Unit = remember(listState) {
         {
-            if (followBottom && selectionPause.canFollow(pointerDown) && !userScrollGesture && !nestedFling && listState.canScrollForward) {
+            if (!latestMessagesState.value.hasNewer && followBottom && selectionPause.canFollow(pointerDown) && !userScrollGesture && !nestedFling && listState.canScrollForward) {
                 val layout = listState.layoutInfo
                 val lastIndex = layout.totalItemsCount - 1
                 if (lastIndex >= 0) {
@@ -846,6 +841,10 @@ fun AIChatPanel(
                 inputImages = prepared.images,
                 inputAttachments = prepared.attachments
             )
+            if (messagesState.windowAnchorId != null || pendingScroll != null) {
+                positionedSession = null
+                viewModel.showLatestMessages()
+            }
             viewModel.clearInputDraft(); viewModel.setPendingAttachments(emptyList())
             selectionPause.resume()
             followBottom = true
@@ -857,10 +856,11 @@ fun AIChatPanel(
     }
 
     // 切换会话 / 打开搜索命中：优先定位到目标消息，否则贴底并恢复跟随。
-    LaunchedEffect(currentSessionId, messagesReady, pendingScroll, chatItems) {
+    LaunchedEffect(currentSessionId, messagesReady, pendingScroll, chatItems, messagesState.windowAnchorId) {
         if (!messagesReady) return@LaunchedEffect
         val pending = pendingScroll
         if (pending != null && pending.first == currentSessionId) {
+            if (messagesState.windowAnchorId != pending.second) return@LaunchedEffect
             // 不能只按 message.id 找：超长正文被拆成 `${id}#chunk$idx` 多条 item。
             val index = findChatMessageIndex(chatItems, pending.second)
             if (index >= 0) {
@@ -870,7 +870,7 @@ fun AIChatPanel(
                 listState.scrollToItem(index)
                 positionedSession = currentSessionId
                 viewModel.consumePendingScroll()
-            } else if (!messagesState.hasMore) {
+            } else {
                 // 目标在收起的整轮里：收起时不产出过程子项，先把那一轮展开，重组后下一帧再定位。
                 // 展开态已记录仍找不到（消息可能已被删除）就放弃，避免卡在待定位态。
                 val turnKey = turnKeys[pending.second]
@@ -882,7 +882,7 @@ fun AIChatPanel(
             }
             return@LaunchedEffect
         }
-        if (positionedSession != currentSessionId) {
+        if (positionedSession != currentSessionId && messagesState.windowAnchorId == null) {
             selectionPause.resume()
             withFrameNanos { }
             snapToBottom()
@@ -891,36 +891,28 @@ fun AIChatPanel(
         }
     }
 
-    // 展开/收起一条 item（工具卡片、工具分组头）之后**不做任何主动滚动**：就地展开、就地收起，
-    // 视口一动不动；只暂停贴底跟随（用户滚回底部时由 isAtBottom 监测自动恢复）。
-    //
-    // 从前这里会按「让 item 底部露出安全区」重定位视口，还带一条「item 完全不可见就 scrollToItem」
-    // 的兜底；卡片比一屏高时前者算出的目标被夹到 0，后者干脆把 item 顶到视口顶——两条路径都会让
-    // 被点的那一行整条跳到顶部（概率性出现，取决于点的那一刻布局稳定到哪一帧）。这个跳动比
-    // 「展开后底部被输入框挡一点」难接受得多，整段重定位逻辑去掉。
+    // 展开工具卡只暂停跟随，主动重定位会使高于一屏的卡片跳到顶部。
     val onToolItemToggled: () -> Unit = { followBottom = false }
 
-    // 顶部快到头时加载更多历史。绝不能把 firstVisibleItemIndex 作为组合期读取的 effect key：
-    // fling 中 index 每跨一个 item 就变一次，会让整个 AIChatPanel 大函数随之重组、连带全部可见
-    // item 重组，是快速滚动掉帧（进而 fling 补偿跳变、抽搐）的主要放大器。改为在协程内用
-    // snapshotFlow 观察，组合体完全不读它。
-    // 信号里必须带上分页上限：消息按条数分页，一轮长过程折叠后整页补载可能一个可见项都不增加，
-    // index 不再变化；只监听 index 会卡在这里，要用户上下晃动才能再触发一页。
-    val latestMessagesState = rememberUpdatedState(messagesState)
-    LaunchedEffect(listState, messagesReady) {
-        if (!messagesReady) return@LaunchedEffect
+    // 只沿用户手势方向换页，避免定位后两端同时可见导致窗口来回跳。
+    LaunchedEffect(listState, currentSessionId, messagesReady, pendingScroll) {
+        pagingDirection = null
+        if (!messagesReady || pendingScroll != null) return@LaunchedEffect
         snapshotFlow {
-            val ms = latestMessagesState.value
-            Triple(
-                listState.firstVisibleItemIndex <= 3 && ms.hasMore && !ms.isLoadingMore,
-                ms.sessionId,
-                ms.limit
-            )
-        }
-            .distinctUntilChanged()
-            .collect { (shouldLoad, _, _) ->
-                if (shouldLoad) viewModel.loadMoreMessages()
+            val state = latestMessagesState.value
+            val layout = listState.layoutInfo
+            val last = layout.visibleItemsInfo.lastOrNull()?.index ?: return@snapshotFlow null
+            when (pagingDirection) {
+                false -> false.takeIf { state.hasMore && listState.firstVisibleItemIndex <= 2 }
+                true -> true.takeIf { state.hasNewer && last >= layout.totalItemsCount - 3 }
+                null -> null
             }
+        }.collect { newer ->
+            if (newer != null) {
+                pagingDirection = null
+                viewModel.pageMessages(latestMessagesState.value, newer)
+            }
+        }
     }
 
     val executionMode = settingsViewModel?.executionMode?.collectAsStateWithLifecycle()?.value
@@ -1118,14 +1110,7 @@ fun AIChatPanel(
                     if (isRemote && connectionState != null && connectionState != com.aharou.feature.agent.domain.container.ConnectionState.CONNECTED) {
                         RemoteConnectingPlaceholder(state = connectionState)
                     } else if (showMessagesLoading) {
-                        // 本地模式读库偏慢时的占位：以前这里什么都不画，切会话会先闪一下空白。
-                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            androidx.compose.material3.CircularProgressIndicator(
-                                modifier = Modifier.size(24.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                        com.aharou.core.ui.LoadingSkeleton(Modifier.fillMaxSize().padding(horizontal = messageInset), chat = true)
                     }
                 } else if (messages.isEmpty()) {
                     WelcomeState(
@@ -1162,6 +1147,12 @@ fun AIChatPanel(
                         }
                         // 尾巴 item 下沉到 StreamingTailHost：高频流式 StateFlow 只重组该 item 内部，不波及整个 AIChatPanel。
                         item(key = "__active__", contentType = "tail") {
+                            if (messagesState.hasNewer) {
+                                TextButton(onClick = { viewModel.pageMessages(messagesState, true) }) {
+                                    Text(stringResource(R.string.operit_market_load_more))
+                                }
+                                return@item
+                            }
                             StreamingTailHost(
                                 viewModel = viewModel,
                                 activeToolName = activeToolName,
@@ -1268,11 +1259,13 @@ fun AIChatPanel(
                 state = fileMentionState, busy = isBusy,
                 onSelect = { viewModel.applyFileMention(it) }
             )
+            MusicChatPlayer()
             DashboardInputsProvider(
                 inputs = dashboardInputs,
                 onInputChange = { id, text -> dashboardInputs = dashboardInputs + (id to text) }
             ) {
                 ChatInputBar(
+                    pluginContext = if (sessionReady && currentSessionId != null) ({ buildDashboardContext().copy(inputs = emptyMap()) }) else null,
                     value = inputText,
                     onValueChange = viewModel::updateInputDraft,
                     onSend = { text -> sendMessage(text) },
@@ -1425,7 +1418,7 @@ fun AIChatPanel(
             // 滚动到底部按钮：悬浮在输入框右上角上方（避让底栏及可能悬浮的授权弹窗），离底超过半屏时
             // 显示，不看滚动方向——往上翻历史后停住恰恰是最需要一键回底的时刻；滚动时跟随输入框淡出。
             androidx.compose.animation.AnimatedVisibility(
-                visible = isFarFromBottom || (selectionPause.paused && messagesReady && messages.isNotEmpty() && !isAtBottom),
+                visible = (messagesReady && messagesState.hasNewer) || isFarFromBottom || (selectionPause.paused && messagesReady && messages.isNotEmpty() && !isAtBottom),
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(end = Spacing.lg)
@@ -1438,7 +1431,10 @@ fun AIChatPanel(
                     onClick = {
                         selectionPause.resume()
                         followBottom = true
-                        scope.launch { snapToBottom() }
+                        if (messagesState.windowAnchorId != null) {
+                            positionedSession = null
+                            viewModel.showLatestMessages()
+                        } else scope.launch { snapToBottom() }
                     }
                 )
             }

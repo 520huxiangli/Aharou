@@ -4,7 +4,7 @@
 
 ## 0. 工具集合与事实来源
 
-- 内置工具的唯一注册点是 `app/src/main/java/com/aharou/di/AgentModule.kt:472-517`，共 **42 个**：`readFile` `sendFile` `sendToChat` `send_im_message` `viewImage` `writeFile` `editFile` `generateImage` `Bash` `Shizuku` `terminal` `list` `search` `loadSkill` `loadRule` `knowledge_search` `askUserQuestion` `manageMcp` `tool_search` `websearch` `webfetch` `planMode` `todo` `memory` `task` `messageParent` `browser` `napcat` `maibot` `config` `vscreen` `a11y` `open_app` `check_dependencies` `sessions` `device` `phone_call` `personal_context` `diagnostics` `git_blame` `mcp_app` `app_knowledge`。
+- 内置工具的唯一注册点是 `app/src/main/java/com/aharou/di/AgentModule.kt:472-517`，共 **43 个**：`readFile` `sendFile` `sendToChat` `send_im_message` `viewImage` `writeFile` `editFile` `generateImage` `Bash` `Shizuku` `terminal` `list` `search` `loadSkill` `loadRule` `knowledge_search` `askUserQuestion` `manageMcp` `tool_search` `websearch` `webfetch` `planMode` `todo` `memory` `task` `messageParent` `browser` `napcat` `maibot` `config` `vscreen` `a11y` `open_app` `check_dependencies` `sessions` `device` `phone_call` `personal_context` `diagnostics` `git_blame` `mcp_app` `app_knowledge` `music`。
 - MCP 工具在连接时动态注册（`feature/agent/domain/mcp/McpManager.kt:266`，卸载见 `:272` / `:354`）。
 - 工具注册不等于首轮可见。`ToolRegistry.requestTools` 选择常驻工具和已展开的按需工具。除了 MCP，`napcat`、`maibot`、`personal_context`、`phone_call`、`generateImage`、`mcp_app` 也需通过 `tool_search` 按需展开。
 - `config`（`di/AgentModule.kt:501`，实现 `feature/agent/domain/tool/config/ConfigTool.kt`）是一层**通用配置接口**：agent 能改什么，取决于 `ConfigRegistry` 里注册了哪些字段，注册入口集中在 `AIEditorApp.kt:334-360`（26 个 `Config*Fields`）。下文写“config `path`”即指这条路径。
@@ -117,6 +117,9 @@
 
 ## 7. 规则文件
 
+- 工具授权的整工具禁止可从当前项目和全局两组管理，配置集合分别为 `permission.project_rules`、`permission.rules`。仅显式关闭的可选内置工具从模型请求和按需搜索中移除；插件及 MCP 沿用各自入口。
+- SSH 会话的项目主规则和 `rules.d` 片段来自绑定服务器的工作区；全局规则仍由手机提供。项目文件用当前会话的文件工具读取。
+
 | 用户能做什么 | 界面入口（file:line） | Agent 有对应工具吗 | 工具名与入口（file:line） | 差距说明 |
 |---|---|---|---|---|
 | 编辑全局规则 | `component/RulesSection.kt:56`（列表）、`:71`（保存）、`:187-193`（停笔自动保存） | 有 | `config` `rules.global`（`feature/agent/data/ConfigRuleFields.kt:33`，写回生效那份 AGENTS.md/CLAUDE.md）；或用 `writeFile` 直写 `~/.aharou/AGENTS.md` | 无 |
@@ -207,6 +210,8 @@
 
 ## 12b. 插件
 
+聊天输入框上方的插件面板及工具栏卡片由用户操作，表单提交回到来源插件。它们不会自动注册为模型工具；若还需要 AI 调用，插件须另外声明对应工具。开发侧载版和正式版使用独立安装身份。
+
 | 用户能做什么 | 界面入口（file:line） | Agent 有对应工具吗 | 工具名与入口（file:line） | 差距说明 |
 |---|---|---|---|---|
 | 用插件提供的 AI 工具 | 无界面，装完即可用 | 有 | `mcp__plugin-<id>__<工具名>`（`feature/agent/domain/mcp/McpPluginServers.kt` 从清单 `mcpEntry` 派生，并入 `McpConfigRepository.getEffectiveServersFor`） | 2026-11-09 新增；清单未声明 `mcpEntry` 的插件仍然只给用户手动用 |
@@ -214,6 +219,13 @@
 | 导入本地 `.txplugin` 包 | `PluginSettingsSection.kt:59`（`OpenDocument` 启动器） | 无 | — | 需要系统文件选择器，agent 无法替用户挑本地文件；能先把包写进工作区，但仍需用户点一下导入 |
 | 启动 / 停止 / 卸载插件 | 插件卡片操作行（`PluginSettingsSection.kt:250` 附近） | 有 | `config` `set plugins.<id>.enabled` / `remove plugins`（`ConfigPluginFields.kt`） | 无；启停同步 Hook 与自定义供应商，卸载清理数据与授权 |
 | 看插件运行状态 / 失败原因 | 卡片右上状态词与副标题 | 有 | `config` `get plugins.<id>.status` / `active` / `version` / `name` / `errors`（`ConfigPluginFields.kt`） | 只读诊断字段，不阻断操作 |
+
+## 12c. 音乐播放
+
+| 用户能做什么 | 界面入口（file:line） | Agent 有对应工具吗 | 工具名与入口（file:line） | 差距说明 |
+|---|---|---|---|---|
+| 播放 / 暂停 / 继续 / 停止 / 跳转 / 查看进度 | 聊天输入框上方播放器条与全屏歌词页（`feature/music/presentation/MusicChatPlayer.kt`、`MusicLyricsDialog.kt`） | 有 | `music`（`feature/music/domain/MusicTool.kt`，注册于 `di/AgentModule.kt` 的 `register("music", musicTool)`） | 2026-12-24 新增；AI 播放时播放器条自动出现，不设单独入口；只做进程内播放 |
+| 歌词与歌词弹幕 | 全屏歌词页「歌词 / 弹幕」切换（`MusicLyricsDialog.kt`、`MusicDanmaku.kt`） | 有（歌词随歌曲传入） | `music` 的 `lyrics` / `lyrics_url` 参数 | 歌词由 AI 传入，不自动联网匹配歌词库 |
 
 ## 13. 缺口汇总
 

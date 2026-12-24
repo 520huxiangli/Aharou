@@ -11,7 +11,7 @@ import com.aharou.core.config.fields.ClosureField
 import com.aharou.feature.agent.domain.permission.PermissionDecision
 import com.aharou.feature.agent.domain.permission.PermissionRule
 import com.aharou.feature.agent.domain.permission.PermissionRulesRepository
-import com.aharou.feature.agent.domain.permission.PermissionScope
+import kotlinx.coroutines.flow.first
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.runBlocking
@@ -19,8 +19,7 @@ import kotlinx.coroutines.runBlocking
 /**
  * 工具授权规则 → config 通道。
  *
- * 只暴露**全局长期规则**（App 私有目录里的 `permissions.json`）：会话级与 24 小时的临时授权是运行期
- * 状态，改了会和正在跑的会话打架；项目级规则跟着仓库走，用 git 管更自然。
+ * 项目规则必须绑定调用会话的工作区，不能在用户确认后再查前台工作区。
  *
  * 条目 id 用 `r0` / `r1`… 而不是紧凑格式 `Bash(git pull)`：pattern 里常有 `.`（`git config user.name`），
  * 直接当路径段会把 config 路径切碎。
@@ -30,25 +29,51 @@ class ConfigPermissionFields @Inject constructor(
     private val rules: PermissionRulesRepository,
 ) {
 
-    fun registerInto(registry: ConfigRegistry) {
-        registry.register(RulesCollection())
+    companion object {
+        const val PROJECT_RULES = "permission.project_rules"
     }
 
-    private inner class RulesCollection : ConfigCollection {
-        override val basePath = "permission.rules"
-        override val displayName = "工具授权规则（全局）"
+    fun registerInto(registry: ConfigRegistry) {
+        registry.register(RulesCollection(null))
+        registry.register(RulesCollection(""))
+    }
+
+    internal fun forProject(projectRoot: String?): ConfigCollection? =
+        projectRoot?.takeIf { it.isNotBlank() }?.let { RulesCollection(it) }
+
+    // 注册表只保留无上下文的项目集合占位；字段与写操作由 ConfigTool 按调用者绑定。
+    private inner class RulesCollection(private val projectRoot: String?) : ConfigCollection {
+        override val basePath = if (projectRoot == null) "permission.rules" else PROJECT_RULES
+        override val displayName = if (projectRoot == null) "工具授权规则（全局）" else "工具授权规则（当前项目）"
         override val description =
-            "长期有效的全局授权规则；会话内与 24 小时临时授权不在此列。子字段：tool / pattern / decision / expires_at。" +
+            "$displayName；子字段：tool / pattern / decision / expires_at。整工具禁用用 pattern=*、decision=DENY。" +
                 "新增时传 {\"tool\":\"Bash\",\"pattern\":\"git pull\",\"decision\":\"ALLOW\"}；非 shell 工具 pattern 填 *。" +
                 "decision 填 GATE 即门阀：每次执行都要用户点确认，不可记忆（默认的编译门阀就是 Bash + gradlew + GATE）。"
-        override val addable = true
-        override val removable = true
+        override val addable = projectRoot != ""
+        override val removable = projectRoot != ""
 
-        override fun childIds(): List<String> = globalRules().indices.map { "r$it" }
+        private fun readRules(): List<PermissionRule> = when (projectRoot) {
+            null -> runBlocking { rules.getGlobalRulesOnce() }
+            "" -> emptyList()
+            else -> runBlocking { rules.projectRulesFlow(projectRoot).first() }
+        }
+
+        private fun edit(mutate: (MutableList<PermissionRule>) -> Unit) {
+            val saved = runBlocking {
+                when (projectRoot) {
+                    null -> rules.editGlobal(mutate)
+                    "" -> throw ConfigError.PermissionDenied("没有绑定项目")
+                    else -> rules.editProject(projectRoot, mutate)
+                }
+            }
+            if (!saved) throw ConfigError.IoError("$displayName 写入失败，请检查授权文件")
+        }
+
+        override fun childIds(): List<String> = readRules().indices.map { "r$it" }
 
         override fun fields(forId: String): List<ConfigField> {
             val index = indexOf(forId) ?: return emptyList()
-            val rule = globalRules().getOrNull(index) ?: return emptyList()
+            val rule = readRules().getOrNull(index) ?: return emptyList()
             val label = rule.toCompact()
             return listOf(
                 ClosureField(
@@ -76,17 +101,17 @@ class ConfigPermissionFields @Inject constructor(
                     displayName = "判定（$label）",
                     description = "ALLOW 直接放行；DENY 直接拒绝（DENY 跨作用域优先于 ALLOW）；GATE 门阀——每次都要用户确认，且不可记忆。",
                     valueSchema = ConfigSchema.Str(),
-                    revertable = true,
+                    revertable = projectRoot == null,
                     reader = { ConfigValue.Str(rule.decision.name) },
                     writer = { v ->
                         val name = (v as? ConfigValue.Str)?.value?.uppercase()
                             ?: throw ConfigError.TypeMismatch("string")
                         val decision = PermissionDecision.entries.firstOrNull { it.name == name }
                             ?: throw ConfigError.InvalidValue("decision 只能是 ALLOW / DENY / GATE")
-                        val current = globalRules().toMutableList()
-                        if (index !in current.indices) throw ConfigError.InvalidValue("规则已变化，请重新读取")
-                        current[index] = rule.copy(decision = decision)
-                        runBlocking { rules.setGlobalRules(current) }
+                        edit { current ->
+                            if (current.getOrNull(index) != rule) throw ConfigError.InvalidValue("规则已变化，请重新读取")
+                            current[index] = rule.copy(decision = decision)
+                        }
                     },
                 ),
                 ClosureField(
@@ -104,7 +129,7 @@ class ConfigPermissionFields @Inject constructor(
 
         override fun add(payload: ConfigValue): String {
             val obj = (payload as? ConfigValue.Obj)?.value
-                ?: throw ConfigError.InvalidValue("permission.rules 的新项需为 JSON 对象")
+                ?: throw ConfigError.InvalidValue("$basePath 的新项需为 JSON 对象")
             val tool = (obj["tool"] as? ConfigValue.Str)?.value?.trim()?.takeIf { it.isNotBlank() }
                 ?: throw ConfigError.InvalidValue("缺少 tool（如 Bash）")
             val pattern = (obj["pattern"] as? ConfigValue.Str)?.value?.trim()
@@ -115,22 +140,23 @@ class ConfigPermissionFields @Inject constructor(
                     ?: throw ConfigError.InvalidValue("decision 只能是 ALLOW / DENY / GATE")
             } ?: PermissionDecision.ALLOW
             val rule = PermissionRule(tool, pattern, decision)
-            runBlocking { rules.add(PermissionScope.GLOBAL, rule, "") }
-            val index = globalRules().indexOfFirst { it.toolName == tool && it.pattern == pattern }
+            edit { if (rule !in it) it.add(rule) }
+            val index = readRules().indexOf(rule)
             if (index < 0) throw ConfigError.InvalidValue("规则写入后未找到，请重新读取")
             return "r$index"
         }
 
         override fun remove(id: String) {
             val index = indexOf(id) ?: throw ConfigError.InvalidValue("无效 id：$id")
-            val rule = globalRules().getOrNull(index)
+            val rule = readRules().getOrNull(index)
                 ?: throw ConfigError.InvalidValue("规则不存在：$id")
-            runBlocking { rules.removeGlobalRule(rule) }
+            edit { current ->
+                if (current.getOrNull(index) != rule) throw ConfigError.InvalidValue("规则已变化，请重新读取")
+                current.removeAt(index)
+            }
         }
     }
 
     private fun indexOf(forId: String): Int? =
         forId.removePrefix("r").toIntOrNull()?.takeIf { forId.startsWith("r") }
-
-    private fun globalRules(): List<PermissionRule> = runBlocking { rules.getGlobalRulesOnce() }
 }

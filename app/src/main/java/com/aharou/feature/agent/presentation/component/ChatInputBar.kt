@@ -197,6 +197,7 @@ internal fun ChatInputBar(
     tokenProgress: Float = 0f,
     tokenEstimated: Boolean = false,
     dashboardState: ProviderDashboardState = ProviderDashboardState.Idle,
+    pluginContext: (() -> com.aharou.feature.settings.domain.model.DashboardContext)? = null,
     onRefreshDashboard: () -> Unit = {},
     onRefreshDashboardByButton: (String, String?) -> Unit = { _, _ -> },
     onDashboardExpandedChange: (Boolean) -> Unit = {},
@@ -213,6 +214,7 @@ internal fun ChatInputBar(
     onModelSheetDismiss: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val pluginPanels = rememberPluginPanels(sessionId, isBusy, pluginContext)
     val voiceInput = rememberVoiceInputHost(value, onValueChange)
     val hasContent = value.isNotBlank() || pendingAttachments.isNotEmpty()
     val canSend = hasContent
@@ -378,17 +380,15 @@ internal fun ChatInputBar(
 
             if (todoItems.isNotEmpty()) {
                 TodoDashboardBar(
-                    items = todoItems,
-                    sessionId = sessionId,
-                    forceCollapse = forceCollapseDashboard,
-                    onExpandedChange = onTodoExpandedChange
+                    items = todoItems, sessionId = sessionId,
+                    forceCollapse = forceCollapseDashboard, onExpandedChange = onTodoExpandedChange
                 )
             }
 
+            PluginDashboardBars(pluginPanels, pluginContext, dashboardBodyMaxHeight, forceCollapseDashboard, onOpenDashboardUrl)
             if (activeProvider != null && activeProvider.dashboardScriptPath.isNotBlank()) {
                 ProviderDashboardBar(
-                    provider = activeProvider,
-                    state = dashboardState,
+                    provider = activeProvider, state = dashboardState,
                     onRefresh = onRefreshDashboard,
                     onRefreshByButton = onRefreshDashboardByButton,
                     onExpandedChange = onDashboardExpandedChange,
@@ -644,11 +644,10 @@ internal fun ChatInputBar(
                             }
                         }
                     )
-                    UploadIconButton(
-                        enabled = !isBusy, icon = FeatherIcons.Plus,
-                        contentDescription = stringResource(R.string.chat_add_attachment),
-                        onClick = { showAttachmentSheet = true }
-                    )
+                    PluginToolbarButtons(pluginPanels, pluginContext, !isBusy, onOpenDashboardUrl)
+                    UploadIconButton(!isBusy, FeatherIcons.Plus, stringResource(R.string.chat_add_attachment)) {
+                        showAttachmentSheet = true
+                    }
                     SendButton(canSend = canSend, hasContent = hasContent, isBusy = isBusy, canForceStop = canForceStop, tokenProgress = tokenProgress, tokenEstimated = tokenEstimated, onSend = { onSend(inputFieldValue.text) }, onStop = onStop, onForceStop = onForceStop)
                 }
             }

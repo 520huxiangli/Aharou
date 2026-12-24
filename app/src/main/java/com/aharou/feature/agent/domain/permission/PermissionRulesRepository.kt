@@ -2,6 +2,7 @@ package com.aharou.feature.agent.domain.permission
 
 import android.content.Context
 import com.aharou.core.util.FileLogger
+import com.aharou.core.util.readConfigOrNull
 import com.aharou.core.util.writeTextSafely
 import com.aharou.core.watch.FileChangeBatch
 import com.aharou.core.watch.FileChangeHub
@@ -28,6 +29,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonObject
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
@@ -160,24 +163,30 @@ class PermissionRulesRepository @Inject constructor(
         }
     }
 
-    private suspend fun loadFromFile(file: File, previous: List<PermissionRule>? = null): List<PermissionRule> =
-        withContext(Dispatchers.IO) {
-            try {
-                if (!file.exists()) return@withContext DEFAULT_RULES
-                JSON.decodeFromString<PermissionFile>(file.readText()).toRuleList()
-                    // 过滤已过期规则（如 24 小时档）：过期即视为不存在，评估与 UI 都不再看到它。
-                    .filterNot { it.isExpired() }
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                FileLogger.w(TAG, "读取授权规则失败，沿用上次有效规则或默认规则：${failure.javaClass.simpleName}")
-                previous?.filterNot { it.isExpired() } ?: DEFAULT_RULES
-            }
+    private fun readRules(file: File): List<PermissionRule>? =
+        file.readConfigOrNull(TAG, { DEFAULT_RULES }) { raw ->
+            val root = JSON.parseToJsonElement(raw).jsonObject
+            require(root.isEmpty() || "permissions" in root)
+            val section = root["permissions"]?.jsonObject
+            require(section.isNullOrEmpty() || section.keys.any { it == "allow" || it == "deny" || it == "gate" })
+            JSON.decodeFromJsonElement<PermissionFile>(root).toRuleList().filterNot { it.isExpired() }
         }
 
-    private fun writeToFile(file: File, rules: List<PermissionRule>) {
-        file.parentFile?.mkdirs()
-        file.writeTextSafely(JSON.encodeToString(PermissionFile.serializer(), rules.toPermissionFile()), TAG)
+    private suspend fun loadFromFile(file: File, previous: List<PermissionRule>? = null): List<PermissionRule> =
+        withContext(Dispatchers.IO) {
+            readRules(file) ?: previous?.filterNot { it.isExpired() } ?: DEFAULT_RULES
+        }
+
+    private fun save(
+        file: File,
+        state: MutableStateFlow<List<PermissionRule>?>,
+        rules: List<PermissionRule>
+    ): Boolean {
+        val content = rules.toPermissionFile()
+        if (!file.writeTextSafely(JSON.encodeToString(PermissionFile.serializer(), content), TAG)) return false
+        // config 通道以列表下标定位条目，内存顺序必须与下次从磁盘读取的分组顺序一致。
+        state.value = content.toRuleList()
+        return true
     }
 
     // ── 公共 API ────────────────────────────────────────────────
@@ -229,11 +238,11 @@ class PermissionRulesRepository @Inject constructor(
         rollback
     }
 
-    /** 全量替换全局规则（备份导入用），原子写文件并更新缓存。 */
+    /** 普通配置写入不得覆盖损坏文件；显式备份恢复走 [restoreGlobalForBackup]。 */
     suspend fun setGlobalRules(rules: List<PermissionRule>) {
-        mutex.withLock {
-            withContext(Dispatchers.IO) { writeToFile(globalFile, rules) }
-            globalState.value = rules
+        editGlobal {
+            it.clear()
+            it.addAll(rules)
         }
     }
 
@@ -277,24 +286,35 @@ class PermissionRulesRepository @Inject constructor(
         add(PermissionScope.PROJECT, rule, project.workspacePath)
 
     suspend fun add(scope: PermissionScope, rule: PermissionRule, workspacePath: String) {
-        when (scope) {
+        val saved = when (scope) {
             PermissionScope.GLOBAL -> editGlobal { if (rule !in it) it.add(rule) }
             PermissionScope.PROJECT -> editProject(workspacePath) { if (rule !in it) it.add(rule) }
         }
-        FileLogger.i(TAG, "记忆授权规则[$scope]: ${rule.toolName} ${rule.pattern}")
+        if (saved) FileLogger.i(TAG, "记忆授权规则[$scope]: ${rule.toolName} ${rule.pattern}")
     }
 
-    suspend fun removeGlobalRule(rule: PermissionRule) = editGlobal { it.remove(rule) }
+    suspend fun removeGlobalRule(rule: PermissionRule) {
+        editGlobal { it.remove(rule) }
+    }
 
     suspend fun removeProjectRule(projectName: String, rule: PermissionRule) {
         editProject(projectPathByName(projectName)) { it.remove(rule) }
     }
 
-    /** 把一条项目规则提升为全局：项目删、全局加。 */
     suspend fun promoteToGlobal(projectName: String, rule: PermissionRule) {
-        editProject(projectPathByName(projectName)) { it.remove(rule) }
-        editGlobal { if (rule !in it) it.add(rule) }
-        FileLogger.i(TAG, "提升为全局: ${rule.toolName} ${rule.pattern}")
+        val path = projectPathByName(projectName)
+        val projectFile = projectFileForPath(path)
+        mutex.withLock {
+            withContext(Dispatchers.IO) {
+                // 两端都能完整读取后再提升，先确保全局规则落盘，避免丢掉项目原有规则。
+                val project = readRules(projectFile)?.toMutableList() ?: return@withContext
+                if (!project.remove(rule)) return@withContext
+                val global = readRules(globalFile) ?: return@withContext
+                if (rule !in global && !save(globalFile, globalState, global + rule)) return@withContext
+                if (!save(projectFile, getProjectState(path), project)) return@withContext
+                FileLogger.i(TAG, "提升为全局: ${rule.toolName} ${rule.pattern}")
+            }
+        }
     }
 
     /** 按工作区名解析路径；列表里找不到时退回当前工作区（UI 操作的对象通常就是它）。 */
@@ -304,24 +324,22 @@ class PermissionRulesRepository @Inject constructor(
 
     // ── 内部写入 ────────────────────────────────────────────────
 
-    private suspend fun editGlobal(mutate: (MutableList<PermissionRule>) -> Unit) {
-        ensureGlobalLoaded()
-        mutex.withLock {
-            val list = (globalState.value ?: emptyList()).toMutableList()
-            mutate(list)
-            withContext(Dispatchers.IO) { writeToFile(globalFile, list) }
-            globalState.value = list
-        }
-    }
+    internal suspend fun editGlobal(mutate: (MutableList<PermissionRule>) -> Unit): Boolean =
+        edit(globalFile, globalState, mutate)
 
-    private suspend fun editProject(workspacePath: String, mutate: (MutableList<PermissionRule>) -> Unit) {
-        ensureProjectLoaded(workspacePath)
-        mutex.withLock {
-            val state = getProjectState(workspacePath)
-            val list = (state.value ?: emptyList()).toMutableList()
-            mutate(list)
-            withContext(Dispatchers.IO) { writeToFile(projectFileForPath(workspacePath), list) }
-            state.value = list
+    internal suspend fun editProject(workspacePath: String, mutate: (MutableList<PermissionRule>) -> Unit): Boolean =
+        edit(projectFileForPath(workspacePath), getProjectState(workspacePath), mutate)
+
+    private suspend fun edit(
+        file: File,
+        state: MutableStateFlow<List<PermissionRule>?>,
+        mutate: (MutableList<PermissionRule>) -> Unit
+    ): Boolean = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            // 评估用的缓存可能是上次成功值或默认规则，不能作为写回依据。
+            val rules = readRules(file)?.toMutableList() ?: return@withContext false
+            mutate(rules)
+            save(file, state, rules)
         }
     }
 }

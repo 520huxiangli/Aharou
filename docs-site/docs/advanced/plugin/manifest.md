@@ -91,6 +91,7 @@
 | `providers` | 数组 | OpenAI 兼容提供商 |
 | `workspaceTools` | 数组 | 右侧项目工具抽屉中的页面 |
 | `uiEntries` | 数组 | 挂载到宿主槽位的页面入口 |
+| `dashboards` | 数组 | 聊天输入框上方的交互卡片，需要运行时 |
 | `shizuku` | 对象 | 声明使用 Shizuku |
 | `overlay` | 对象 | 声明系统浮层 |
 | `backup` | 对象 | 声明接收备份与还原事件 |
@@ -240,6 +241,20 @@
 | `category` | 否 | 分类名，默认 `通用` |
 | `pageFile` | 是 | 包内 `.html`/`.htm` 页面，最大 512 KiB |
 
+### dashboards
+
+在 `contributes` 中声明面板，最多两张。每张提供 `id`、`title` 和 `handler`。例如：
+
+```json
+{
+  "dashboards": [
+    { "id": "usage", "title": "本会话用量", "handler": "showUsage", "refreshOn": ["session", "done", "manual", "button"] }
+  ]
+}
+```
+
+宿主通过 `dashboard.invoke` 请求卡片。默认在进入会话、任务完成、手动刷新和点击按钮时调用；另外可订阅 `llm`，在模型调用记录更新时刷新。按钮和表单回到同一面板的处理函数，不会把输入框的草稿作为表单提交。
+
 ### uiEntries
 
 ```json
@@ -287,6 +302,7 @@
 | `settings.help` | 设置页「帮助与关于」分组末尾 |
 | `drawer.footer` | 侧栏底部，宿主当前不展示该槽位 |
 | `chat.header.menu` | 聊天顶栏「更多」菜单底部 |
+| `chat.input.toolbar` | 聊天输入框工具栏，只接受 `handler` 动作 |
 | `chat.welcome` | 聊天空态建议区，最多展示 3 条 |
 | `chat.session.menu` | 会话长按菜单，删除项之前 |
 | `files.tree.menu` | 文件树文件/目录长按菜单，插件项在删除之前 |

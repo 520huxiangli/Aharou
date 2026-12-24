@@ -69,7 +69,7 @@ import com.aharou.feature.plugin.data.market.OperitMarketListing
 import com.aharou.feature.plugin.domain.InstalledPlugin
 import com.aharou.feature.plugin.domain.PluginMcpServer
 import com.aharou.feature.plugin.domain.PluginPage
-import com.aharou.feature.plugin.domain.PluginStatus
+import com.aharou.feature.plugin.domain.PluginInstallOrigin
 import com.aharou.feature.settings.presentation.component.LazyGroupItem
 import com.aharou.feature.settings.presentation.component.McpPill
 import com.aharou.feature.settings.presentation.component.ModelSearchField
@@ -120,6 +120,7 @@ internal fun mcpDescription(server: PluginMcpServer): String {
 @Composable
 internal fun PluginsSection(
     plugins: List<InstalledPlugin>,
+    toggleTargets: Map<String, Boolean>,
     loaded: Boolean,
     devMode: Boolean,
     devProjects: List<PluginDevProject>,
@@ -167,6 +168,7 @@ internal fun PluginsSection(
                 when {
                     page == 0 -> InstalledPluginsPage(
                         plugins = plugins,
+                        toggleTargets = toggleTargets,
                         languageTag = languageTag,
                         searchQuery = searchQuery,
                         onSearchQueryChange = { searchQuery = it },
@@ -183,6 +185,7 @@ internal fun PluginsSection(
                     pageCount == 3 && page == 1 -> DevPluginsPage(
                         projects = devProjects,
                         plugins = plugins,
+                        toggleTargets = toggleTargets,
                         devRootPath = devRootPath,
                         listState = devListState,
                         refreshing = devRefreshing,
@@ -221,6 +224,7 @@ internal fun PluginsSection(
 @Composable
 private fun InstalledPluginsPage(
     plugins: List<InstalledPlugin>,
+    toggleTargets: Map<String, Boolean>,
     languageTag: String,
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
@@ -312,7 +316,8 @@ private fun InstalledPluginsPage(
                         PluginRow(
                             plugin = plugin,
                             languageTag = languageTag,
-                            update = updates[plugin.id],
+                            update = updates[plugin.id]?.takeUnless { plugin.record.origin == PluginInstallOrigin.KIND_DEV },
+                            toggleTarget = toggleTargets[plugin.id],
                             onToggleEnabled = { onToggleEnabled(plugin, it) },
                             onClick = { onOpenDetail(plugin) }
                         )
@@ -359,12 +364,12 @@ private fun PluginRow(
     plugin: InstalledPlugin,
     languageTag: String,
     update: PluginStoreItem?,
+    toggleTarget: Boolean?,
     onToggleEnabled: (Boolean) -> Unit,
     onClick: () -> Unit
 ) {
     val version = plugin.manifest?.version?.toString() ?: plugin.record.version
     val publisher = plugin.manifest?.publisher
-    val switchEnabled = plugin.status == PluginStatus.OK
 
     Row(
         modifier = Modifier
@@ -438,6 +443,13 @@ private fun PluginRow(
                         backgroundColor = MaterialTheme.colorScheme.tertiaryContainer
                     )
                 }
+                if (plugin.record.origin == PluginInstallOrigin.KIND_DEV) {
+                    McpPill(
+                        text = stringResource(R.string.plugins_tab_dev),
+                        textColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        backgroundColor = MaterialTheme.colorScheme.primaryContainer
+                    )
+                }
                 if (update != null) {
                     McpPill(
                         text = stringResource(R.string.plugins_update_available),
@@ -450,11 +462,7 @@ private fun PluginRow(
 
         Spacer(modifier = Modifier.width(Spacing.sm))
 
-        AppSwitch(
-            checked = plugin.record.enabled && switchEnabled,
-            onCheckedChange = onToggleEnabled,
-            enabled = switchEnabled
-        )
+        PluginToggleSwitch(plugin, toggleTarget, onCheckedChange = onToggleEnabled)
 
         Spacer(modifier = Modifier.width(Spacing.xs))
 
@@ -475,6 +483,7 @@ private fun PluginRow(
 @Composable
 internal fun PluginDetailSection(
     plugin: InstalledPlugin,
+    toggleTarget: Boolean?,
     onToggleEnabled: (Boolean) -> Unit,
     bridgeFactory: ((page: PluginPage, post: (String) -> Unit, onClosePage: () -> Unit) -> PluginWebBridge)? = null,
     onClosePage: () -> Unit = {},
@@ -567,6 +576,7 @@ internal fun PluginDetailSection(
             // Tab 0: AiCode 固定配置与管理页面
             PluginNativeConfigContent(
                 plugin = plugin,
+                toggleTarget = toggleTarget,
                 languageTag = languageTag,
                 onToggleEnabled = onToggleEnabled,
                 dependencyState = dependencyState,
@@ -598,6 +608,7 @@ internal fun PluginDetailSection(
 @Composable
 private fun PluginNativeConfigContent(
     plugin: InstalledPlugin,
+    toggleTarget: Boolean?,
     languageTag: String,
     onToggleEnabled: (Boolean) -> Unit,
     dependencyState: PluginDependencyUiState? = null,
@@ -660,11 +671,7 @@ private fun PluginNativeConfigContent(
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.weight(1f)
                 )
-                AppSwitch(
-                    checked = plugin.record.enabled && plugin.status == PluginStatus.OK,
-                    onCheckedChange = onToggleEnabled,
-                    enabled = plugin.status == PluginStatus.OK
-                )
+                PluginToggleSwitch(plugin, toggleTarget, onCheckedChange = onToggleEnabled)
             }
         }
 

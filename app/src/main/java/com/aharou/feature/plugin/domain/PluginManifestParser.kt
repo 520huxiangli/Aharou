@@ -139,7 +139,7 @@ object PluginManifestParser {
 
             val needsRuntime = contributes != null && (
                 contributes.tools.isNotEmpty() || contributes.hooks.isNotEmpty() ||
-                    contributes.chatTags.isNotEmpty() ||
+                    contributes.chatTags.isNotEmpty() || contributes.dashboards.isNotEmpty() ||
                     contributes.uiEntries.any { it.handler != null } || contributes.sessions.isNotEmpty()
                 )
             if (needsRuntime && runtime == null) missing("runtime")
@@ -160,6 +160,7 @@ object PluginManifestParser {
                     agents = contributes.agents,
                     workspaceTools = contributes.workspaceTools,
                     uiEntries = contributes.uiEntries,
+                    dashboards = contributes.dashboards,
                     runtime = runtime,
                     tools = contributes.tools,
                     hooks = contributes.hooks,
@@ -405,6 +406,7 @@ object PluginManifestParser {
             val agents: List<PluginContributionRef>,
             val workspaceTools: List<PluginWorkspaceToolRef>,
             val uiEntries: List<PluginUiEntryRef>,
+            val dashboards: List<PluginDashboardRef>,
             val tools: List<PluginToolRef>,
             val hooks: List<PluginHookRef>,
             val chatTags: List<PluginChatTagRef>,
@@ -432,7 +434,7 @@ object PluginManifestParser {
                 it != "skills" && it != "agents" && it != "workspaceTools" && it != "uiEntries" &&
                     it != "tools" && it != "hooks" && it != "mcp" && it != "providers" &&
                     it != "shizuku" && it != "overlay" && it != "backup" && it != "modelAccess" &&
-                    it != "configPage" && it != "sessions"
+                    it != "dashboards" && it != "configPage" && it != "sessions"
             }.forEach {
                 sawUnknownContribution = true
                 FileLogger.w(TAG, "忽略不支持的贡献类型: $it")
@@ -448,6 +450,9 @@ object PluginManifestParser {
             val skills = readContributionList(contributes["skills"], "contributes.skills") ?: run { ok = false; emptyList() }
             val agents = readContributionList(contributes["agents"], "contributes.agents") ?: run { ok = false; emptyList() }
             val workspaceTools = readWorkspaceTools(contributes["workspaceTools"], "contributes.workspaceTools") ?: run { ok = false; emptyList() }
+            val dashboards = readPluginDashboards(contributes["dashboards"], ::err) { value, path ->
+                parseLocalized(value, path, MAX_NAME)
+            }
             val uiEntries = readUiEntries(contributes["uiEntries"], "contributes.uiEntries")
                 ?: run { ok = false; emptyList() }
             val tools = readTools(contributes["tools"], "contributes.tools") ?: run { ok = false; emptyList() }
@@ -462,15 +467,9 @@ object PluginManifestParser {
             val providers = readProviders(contributes["providers"], "contributes.providers")
                 ?: run { ok = false; emptyList() }
             val shizuku = readShizuku(contributes["shizuku"], "contributes.shizuku")
-                ?: run {
-                    if (contributes["shizuku"] != null) ok = false
-                    null
-                }
+            if (shizuku == null && contributes["shizuku"] != null) ok = false
             val overlay = readOverlay(contributes["overlay"], "contributes.overlay")
-                ?: run {
-                    if (contributes["overlay"] != null) ok = false
-                    null
-                }
+            if (overlay == null && contributes["overlay"] != null) ok = false
             val backup = readBackup(contributes["backup"], "contributes.backup")
                 ?: run {
                     if (contributes["backup"] != null) ok = false
@@ -497,7 +496,7 @@ object PluginManifestParser {
             }
             val configPage = readConfigPage(contributes["configPage"], "contributes.configPage")
             if (ok && !sawUnknownContribution && skills.isEmpty() && agents.isEmpty() && workspaceTools.isEmpty() && uiEntries.isEmpty() &&
-                tools.isEmpty() && hooks.isEmpty() && chatTags.isEmpty() && mcp.isEmpty() && providers.isEmpty() &&
+                dashboards.isEmpty() && tools.isEmpty() && hooks.isEmpty() && chatTags.isEmpty() && mcp.isEmpty() && providers.isEmpty() &&
                 shizuku == null && overlay == null && backup == null && modelAccess == null &&
                 languages.isEmpty() && completions.isEmpty() && languageServers.isEmpty() && sessions.isEmpty() && configPage == null
             ) {
@@ -505,7 +504,7 @@ object PluginManifestParser {
                 ok = false
             }
             return if (ok) Contributes(
-                skills, agents, workspaceTools, uiEntries, tools, hooks, chatTags, mcp, providers,
+                skills, agents, workspaceTools, uiEntries, dashboards, tools, hooks, chatTags, mcp, providers,
                 shizuku, overlay, backup, modelAccess, languages, completions, languageServers, sessions, configPage
             ) else null
         }

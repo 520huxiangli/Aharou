@@ -5,16 +5,17 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.aharou.core.datastore.preferencesCorruptionHandler
+import com.aharou.core.util.FileLogger
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.net.URI
 import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 private val Context.pluginIndexDataStore by preferencesDataStore(
     name = "plugin_index_sources",
@@ -72,6 +73,8 @@ private data class StoredSource(
 @Serializable
 private data class StoredSources(val sources: List<StoredSource> = emptyList())
 
+private val storedSourceJson = Json(PluginIndexJson) { ignoreUnknownKeys = false }
+
 /**
  * 索引来源的持久化。官方来源永远由宿主常量提供且固定排在最前；
  * 自定义来源只有一个按行编辑的地址列表，列表顺序就是商店里各来源条目的叠加顺序。
@@ -109,24 +112,17 @@ class PluginIndexSourceRepository @Inject constructor(
 
     /** 用输入行整体替换自定义来源；空行、无效地址与重复地址会被忽略，其余保持输入顺序。 */
     suspend fun setCustomSources(lines: List<String>): Result<Unit> = runCatching {
-        val existing = sources.first().filterNot { it.official || it.builtin }.associateBy { it.indexUrl }
-        val next = linkedMapOf<String, PluginIndexSource>()
-        lines.forEach { raw ->
-            val url = runCatching { normalizeIndexUrl(raw) }.getOrNull() ?: return@forEach
-            if (url in next) return@forEach
-            next[url] = existing[url] ?: PluginIndexSource(
-                id = sourceId(url),
-                name = defaultName(url),
-                indexUrl = url,
-                official = false
-            )
-        }
-        updateStored { stored ->
-            val builtinEntries = stored.sources.filter {
+        val urls = lines.mapNotNull { runCatching { normalizeIndexUrl(it) }.getOrNull() }.distinct()
+        check(updateStored { stored ->
+            val (builtinEntries, custom) = stored.sources.partition {
                 it.id == PluginIndexDefaults.OFFICIAL_ID || it.id == PluginIndexDefaults.AICODE_ID
             }
-            stored.copy(sources = builtinEntries + next.values.map { it.toStored() })
-        }
+            val existing = custom.associateBy { it.indexUrl }
+            val next = urls.map { url ->
+                existing[url] ?: StoredSource(sourceId(url), defaultName(url), url)
+            }
+            stored.copy(sources = builtinEntries + next)
+        }) { "Invalid stored plugin sources" }
     }
 
     /** 记录最近一次成功拉取时间，仅用于离线展示。 */
@@ -159,13 +155,20 @@ class PluginIndexSourceRepository @Inject constructor(
         }
     }
 
-    private suspend fun updateStored(block: (StoredSources) -> StoredSources) {
+    private suspend fun updateStored(block: (StoredSources) -> StoredSources): Boolean {
+        var updated = false
         context.pluginIndexDataStore.edit { preferences ->
-            val current = preferences[KEY]?.let { raw ->
-                runCatching { PluginIndexJson.decodeFromString<StoredSources>(raw) }.getOrNull()
-            } ?: StoredSources()
+            val raw = preferences[KEY]
+            val current = if (raw == null) StoredSources() else runCatching {
+                storedSourceJson.decodeFromString<StoredSources>(raw)
+            }.getOrElse {
+                FileLogger.w("PluginIndexSources", "插件来源无法解析，保留原记录")
+                return@edit
+            }
             preferences[KEY] = PluginIndexJson.encodeToString(block(current))
+            updated = true
         }
+        return updated
     }
 
     private fun StoredSource.toModel() = PluginIndexSource(
@@ -173,13 +176,6 @@ class PluginIndexSourceRepository @Inject constructor(
         name = name,
         indexUrl = indexUrl,
         official = false,
-        lastFetchedAt = lastFetchedAt
-    )
-
-    private fun PluginIndexSource.toStored() = StoredSource(
-        id = id,
-        name = name,
-        indexUrl = indexUrl,
         lastFetchedAt = lastFetchedAt
     )
 

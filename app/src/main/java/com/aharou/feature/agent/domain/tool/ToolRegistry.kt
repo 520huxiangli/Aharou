@@ -2,6 +2,8 @@ package com.aharou.feature.agent.domain.tool
 
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.model.AgentContext
+import com.aharou.feature.agent.domain.permission.DisabledBuiltinTools
+import com.aharou.feature.agent.domain.permission.PermissionRulesRepository
 import java.util.Collections
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -9,6 +11,7 @@ import javax.inject.Singleton
 @Singleton
 class ToolRegistry @Inject constructor(
     private val guard: ToolCallGuard? = null,
+    private val permissionRules: PermissionRulesRepository? = null,
 ) {
     private companion object {
         const val TAG = "ToolRegistry"
@@ -156,6 +159,13 @@ class ToolRegistry @Inject constructor(
     fun isActivated(name: String, workspacePath: String? = null, sessionId: String? = null): Boolean =
         activationOrder(name, workspacePath, sessionId) != Long.MAX_VALUE
 
+    internal suspend fun disabledBuiltins(workspacePath: String?): Set<String> {
+        val repository = permissionRules ?: return emptySet()
+        val rules = if (workspacePath.isNullOrBlank()) repository.loadEffectiveForCurrentProject()
+            else repository.loadEffectiveFor(workspacePath)
+        return DisabledBuiltinTools.names(rules)
+    }
+
     // 从本次允许的工具中取快照，不能在排序期间反复读会被并发修改的展开序号。
     internal suspend fun requestTools(tools: List<AgentTool>, context: AgentContext): List<AgentTool> {
         val names = synchronized(activations) {
@@ -163,7 +173,10 @@ class ToolRegistry @Inject constructor(
         }
         val (deferred, eager) = tools.partition { it.deferredLoading }
         val byName = deferred.associateBy { it.name }
-        return (eager.sortedBy { it.name } + names.mapNotNull(byName::get)).filter { it.availableForCatalog() }
+        val disabled = disabledBuiltins(context.projectRoot)
+        return (eager.sortedBy { it.name } + names.mapNotNull(byName::get)).filter {
+            it.name !in disabled && it.availableForCatalog()
+        }
     }
 
     fun hasTool(name: String): Boolean {

@@ -9,7 +9,9 @@ import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -31,10 +33,10 @@ import javax.inject.Inject
 @AndroidEntryPoint
 class TerminalKeepaliveService : Service() {
     private val binder = LocalBinder()
-    private var sessionCount = 0
-
-    /** 工作区路径 → 该工作区正在跑的会话数。用于在通知里区分是哪个工作区的任务。 */
-    private val workspaceSessions = mutableMapOf<String, Int>()
+    private var sessionPaths: List<String> = emptyList()
+    private val sessionCount: Int get() = sessionPaths.size
+    private var latestStartId = 0
+    private var restored = false
 
     /** 用户在设置页开启的常驻保活：为 true 时即便没有后台会话也保持前台通知。 */
     private var persistent = false
@@ -62,20 +64,13 @@ class TerminalKeepaliveService : Service() {
     override fun onCreate() {
         super.onCreate()
         serviceActive = true
+        instance = this
         FileLogger.i(TAG, "Service created")
-        // 进程被系统回收后 START_STICKY 重建：persistent 是内存态会丢失。
-        // 从持久化开关恢复常驻前台，否则服务空转后 stopSelf，保活形同虚设。
-        serviceScope.launch {
-            if (keepaliveSettings.isEnabled()) {
-                persistent = true
-                ensureForeground()
-                FileLogger.i(TAG, "Restored persistent keepalive after restart")
-            }
-        }
     }
 
     override fun onDestroy() {
         serviceActive = false
+        if (instance === this) instance = null
         foregroundStarted = false
         lastForegroundText = null
         serviceScope.cancel()
@@ -100,42 +95,71 @@ class TerminalKeepaliveService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_START_SESSION -> {
-                sessionCount++
-                bumpWorkspace(intent.getStringExtra(EXTRA_WORKSPACE), +1)
-                ensureForeground()
-                FileLogger.i(TAG, "Session started, count=$sessionCount")
-            }
-            ACTION_STOP_SESSION -> {
-                sessionCount = (sessionCount - 1).coerceAtLeast(0)
-                bumpWorkspace(intent.getStringExtra(EXTRA_WORKSPACE), -1)
-                if (sessionCount == 0) releaseCpuWakeLock()
-                if (sessionCount == 0 && !persistent) {
-                    stopSelf(startId)
-                    FileLogger.i(TAG, "All sessions ended, stopping service")
-                } else {
-                    ensureForeground()
-                    FileLogger.i(TAG, "Session ended, count=$sessionCount, persistent=$persistent")
-                }
-            }
-            ACTION_ENABLE_PERSISTENT -> {
-                persistent = true
-                ensureForeground()
-                FileLogger.i(TAG, "Persistent keepalive enabled")
-            }
-            ACTION_DISABLE_PERSISTENT -> {
-                persistent = false
-                if (sessionCount == 0) {
-                    stopSelf(startId)
-                    FileLogger.i(TAG, "Persistent keepalive disabled, no sessions, stopping service")
-                } else {
-                    ensureForeground()
-                    FileLogger.i(TAG, "Persistent keepalive disabled, sessions still running count=$sessionCount")
-                }
-            }
+        latestStartId = startId
+        sessionPaths = sessions.snapshot()
+        val action = intent?.action
+        if (action == ACTION_ENABLE_PERSISTENT || action == ACTION_DISABLE_PERSISTENT) {
+            persistent = action == ACTION_ENABLE_PERSISTENT
+            restored = true
         }
+        if (action == ACTION_SYNC) {
+            // startService 进来的同步请求不是前台启动请求，后台受限时不能误杀仍在运行的保活。
+            syncState(startId)
+            return START_STICKY
+        }
+        // 系统重建时 intent 可能为空；先兑现前台启动请求，再异步读取常驻开关。
+        ensureForeground()
+        if (!foregroundStarted) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        if (!restored) restorePersistent(startId) else if (!persistent && sessionPaths.isEmpty()) stopSelf(startId)
         return START_STICKY
+    }
+
+    private fun restorePersistent(startId: Int) {
+        if (restored) {
+            syncState(startId)
+            return
+        }
+        serviceScope.launch {
+            val enabled = try {
+                keepaliveSettings.isEnabled()
+            } catch (e: java.io.IOException) {
+                FileLogger.w(TAG, "读取保活设置失败", e)
+                false
+            }
+            if (restored || startId != latestStartId) return@launch
+            restored = true
+            persistent = enabled
+            sessionPaths = sessions.snapshot()
+            if (startId == latestStartId) syncState(startId)
+        }
+    }
+
+    private fun syncState(startId: Int) {
+        if (!restored) {
+            restorePersistent(startId)
+            return
+        }
+        sessionPaths = sessions.snapshot()
+        if (!persistent && sessionPaths.isEmpty()) {
+            releaseCpuWakeLock()
+            if (foregroundStarted) {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                foregroundStarted = false
+                lastForegroundText = null
+            }
+            keepaliveStatus.markStopped()
+            stopSelf(startId)
+        } else {
+            ensureForeground()
+        }
+    }
+
+    /** 同进程内取消登记时立即对齐，不依赖 startService 在后台被限制时还能送达。 */
+    private fun syncFromRegistry() {
+        if (!restored) restorePersistent(latestStartId) else syncState(latestStartId)
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -152,22 +176,7 @@ class TerminalKeepaliveService : Service() {
         stopSelf(startId)
     }
 
-    /**
-     * 进入前台并刷新通知；文案随「常驻保活 / 后台会话」组合变化。
-     *
-     * startForeground 在 Android 12+ 从后台启动前台服务时可能抛
-     * ForegroundServiceStartNotAllowedException，此处捕获仅记录——常驻通知本次未能展示，
-     * 不应让进程崩溃（设置页的开关仍是开启态，下次前台时由 [com.aharou.MainActivity] 恢复）。
-     */
-    /** 维护「每个工作区在跑几个任务」；路径为空（旧调用方）就只算总数。 */
-    private fun bumpWorkspace(path: String?, delta: Int) {
-        val key = path?.takeIf { it.isNotBlank() } ?: return
-        val next = (workspaceSessions[key] ?: 0) + delta
-        if (next <= 0) workspaceSessions.remove(key) else workspaceSessions[key] = next
-    }
-
-    /** 通知副文案里的工作区部分：只取末级目录名，多个用「、」连接。 */
-    private fun workspaceLabel(): String = workspaceSessions.keys
+    private fun workspaceLabel(): String = sessionPaths
         .filter { it.isNotBlank() }
         .map { it.trimEnd('/').substringAfterLast('/').ifBlank { it } }
         .distinct()
@@ -231,7 +240,11 @@ class TerminalKeepaliveService : Service() {
         }
             .onFailure {
                 FileLogger.e(TAG, "startForeground failed", it)
-                keepaliveStatus.markFailure(it.message?.take(MAX_STATUS_ERROR_CHARS) ?: it.javaClass.simpleName)
+                if (!foregroundStarted) {
+                    keepaliveStatus.markFailure(it.message?.take(MAX_STATUS_ERROR_CHARS) ?: it.javaClass.simpleName)
+                } else {
+                    updateCpuWakeLock()
+                }
             }
     }
 
@@ -304,14 +317,17 @@ class TerminalKeepaliveService : Service() {
         private const val MAX_STATUS_ERROR_CHARS = 120
         const val ACTION_START_SESSION = "com.aharou.agent.action.START_SESSION"
 
-        /** 本次会话属于哪个工作区（绝对路径）；旧调用方不传时只算总数。 */
-        const val EXTRA_WORKSPACE = "com.aharou.agent.extra.WORKSPACE"
+        const val AGENT_SESSION_KEY = "agent"
+        private val sessions = KeepaliveSessions()
         const val ACTION_STOP_SESSION = "com.aharou.agent.action.STOP_SESSION"
         const val ACTION_ENABLE_PERSISTENT = "com.aharou.agent.action.ENABLE_PERSISTENT"
         const val ACTION_DISABLE_PERSISTENT = "com.aharou.agent.action.DISABLE_PERSISTENT"
+        private const val ACTION_SYNC = "com.aharou.agent.action.SYNC_SESSIONS"
 
         @Volatile
         private var serviceActive = false
+        @Volatile
+        private var instance: TerminalKeepaliveService? = null
 
         /** 判断异常是否属于 Android 8+/12+ 后台启动前台服务限制。 */
         private fun isBackgroundStartRestricted(t: Throwable): Boolean =
@@ -354,22 +370,31 @@ class TerminalKeepaliveService : Service() {
                 }
         }
 
-        /** 登记一个后台会话（不改变用户常驻开关）。由调用方按状态迁移保证不重复计数。 */
-        fun startSession(context: Context, workspacePath: String? = null): Boolean {
-            val intent = Intent(context, TerminalKeepaliveService::class.java).apply {
-                action = ACTION_START_SESSION
-                workspacePath?.let { putExtra(EXTRA_WORKSPACE, it) }
-            }
-            return startForegroundSafely(context, intent, "startSession")
+        /** 返回值表示登记成功，不代表系统已允许前台启动。 */
+        fun startSession(context: Context, key: String, workspacePath: String? = null): Boolean {
+            if (sessions.register(key, workspacePath) || !serviceActive) resumeSessions(context)
+            return true
         }
 
-        /** 结束一个后台会话。仅在服务活跃时发送停止动作，避免后台冷拉起。 */
-        fun stopSession(context: Context, workspacePath: String? = null) {
-            if (!serviceActive && !isRunning(context)) return
-            val intent = Intent(context, TerminalKeepaliveService::class.java).apply {
-                action = ACTION_STOP_SESSION
-                workspacePath?.let { putExtra(EXTRA_WORKSPACE, it) }
+        fun resumeSessions(context: Context) {
+            if (sessions.snapshot().isNotEmpty()) {
+                val intent = Intent(context, TerminalKeepaliveService::class.java).setAction(ACTION_START_SESSION)
+                startForegroundSafely(context, intent, "resumeSessions")
+                return
             }
+            if (!serviceActive && !isRunning(context)) return
+            val sync = Intent(context, TerminalKeepaliveService::class.java).setAction(ACTION_SYNC)
+            runCatching { context.startService(sync) }
+                .onFailure {
+                    FileLogger.w(TAG, "resumeSessions sync skipped: ${it.javaClass.simpleName}")
+                    Handler(Looper.getMainLooper()).post { instance?.syncFromRegistry() }
+                }
+        }
+
+        fun stopSession(context: Context, key: String) {
+            if (!sessions.remove(key)) return
+            if (!serviceActive) return
+            val intent = Intent(context, TerminalKeepaliveService::class.java).setAction(ACTION_STOP_SESSION)
             runCatching { context.startService(intent) }
                 .onFailure {
                     if (isBackgroundStartRestricted(it)) {
@@ -377,6 +402,8 @@ class TerminalKeepaliveService : Service() {
                     } else {
                         FileLogger.e(TAG, "stopSession startService failed", it)
                     }
+                    // 后台限制可能拦住 stop 请求；直接让活着的服务对齐当前登记，避免旧计数一直保活。
+                    Handler(Looper.getMainLooper()).post { instance?.syncFromRegistry() }
                 }
         }
 

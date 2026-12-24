@@ -1334,14 +1334,13 @@ fun SettingsScreen(
                     onSelectSource = { viewModel.selectLogSource(it) }
                 )
                 SettingsSection.Permissions -> PermissionsSection(
-                    projectName = currentProjectName,
-                    projectRules = projectRules,
-                    globalRules = globalRules,
+                    projectName = currentProjectName, projectPath = currentWorkspacePath,
+                    projectRules = projectRules, globalRules = globalRules,
+                    toolNames = viewModel::availableToolNames, onDisable = viewModel::setToolDisabled,
                     disableSafetyInterception = disableSafetyInterception,
-                    onToggleSafetyInterception = { viewModel.setDisableSafetyInterception(it) },
-                    onDeleteProject = { viewModel.deleteProjectRule(it) },
-                    onPromote = { viewModel.promoteRuleToGlobal(it) },
-                    onDeleteGlobal = { viewModel.deleteGlobalRule(it) }
+                    onToggleSafetyInterception = viewModel::setDisableSafetyInterception,
+                    onDeleteProject = viewModel::deleteProjectRule, onPromote = viewModel::promoteRuleToGlobal,
+                    onDeleteGlobal = viewModel::deleteGlobalRule
                 )
                 SettingsSection.AppPermissions -> {
                     val shizukuViewModel: ShizukuViewModel =

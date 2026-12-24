@@ -6,7 +6,15 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import com.aharou.feature.agent.data.local.entity.AgentMessageEntity
+import com.aharou.feature.agent.data.local.entity.AgentMessageUiRow
+import com.aharou.feature.agent.data.local.entity.ChatVariantMember
 import kotlinx.coroutines.flow.Flow
+
+private const val CHAT_COLUMNS = "SELECT id, sessionId, role, timestamp, toolName, isError, " +
+    "isContextSummary, isCompactionMarker, inputTokens, outputTokens, cachedInputTokens, " +
+    "error, variantGroupId, variantIndex, substr(content, 1, 200000) AS content, " +
+    "substr(toolArgs, 1, 200000) AS toolArgs, substr(reasoning, 1, 200000) AS reasoning, " +
+    "substr(attachmentsJson, 1, 200000) AS attachmentsJson FROM agent_messages "
 
 @Dao
 interface AgentMessageDao {
@@ -276,9 +284,52 @@ interface AgentMessageDao {
     )
     suspend fun searchInWorkspace(workspacePath: String, escapedQuery: String, limit: Int): List<ChatSearchMatch>
 
-    /** 指定会话中时间戳不早于 [timestamp] 的消息条数（含并列时间戳），供定位时确定所需分页上限。 */
-    @Query("SELECT COUNT(*) FROM agent_messages WHERE sessionId = :sessionId AND timestamp >= :timestamp")
-    suspend fun countMessagesFromTimestamp(sessionId: String, timestamp: Long): Int
+    @Query("SELECT error FROM agent_messages WHERE sessionId = :sessionId ORDER BY timestamp DESC, id DESC LIMIT 1")
+    fun observeLastError(sessionId: String): Flow<String?>
+
+    @Query("SELECT id, timestamp FROM agent_messages WHERE sessionId = :sessionId ORDER BY timestamp DESC, id DESC LIMIT 1")
+    suspend fun latestRowCursor(sessionId: String): ChatRowCursor?
+
+    @Query(
+        "SELECT id, timestamp, substr(content, 1, 200000) AS content, substr(attachmentsJson, 1, 200000) AS attachmentsJson " +
+            "FROM agent_messages WHERE sessionId = :sessionId AND role = 'USER' " +
+            "AND isCompactionMarker = 0 AND isContextSummary = 0 ORDER BY timestamp DESC, id DESC LIMIT 1"
+    )
+    suspend fun lastUserRequest(sessionId: String): ChatUserRequest?
+
+    @Query("SELECT id, variantIndex, timestamp FROM agent_messages WHERE sessionId = :sessionId AND variantGroupId = :groupId ORDER BY timestamp ASC, id ASC")
+    suspend fun variantRows(sessionId: String, groupId: String): List<ChatVariantRow>
+
+    @Query("SELECT id FROM agent_messages WHERE sessionId = :sessionId AND timestamp > :timestamp AND role != 'USER' ORDER BY timestamp ASC, id ASC")
+    suspend fun turnIdsAfter(sessionId: String, timestamp: Long): List<String>
+
+    @Query("SELECT id, variantIndex FROM agent_messages WHERE sessionId = :sessionId AND variantGroupId = :groupId")
+    suspend fun variantMembers(sessionId: String, groupId: String): List<ChatVariantMember>
+
+    @Query(CHAT_COLUMNS + "WHERE sessionId = :sessionId ORDER BY timestamp DESC, id DESC LIMIT :limit")
+    suspend fun chatTail(sessionId: String, limit: Int): List<AgentMessageUiRow>
+
+    @Query(
+        CHAT_COLUMNS + "WHERE sessionId = :sessionId AND timestamp <= :time AND (timestamp < :time OR id < :anchor) " +
+            "ORDER BY timestamp DESC, id DESC LIMIT :limit"
+    )
+    suspend fun chatBefore(sessionId: String, time: Long, anchor: String, limit: Int): List<AgentMessageUiRow>
+
+    @Query(
+        CHAT_COLUMNS + "WHERE sessionId = :sessionId AND timestamp >= :time " +
+            "AND (timestamp > :time OR id > :anchor OR (:inclusive AND id = :anchor)) " +
+            "ORDER BY timestamp ASC, id ASC LIMIT :limit"
+    )
+    suspend fun chatAfter(
+        sessionId: String, time: Long, anchor: String, inclusive: Boolean, limit: Int,
+    ): List<AgentMessageUiRow>
+
+    @Query(
+        "SELECT variantGroupId, variantIndex, MAX(timestamp) AS lastTime FROM agent_messages " +
+            "WHERE sessionId = :sessionId AND variantGroupId IN (:groups) GROUP BY variantGroupId, variantIndex " +
+            "ORDER BY variantIndex ASC"
+    )
+    suspend fun chatVariantVersions(sessionId: String, groups: List<String>): List<ChatVariantVersion>
 
     @Query(
         "SELECT id, sessionId, role, timestamp, toolCallId, toolName, isError, signature, " +
@@ -354,6 +405,11 @@ interface AgentMessageDao {
     )
     suspend fun sessionStorageUsage(limit: Int): List<SessionStorageUsage>
 }
+
+data class ChatVariantVersion(val variantGroupId: String, val variantIndex: Int, val lastTime: Long)
+data class ChatVariantRow(val id: String, val variantIndex: Int, val timestamp: Long)
+data class ChatRowCursor(val id: String, val timestamp: Long)
+data class ChatUserRequest(val id: String, val timestamp: Long, val content: String, val attachmentsJson: String?)
 
 /** 跨会话聊天记录搜索的命中投影（[AgentMessageDao.searchInWorkspace] 的投影）。 */
 data class ChatSearchMatch(

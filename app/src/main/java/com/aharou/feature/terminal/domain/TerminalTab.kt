@@ -86,15 +86,22 @@ class TerminalTab(
     @Volatile
     var finishedNotified: Boolean = false
 
-    private val keepaliveHeld = java.util.concurrent.atomic.AtomicBoolean(false)
+    // 本地和远程各自从 term-1 编号，不能用可重复的显示编号作为保活标识。
+    private val keepaliveKey = "terminal:$id:${java.util.UUID.randomUUID()}"
+    private var keepaliveHeld = false
 
-    // 在发布标签前登记，防止短命令先退出后登记；失败的登记不能扣掉别的标签的计数。
+    @Synchronized
     internal fun registerKeepalive(context: android.content.Context) {
-        if (isBackground) keepaliveHeld.set(TerminalKeepaliveService.startSession(context, workspacePath))
+        if (isBackground && !keepaliveHeld && runState is RunState.Running) {
+            keepaliveHeld = TerminalKeepaliveService.startSession(context, keepaliveKey, workspacePath)
+        }
     }
 
+    @Synchronized
     internal fun releaseKeepalive(context: android.content.Context) {
-        if (keepaliveHeld.getAndSet(false)) TerminalKeepaliveService.stopSession(context, workspacePath)
+        if (!keepaliveHeld) return
+        keepaliveHeld = false
+        TerminalKeepaliveService.stopSession(context, keepaliveKey)
     }
 }
 

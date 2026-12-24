@@ -260,8 +260,16 @@ data class ChatMessagesState(
     val loaded: Boolean,
     val hasMore: Boolean = false,
     val isLoadingMore: Boolean = false,
-    /** 这批消息对应的分页上限；每次补载完成都会变，哪怕补载的行全被过滤、可见消息数没变。 */
-    val limit: Int = 0
+    val limit: Int = 0,
+    val hasNewer: Boolean = false,
+    val windowAnchorId: String? = null,
+    /** 只在移动窗口时变化，流式追加和本页重读保留原值。 */
+    val windowId: Long = 0L,
+    /** 本窗口数据库原始行边界的游标；界面变体重排不能拿来当作翻页位置。 */
+    val olderRowTime: Long? = null,
+    val olderRowId: String? = null,
+    val newerRowTime: Long? = null,
+    val newerRowId: String? = null,
 )
 
 /**

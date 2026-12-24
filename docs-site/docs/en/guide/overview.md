@@ -13,6 +13,7 @@ Entries marked with a version (e.g. "since v1.11.0-dev") were introduced in that
 | Feature | Description |
 | --- | --- |
 | Chat & workspace | Title bar, sidebar, toolbar, message queue, folding long pastes, workspace switching |
+| Music player & lyric danmaku | Ask AI to play a song; a player appears in chat, tap it for full-screen lyrics and danmaku → [Docs](/en/guide/music) |
 | Modes (three modes) | Permission control and use cases for Build / Plan / Auto |
 | Checkpoints & undo | Automatic snapshot before AI edits, one-tap safe rollback |
 | Terminal | Multi-tab sessions, auxiliary key bar, color and font settings |

@@ -7,6 +7,7 @@ import com.aharou.feature.agent.domain.skill.Skill
 import com.aharou.feature.agent.domain.subagent.AgentDefinition
 import com.aharou.feature.plugin.data.ExtractedPackage
 import com.aharou.feature.plugin.data.PackageReadResult
+import com.aharou.feature.plugin.data.PluginDevIdentity
 import com.aharou.feature.plugin.data.PluginInstallTransaction
 import com.aharou.feature.plugin.data.PluginPackageReader
 import com.aharou.feature.plugin.data.PluginRecord
@@ -148,7 +149,10 @@ class PluginManager internal constructor(
     private class StagedPackage(
         val pkg: ExtractedPackage,
         val manifest: PluginManifest,
-        val content: PluginContent
+        val content: PluginContent,
+        val previous: PluginRecord?,
+        val devIdentity: PluginDevIdentity?,
+        val autoReload: Boolean
     )
 
     private class LoadedRegistry(
@@ -294,8 +298,8 @@ class PluginManager internal constructor(
         )
     }
 
-    private fun sameInstallation(current: PluginRecord, prepared: PluginRecord): Boolean =
-        if (prepared.installRevision != null) current.installRevision == prepared.installRevision
+    internal fun sameInstallation(current: PluginRecord, prepared: PluginRecord): Boolean =
+        current.id == prepared.id && if (prepared.installRevision != null) current.installRevision == prepared.installRevision
         else current.installRevision == null && current.installedAt == prepared.installedAt &&
             current.archiveSha256 == prepared.archiveSha256 && current.manifestSha256 == prepared.manifestSha256
 
@@ -341,26 +345,35 @@ class PluginManager internal constructor(
         return _plugins.value.flatMap { it.content.mcp }
     }
 
-    /** 读取并校验 [input] 中的插件包，通过后暂存等待 [install]。同一时刻只保留一个待确认的暂存包。 */
-    suspend fun preview(input: InputStream): PluginPreviewResult = withContext(Dispatchers.IO) {
-        try {
-            mutex.withLock {
-                ensureLoaded()
-                discardAll()
-            }
-        } catch (e: IOException) {
-            FileLogger.w(TAG, "清理插件暂存包失败", e)
-            return@withContext PluginPreviewResult.Failed(listOf(PluginError(PluginErrorCode.STORAGE_FAILED)))
-        }
+    /** 自动重载和交互式预览可以并行，暂存包只能由持有对应 token 的调用方释放。 */
+    suspend fun preview(input: InputStream): PluginPreviewResult = stage(input, null, false)
+
+    internal suspend fun previewDev(
+        input: InputStream,
+        identity: PluginDevIdentity,
+        autoReload: Boolean
+    ): PluginPreviewResult = stage(input, identity, autoReload)
+
+    private suspend fun stage(
+        input: InputStream,
+        devIdentity: PluginDevIdentity?,
+        autoReload: Boolean
+    ): PluginPreviewResult = withContext(Dispatchers.IO) {
+        ensureLoaded()
         val token = UUID.randomUUID().toString()
         val dir = File(stagingDir, token)
         when (val read = reader.read(input, dir)) {
             is PackageReadResult.Failed -> PluginPreviewResult.Failed(listOf(read.error))
-            is PackageReadResult.Ok -> previewExtracted(token, read.pkg)
+            is PackageReadResult.Ok -> previewExtracted(token, read.pkg, devIdentity, autoReload)
         }
     }
 
-    private fun previewExtracted(token: String, pkg: ExtractedPackage): PluginPreviewResult {
+    private suspend fun previewExtracted(
+        token: String,
+        pkg: ExtractedPackage,
+        devIdentity: PluginDevIdentity?,
+        autoReload: Boolean
+    ): PluginPreviewResult {
         val manifest = when (val parsed = PluginManifestParser.parse(pkg.manifestText, hostApi)) {
             is ManifestParseResult.Failure -> return rejected(pkg, parsed.errors)
             is ManifestParseResult.Success -> parsed.manifest
@@ -369,8 +382,18 @@ class PluginManager internal constructor(
             is ContentLoadResult.Failed -> return rejected(pkg, loadedContent.errors)
             is ContentLoadResult.Ok -> loadedContent.content
         }
-        staged[token] = StagedPackage(pkg, manifest, content)
-        val existing = _plugins.value.firstOrNull { it.id == manifest.id }?.record
+        val existing = mutex.withLock {
+            val record = _plugins.value.firstOrNull { it.id == manifest.id }?.record
+            val conflict = if (devIdentity != null) {
+                manifest.id != devIdentity.id || (record != null && !devIdentity.owns(record))
+            } else record?.origin == PluginInstallOrigin.KIND_DEV
+            if (conflict) return rejected(pkg, listOf(PluginError(PluginErrorCode.DUPLICATE_ID, manifest.id)))
+            if (autoReload && (record == null || hasInteractivePreview(manifest.id))) {
+                return rejected(pkg, listOf(PluginError(PluginErrorCode.PREVIEW_EXPIRED)))
+            }
+            staged[token] = StagedPackage(pkg, manifest, content, record, devIdentity, autoReload)
+            record
+        }
         return PluginPreviewResult.Ready(
             PluginPreview(
                 token = token,
@@ -401,12 +424,8 @@ class PluginManager internal constructor(
         }
     }
 
-    private fun discardAll() {
-        staged.entries.forEach { (token, pending) ->
-            deleteTree(pending.pkg.dir)
-            staged.remove(token)
-        }
-    }
+    private fun hasInteractivePreview(id: String): Boolean =
+        staged.values.any { !it.autoReload && it.manifest.id == id }
 
     /**
      * 安装暂存包。插件清单里的贡献随启用生效，安装不再逐项授权。
@@ -422,6 +441,18 @@ class PluginManager internal constructor(
                 val pending = staged[token]
                     ?: return@withLock PluginInstallResult.Failed(PluginError(PluginErrorCode.PREVIEW_EXPIRED))
                 val manifest = pending.manifest
+                val devIdentity = pending.devIdentity
+                val invalidOrigin = if (devIdentity == null) origin.kind == PluginInstallOrigin.KIND_DEV
+                    else origin != devIdentity.origin
+                if (invalidOrigin) {
+                    return@withLock PluginInstallResult.Failed(PluginError(PluginErrorCode.DUPLICATE_ID, manifest.id))
+                }
+                val current = _plugins.value.firstOrNull { it.id == manifest.id }?.record
+                val previous = pending.previous
+                val changed = if (previous == null) current != null else current == null || !sameInstallation(current, previous)
+                if (changed || (pending.autoReload && hasInteractivePreview(manifest.id))) {
+                    return@withLock PluginInstallResult.Failed(PluginError(PluginErrorCode.PREVIEW_EXPIRED))
+                }
                 try {
                     commitInstall(token, pending, origin)
                     PluginInstallResult.Installed(manifest.id)
@@ -519,15 +550,16 @@ class PluginManager internal constructor(
         }
     }
 
-    suspend fun setEnabled(id: String, enabled: Boolean): Boolean = updateRecord(id) { record, _ ->
-        record.copy(enabled = enabled)
-    }
+    suspend fun setEnabled(id: String, enabled: Boolean, expected: PluginRecord? = null): Boolean =
+        updateRecord(id, expected) { record, _ -> record.copy(enabled = enabled) }
 
     private suspend fun updateRecord(
         id: String,
+        expected: PluginRecord? = null,
         transform: (PluginRecord, InstalledPlugin) -> PluginRecord
     ): Boolean = mutateRecords { current ->
         val target = current.firstOrNull { it.id == id } ?: return@mutateRecords null
+        if (expected != null && !sameInstallation(target.record, expected)) return@mutateRecords null
         val updated = transform(target.record, target)
         if (updated == target.record) return@mutateRecords current
         current.map { if (it.id == id) it.copy(record = updated) else it }.also { next ->

@@ -7,6 +7,8 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import org.json.JSONArray
 import org.json.JSONObject
 import javax.inject.Inject
@@ -60,8 +62,9 @@ class EnvVarRepository @Inject constructor(
     fun asMap(): Map<String, String> =
         _entries.value.filter { it.enabled }.associate { it.name to it.value }
 
+    @Synchronized
     fun upsert(name: String, value: String, secret: Boolean) {
-        val list = _entries.value.toMutableList()
+        val list = loadForUpdate()?.toMutableList() ?: return
         val index = list.indexOfFirst { it.name == name }
         val entry = EnvVar(
             name = name,
@@ -72,23 +75,22 @@ class EnvVarRepository @Inject constructor(
             createdAt = if (index >= 0) list[index].createdAt else System.currentTimeMillis(),
         )
         if (index >= 0) list[index] = entry else list.add(entry)
-        _entries.value = list
         persist(list)
     }
 
     /** 启用/停用：停用后保留名称、值与敏感标记，只是不再注入容器。 */
+    @Synchronized
     fun setEnabled(name: String, enabled: Boolean) {
-        val list = _entries.value.toMutableList()
+        val list = loadForUpdate()?.toMutableList() ?: return
         val index = list.indexOfFirst { it.name == name }
         if (index < 0) return
         list[index] = list[index].copy(enabled = enabled)
-        _entries.value = list
         persist(list)
     }
 
+    @Synchronized
     fun remove(name: String) {
-        val list = _entries.value.filterNot { it.name == name }
-        _entries.value = list
+        val list = loadForUpdate()?.filterNot { it.name == name } ?: return
         persist(list)
     }
 
@@ -106,12 +108,35 @@ class EnvVarRepository @Inject constructor(
                 )
             }
             prefs.edit().putString(KEY_RECORDS, arr.toString()).apply()
-        }.onFailure { FileLogger.w(TAG, "persist failed: ${it.message}") }
+            _entries.value = list
+        }.onFailure { FileLogger.w(TAG, "persist failed: ${it.javaClass.simpleName}") }
+    }
+
+    @Serializable
+    private data class StoredEntry(
+        val n: String,
+        val v: String,
+        val s: Boolean = true,
+        val e: Boolean = true,
+        val t: Long = 0L,
+    )
+
+    private fun loadForUpdate(): List<EnvVar>? = runCatching {
+        val raw = prefs.getString(KEY_RECORDS, null) ?: return@runCatching emptyList<EnvVar>()
+        val names = mutableSetOf<String>()
+        Json.decodeFromString<List<StoredEntry>>(raw).map { entry ->
+            require(entry.n.isNotBlank() && names.add(entry.n))
+            val value = requireNotNull(KeystoreCipher.decryptStringOrNull(entry.v))
+            EnvVar(entry.n, value, entry.s, entry.e, entry.t)
+        }
+    }.getOrElse {
+        FileLogger.w(TAG, "环境变量记录不可用，保留原记录：${it.javaClass.simpleName}")
+        null
     }
 
     private fun loadAll(): List<EnvVar> {
-        val raw = prefs.getString(KEY_RECORDS, null) ?: return emptyList()
         return runCatching {
+            val raw = prefs.getString(KEY_RECORDS, null) ?: return emptyList()
             val arr = JSONArray(raw)
             (0 until arr.length()).mapNotNull { i ->
                 val obj = arr.optJSONObject(i) ?: return@mapNotNull null
@@ -126,6 +151,6 @@ class EnvVarRepository @Inject constructor(
                     createdAt = obj.optLong("t", 0L),
                 )
             }
-        }.onFailure { FileLogger.w(TAG, "load failed: ${it.message}") }.getOrDefault(emptyList())
+        }.onFailure { FileLogger.w(TAG, "load failed: ${it.javaClass.simpleName}") }.getOrDefault(emptyList())
     }
 }

@@ -8,8 +8,8 @@ import com.aharou.core.config.ConfigSchema
 import com.aharou.core.config.ConfigValue
 import com.aharou.core.config.fields.ClosureField
 import com.aharou.core.config.fields.ReadOnlyField
-import com.aharou.core.util.FileLogger
 import com.aharou.feature.plugin.domain.InstalledPlugin
+import com.aharou.feature.plugin.domain.PluginLifecycleCoordinator
 import com.aharou.feature.plugin.domain.PluginManager
 import com.aharou.feature.plugin.overlay.PluginOverlayManager
 import com.aharou.feature.plugin.runtime.PluginHookDispatcher
@@ -31,6 +31,7 @@ import kotlinx.coroutines.runBlocking
 @Singleton
 class ConfigPluginFields @Inject constructor(
     private val pluginManager: PluginManager,
+    private val lifecycleCoordinator: PluginLifecycleCoordinator,
     private val pluginHookDispatcher: PluginHookDispatcher,
     private val pluginProviderRegistrar: PluginProviderRegistrar,
     private val pluginTerminalRunner: PluginTerminalRunner,
@@ -53,19 +54,11 @@ class ConfigPluginFields @Inject constructor(
         installedPlugins().firstOrNull { it.id == id }
 
     private fun setEnabledSync(id: String, enabled: Boolean) = runBlocking {
-        if (!enabled) runCatching { pluginHookDispatcher.dispatchPluginDisabled(id) }
-        val ok = pluginManager.setEnabled(id, enabled)
-        if (!ok) throw ConfigError.InvalidValue("插件不存在或更新状态失败：$id")
-        if (enabled) {
-            runCatching { pluginProviderRegistrar.sync(id) }
-                .onFailure { FileLogger.w(TAG, "同步插件提供商失败: $id", it) }
-            runCatching { pluginHookDispatcher.dispatchPluginEnabled(id) }
-        } else {
-            runCatching { pluginProviderRegistrar.removeAll(id) }
-                .onFailure { FileLogger.w(TAG, "移除插件提供商失败: $id", it) }
-            pluginTerminalRunner.closePlugin(id)
-            tipManager.dismissPlugin(id)
-            overlayManager.closePlugin(id)
+        // 与界面走同一个协调器，才能共享进行中去重和安装身份复查。
+        when (lifecycleCoordinator.setEnabled(id, enabled)) {
+            true -> Unit
+            false -> throw ConfigError.InvalidValue("插件不存在或更新状态失败：$id")
+            null -> throw ConfigError.InvalidValue("插件正在启停中，请稍后重试：$id")
         }
     }
 

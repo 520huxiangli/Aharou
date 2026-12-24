@@ -1828,7 +1828,7 @@ class SettingsViewModel @Inject constructor(
     /** 删除容器 profile（内置 Alpine 也可删，删光后由空态恢复），连带清理本地 rootfs。 */
     fun deleteContainerProfile(profile: ContainerProfile) {
         viewModelScope.launch {
-            containerSettingsRepository.deleteCustomProfile(profile.id)
+            if (!containerSettingsRepository.deleteCustomProfile(profile.id)) return@launch
             cleanRootfsWithProgress(profile)
             if (_activeProfileId.value == profile.id) {
                 // 删除的是当前激活项：切到剩余第一个；列表空则回退内置 id（引擎 Alpine 兜底）
@@ -2170,13 +2170,13 @@ class SettingsViewModel @Inject constructor(
         _dashboardTestState.value = ProviderDashboardState.Idle
     }
 
-    fun deleteGlobalRule(rule: PermissionRule) {
-        viewModelScope.launch { permissionRulesRepository.removeGlobalRule(rule) }
-    }
+    suspend fun setToolDisabled(path: String?, name: String, disabled: Boolean): Boolean =
+        com.aharou.feature.agent.domain.permission.DisabledBuiltinTools.setDisabled(permissionRulesRepository, path, name, disabled)
 
+    fun deleteGlobalRule(rule: PermissionRule) { viewModelScope.launch { permissionRulesRepository.removeGlobalRule(rule) } }
     fun deleteProjectRule(rule: PermissionRule) {
-        val name = currentProjectName.value ?: return
-        viewModelScope.launch { permissionRulesRepository.removeProjectRule(name, rule) }
+        val path = currentWorkspacePath() ?: return
+        viewModelScope.launch { permissionRulesRepository.editProject(path) { it.remove(rule) } }
     }
 
     fun promoteRuleToGlobal(rule: PermissionRule) {
@@ -2184,9 +2184,7 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch { permissionRulesRepository.promoteToGlobal(name, rule) }
     }
 
-    fun setDisableSafetyInterception(disabled: Boolean) {
-        viewModelScope.launch { toolSafetySettingsRepository.setDisableSafetyInterception(disabled) }
-    }
+    fun setDisableSafetyInterception(disabled: Boolean) { viewModelScope.launch { toolSafetySettingsRepository.setDisableSafetyInterception(disabled) } }
 }
 
 /** 读取公告 md（zh 用中文版，其余英文版）；跟随系统语言时按系统语言判断。读取失败返回空串（空内容不弹窗）。 */

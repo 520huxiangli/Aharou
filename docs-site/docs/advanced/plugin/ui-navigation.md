@@ -7,7 +7,8 @@
 | 类型 | 清单位置 | 打开方式 | 适合 |
 | --- | --- | --- | --- |
 | 工作区工具 | `contributes.workspaceTools` | 右侧「项目工具」抽屉里添加后点开 | 构建、清理、部署、项目状态 |
-| 槽位入口 | `contributes.uiEntries` | 设置页分组、聊天顶栏、空态、会话菜单、文件树、编辑器选区、备份页 | 记忆管理、快捷动作、面板 |
+| 槽位入口 | `contributes.uiEntries` | 设置页分组、聊天顶栏、输入框工具栏、空态、会话菜单、文件树、编辑器选区、备份页 | 记忆管理、快捷动作、面板 |
+| 常驻卡片 | `contributes.dashboards` | 聊天输入框上方 | 会话统计、交互表单 |
 | 插件配置页 | `configPage` | 「设置 → 插件」插件的详情页里，与启停同层分段切换 | 填 Key、开关、选项 |
 
 安装后入口立即出现，副标题标明插件来源；停用或卸载后入口消失。
@@ -24,6 +25,7 @@
 | `settings.help` | 设置页「帮助与关于」分组末尾 | `page` / `screen` |
 | `drawer.footer` | 侧栏底部，宿主当前不展示该槽位 | `page` / `handler` / `screen` |
 | `chat.header.menu` | 聊天顶栏「更多」菜单底部 | `page` / `handler` / `screen` |
+| `chat.input.toolbar` | 聊天输入框工具栏，可返回交互卡片在底部展开 | 仅 `handler` |
 | `chat.welcome` | 聊天空态建议区（最多 3 条） | `page` / `handler` / `screen` |
 | `chat.session.menu` | 会话长按菜单，删除项之前 | `page` / `handler` / `screen` |
 | `files.tree.menu` | 文件/目录长按菜单 | 仅 `handler` |
