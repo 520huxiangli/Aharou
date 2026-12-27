@@ -23,6 +23,9 @@ import kotlinx.coroutines.flow.update
 
 private const val SIDE = 30
 
+/** 往上补历史时上限的递增步长，与旧版按比例递增的口径一致。 */
+private fun nextTailLimit(limit: Int): Int = limit + (limit / 2).coerceIn(SIDE, SIDE * 3)
+
 internal class ChatMessageWindow(
     private val session: StateFlow<String?>,
     private val store: MessagePersistenceUseCase,
@@ -34,6 +37,11 @@ internal class ChatMessageWindow(
         val version: Long = 0,
         val searchSelections: Map<String, Int>? = null,
         val includeAnchor: Boolean = false,
+        /** 锚定在最新消息时，从尾部往前读多少条（往上翻一页就递增）。 */
+        val tailLimit: Int = SIDE,
+        /** 锚定在搜索命中时，命中两侧各自往前、往后读多少条（只增不减，不切窗口）。 */
+        val anchorLeftLimit: Int = SIDE,
+        val anchorRightLimit: Int = SIDE,
     )
 
     private val request = MutableStateFlow(Request())
@@ -51,12 +59,17 @@ internal class ChatMessageWindow(
     fun page(state: ChatMessagesState, newer: Boolean) {
         val id = state.sessionId ?: return
         if (id != session.value || !state.loaded || (if (newer) !state.hasNewer else !state.hasMore)) return
-        val time = if (newer) state.newerRowTime else state.olderRowTime
-        val rowId = if (newer) state.newerRowId else state.olderRowId
-        if (time == null || rowId == null) return
         request.update { old ->
-            if (old.version != state.windowId) old
-            else Request(id, ChatCursor(time, rowId), old.version + 1)
+            if (old.version != state.windowId) return@update old
+            if (old.anchor == null) {
+                // 尾部窗口只往历史方向增长：锚定在最新消息，滚回底部直接滑回，不切中段窗口。
+                if (newer) old else old.copy(version = old.version + 1, tailLimit = nextTailLimit(old.tailLimit))
+            } else if (newer) {
+                // 锚定在搜索命中的窗口只扩大两侧上限，锚点不动，浏览中不会来回切窗口。
+                old.copy(version = old.version + 1, anchorRightLimit = nextTailLimit(old.anchorRightLimit))
+            } else {
+                old.copy(version = old.version + 1, anchorLeftLimit = nextTailLimit(old.anchorLeftLimit))
+            }
         }
     }
 
@@ -77,13 +90,13 @@ internal class ChatMessageWindow(
         val display = selected.toMutableMap()
         val anchor = target.anchor
         // 空助手行和未选中的版本可能占满整页。推进原始游标，不把这些行留在界面窗口里。
-        suspend fun side(newer: Boolean): List<AgentMessageEntity> {
+        suspend fun side(newer: Boolean, size: Int = SIDE): List<AgentMessageEntity> {
             var cursor = anchor
             var inclusive = newer && target.includeAnchor
             val visible = mutableListOf<AgentMessageEntity>()
-            while (visible.size <= SIDE) {
+            while (visible.size <= size) {
                 currentCoroutineContext().ensureActive()
-                val rows = store.chatRows(id, cursor, newer, inclusive, SIDE + 1)
+                val rows = store.chatRows(id, cursor, newer, inclusive, size + 1)
                 if (rows.isEmpty()) break
                 val groups = rows.mapNotNull { it.variantGroupId }.distinct().filterNot(versions::containsKey)
                 if (groups.isNotEmpty()) versions.putAll(store.chatVersions(id, groups))
@@ -103,25 +116,28 @@ internal class ChatMessageWindow(
                     if (row.role == MessageRole.ASSISTANT.name && !row.content.hasVisibleContent() &&
                         row.reasoning.isNullOrEmpty() && row.attachmentsJson.isNullOrBlank()) continue
                     visible.add(row)
-                    if (visible.size > SIDE) break
+                    if (visible.size > size) break
                 }
-                if (rows.size <= SIDE) break
+                if (rows.size <= size) break
                 cursor = rows.last().let { ChatCursor(it.timestamp, it.id) }
                 inclusive = false
             }
             return visible
         }
-        val right = if (anchor == null) emptyList() else side(true)
-        val left = side(false)
-        val leftShown = left.take(SIDE)
-        val rightShown = right.take(SIDE)
+        val tailLimit = target.tailLimit.coerceAtLeast(SIDE)
+        val leftLimit = if (anchor == null) tailLimit else target.anchorLeftLimit.coerceAtLeast(SIDE)
+        val rightLimit = target.anchorRightLimit.coerceAtLeast(SIDE)
+        val right = if (anchor == null) emptyList() else side(true, rightLimit)
+        val left = side(false, leftLimit)
+        val leftShown = left.take(leftLimit)
+        val rightShown = right.take(rightLimit)
         val rows = leftShown.asReversed() + rightShown
         val olderRow = leftShown.lastOrNull()
         val newerRow = rightShown.lastOrNull() ?: leftShown.firstOrNull()
         val messages = applyVariantSelection(store.restoreAll(rows), display, versions)
         return ChatMessagesState(
-            sessionId = id, messages = messages, loaded = true, hasMore = left.size > SIDE,
-            hasNewer = right.size > SIDE, limit = if (anchor == null) SIDE else SIDE * 2,
+            sessionId = id, messages = messages, loaded = true, hasMore = left.size > leftLimit,
+            hasNewer = right.size > rightLimit, limit = if (anchor == null) tailLimit else leftLimit + rightLimit,
             windowAnchorId = anchor?.id, windowId = target.version,
             olderRowTime = olderRow?.timestamp, olderRowId = olderRow?.id,
             newerRowTime = newerRow?.timestamp, newerRowId = newerRow?.id,

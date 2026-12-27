@@ -633,8 +633,7 @@ fun AIChatPanel(
     // 视口，靠锚点没变就能认出来，据此不和「用户上滑看历史」混为一谈。
     var scrollGestureStart by remember { mutableStateOf<ScrollGestureStart?>(null) }
     val deadbandPx = with(LocalDensity.current) { AUTO_SCROLL_DEADBAND_DP.roundToPx() }
-    var pagingDirection by remember(currentSessionId) { mutableStateOf<Boolean?>(null) }
-    val userScrollConnection = remember(listState, currentSessionId) {
+    val userScrollConnection = remember(listState) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (source == NestedScrollSource.UserInput && available.y != 0f) {
@@ -645,7 +644,6 @@ fun AIChatPanel(
                             following = followBottom,
                         )
                     }
-                    pagingDirection = available.y < 0f
                     userScrollGesture = true
                     followBottom = false
                 }
@@ -905,24 +903,25 @@ fun AIChatPanel(
     // 展开工具卡只暂停跟随，主动重定位会使高于一屏的卡片跳到顶部。
     val onToolItemToggled: () -> Unit = { followBottom = false }
 
-    // 只沿用户手势方向换页，避免定位后两端同时可见导致窗口来回跳。
+    // 窗口只增长不滑动：滚到哪端就补哪端（锚在最新消息时往历史方向补，搜索命中时两侧各自补），
+    // 不切中段窗口、不出现「加载更多」，上下滚动也不会来回跳。
     LaunchedEffect(listState, currentSessionId, messagesReady, pendingScroll) {
-        pagingDirection = null
         if (!messagesReady || pendingScroll != null) return@LaunchedEffect
         snapshotFlow {
+            // 会话刚就绪还没贴到底（或搜索定位未完成）时不要当成在顶部，否则一打开长会话就白补一页。
+            if (positionedSession != currentSessionId) return@snapshotFlow null
             val state = latestMessagesState.value
             val layout = listState.layoutInfo
             val last = layout.visibleItemsInfo.lastOrNull()?.index ?: return@snapshotFlow null
-            when (pagingDirection) {
-                false -> false.takeIf { state.hasMore && listState.firstVisibleItemIndex <= 2 }
-                true -> true.takeIf { state.hasNewer && last >= layout.totalItemsCount - 3 }
-                null -> null
+            val older = state.hasMore && listState.firstVisibleItemIndex <= 3
+            val newer = state.hasNewer && last >= layout.totalItemsCount - 3
+            when {
+                older -> Triple(false, state.windowId, state.limit)
+                newer -> Triple(true, state.windowId, state.limit)
+                else -> null
             }
-        }.collect { newer ->
-            if (newer != null) {
-                pagingDirection = null
-                viewModel.pageMessages(latestMessagesState.value, newer)
-            }
+        }.collect { signal ->
+            if (signal != null) viewModel.pageMessages(latestMessagesState.value, signal.first)
         }
     }
 
@@ -1157,12 +1156,6 @@ fun AIChatPanel(
                         }
                         // 尾巴 item 下沉到 StreamingTailHost：高频流式 StateFlow 只重组该 item 内部，不波及整个 AIChatPanel。
                         item(key = "__active__", contentType = "tail") {
-                            if (messagesState.hasNewer) {
-                                TextButton(onClick = { viewModel.pageMessages(messagesState, true) }) {
-                                    Text(stringResource(R.string.operit_market_load_more))
-                                }
-                                return@item
-                            }
                             StreamingTailHost(
                                 viewModel = viewModel,
                                 activeToolName = activeToolName,

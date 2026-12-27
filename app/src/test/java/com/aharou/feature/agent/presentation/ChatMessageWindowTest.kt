@@ -20,7 +20,7 @@ import org.junit.Test
 
 class ChatMessageWindowTest {
     @Test
-    fun searchAndBothDirectionsUseBoundedPagesEvenForEqualTimestamps() = runBlocking {
+    fun searchAndBothDirectionsGrowWindowEvenForEqualTimestamps() = runBlocking {
         val store = mockk<MessagePersistenceUseCase>()
         val rows = (0..2000).map {
             AgentMessageEntity(it.toString().padStart(4, '0'), "s", MessageRole.USER.name, "row $it", 10L)
@@ -32,7 +32,7 @@ class ChatMessageWindowTest {
             val newer = arg<Boolean>(2)
             val inclusive = arg<Boolean>(3)
             val limit = arg<Int>(4)
-            check(limit <= 31)
+            check(limit > 0 && limit <= rows.size + 1)
             when {
                 cursor == null -> rows.asReversed()
                 newer -> rows.filter { it.id > cursor.id || (inclusive && it.id == cursor.id) }
@@ -68,7 +68,56 @@ class ChatMessageWindowTest {
     }
 
     @Test
-    fun newerPageUsesDatabaseBoundaryNotVariantDisplayOrder() = runBlocking {
+    fun tailWindowPagesOlderByGrowingLimitWithoutHasNewer() = runBlocking {
+        val store = mockk<MessagePersistenceUseCase>()
+        val rows = (0..80).map {
+            AgentMessageEntity(it.toString().padStart(3, '0'), "s", MessageRole.USER.name, "row $it", it.toLong())
+        }
+        every { store.chatChanges() } returns flowOf(setOf("agent_messages"))
+        coEvery { store.restoreAll(any()) } answers { firstArg<List<AgentMessageEntity>>() }
+        coEvery { store.chatRows("s", any(), any(), any(), any()) } answers {
+            val cursor = arg<ChatCursor?>(1)
+            val newer = arg<Boolean>(2)
+            val inclusive = arg<Boolean>(3)
+            val limit = arg<Int>(4)
+            when {
+                cursor == null -> rows.asReversed()
+                newer -> rows.filter { it.id > cursor.id || (inclusive && it.id == cursor.id) }
+                else -> rows.filter { it.id < cursor.id }.asReversed()
+            }.take(limit)
+        }
+        val window = ChatMessageWindow(MutableStateFlow("s"), store, MutableStateFlow(emptyMap()))
+        val state = window.state(this)
+        try {
+            withTimeout(5000) {
+                val tail = state.first { it.loaded }
+                assertEquals(30, tail.messages.size)
+                assertEquals("051", tail.messages.first().id)
+                assertEquals("080", tail.messages.last().id)
+                assertTrue(tail.hasMore)
+                assertFalse(tail.hasNewer)
+                window.page(tail, false)
+                val older = state.first { it.windowId != tail.windowId }
+                assertEquals(60, older.limit)
+                assertEquals("021", older.messages.first().id)
+                assertEquals("080", older.messages.last().id)
+                assertTrue(older.hasMore)
+                assertFalse("尾部窗口往上翻不产生中段窗口", older.hasNewer)
+                window.page(older, false)
+                val all = state.first { it.windowId != older.windowId }
+                assertEquals(81, all.messages.size)
+                assertEquals("000", all.messages.first().id)
+                assertFalse(all.hasMore)
+                assertFalse(all.hasNewer)
+            }
+        } finally {
+            coroutineContext.cancelChildren()
+        }
+        Unit
+    }
+
+    @Test
+    fun anchorWindowGrowsRightWithoutUnselectedVariant() = runBlocking {
         val store = mockk<MessagePersistenceUseCase>()
         val rows = (0..200).map { i ->
             val id = i.toString().padStart(3, '0')
@@ -111,13 +160,16 @@ class ChatMessageWindowTest {
                 assertEquals("059", hit.newerRowId)
                 window.page(hit, true)
                 val next = state.first { it.windowId != hit.windowId }
-                // 080 是未选中的旧版本，向后补到 090 才有 30 条可见消息。
+                // 080 是未选中的旧版本：右边界跳过它补到 090 才有 30 条可见消息。
                 assertEquals("090", next.newerRowId)
+                assertEquals("030", next.windowAnchorId)
                 val newerIds = next.messages.map { it.id }.filter { it > "059" }
                 assertEquals(30, newerIds.size)
                 assertFalse("080" in newerIds)
                 assertTrue(next.messages.any { it.id == "060" })
-                assertFalse(next.messages.any { it.id == "010" })
+                assertEquals("视图只增不减，原锚点与左侧历史保留", 1, next.messages.count { it.id == "030" })
+                assertEquals(1, next.messages.count { it.id == "010" })
+                assertTrue(next.hasNewer)
                 assertTrue(next.messages.none { msg -> next.messages.count { it.id == msg.id } > 1 })
             }
         } finally {
