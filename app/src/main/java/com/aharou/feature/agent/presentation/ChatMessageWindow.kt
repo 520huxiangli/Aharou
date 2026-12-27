@@ -61,14 +61,17 @@ internal class ChatMessageWindow(
         if (id != session.value || !state.loaded || (if (newer) !state.hasNewer else !state.hasMore)) return
         request.update { old ->
             if (old.version != state.windowId) return@update old
+            // 初始 Request 的 sessionId 还是 null：copy 不写回去会被 combine 重新绑定，
+            // 刚涨上去的 limit 也被重置回默认 30。
             if (old.anchor == null) {
                 // 尾部窗口只往历史方向增长：锚定在最新消息，滚回底部直接滑回，不切中段窗口。
-                if (newer) old else old.copy(version = old.version + 1, tailLimit = nextTailLimit(old.tailLimit))
+                if (newer) old
+                else old.copy(sessionId = id, version = old.version + 1, tailLimit = nextTailLimit(old.tailLimit))
             } else if (newer) {
                 // 锚定在搜索命中的窗口只扩大两侧上限，锚点不动，浏览中不会来回切窗口。
-                old.copy(version = old.version + 1, anchorRightLimit = nextTailLimit(old.anchorRightLimit))
+                old.copy(sessionId = id, version = old.version + 1, anchorRightLimit = nextTailLimit(old.anchorRightLimit))
             } else {
-                old.copy(version = old.version + 1, anchorLeftLimit = nextTailLimit(old.anchorLeftLimit))
+                old.copy(sessionId = id, version = old.version + 1, anchorLeftLimit = nextTailLimit(old.anchorLeftLimit))
             }
         }
     }
