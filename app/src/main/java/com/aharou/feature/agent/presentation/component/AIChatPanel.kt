@@ -109,6 +109,7 @@ import com.aharou.feature.music.presentation.MusicChatPlayer
 import com.aharou.feature.agent.presentation.WorkflowStatus
 import com.aharou.feature.agent.presentation.REASONING_CONTENT_TYPE
 import com.aharou.feature.agent.presentation.hasVisibleContent
+import com.aharou.feature.agent.presentation.leadingHeadSessionKey
 import com.aharou.feature.agent.presentation.turnKeyOf
 import com.aharou.feature.onboarding.domain.OnboardingStep
 import com.aharou.feature.onboarding.presentation.onboardingTarget
@@ -358,12 +359,22 @@ fun AIChatPanel(
     // 点开的长过程不会因为又跑了几个工具而整块跳走。
     // [keepSubAgentCardsVisible] 把被折叠掉的子代理派发卡片补回顶层：卡片不随整轮过程折叠。
     // 末轮且 agent 忙 = 当前正在跑的那一轮：它的折叠头默认展开（显示「执行中」），收工后自动收起。
-    val activeTurnKey = remember(messages, isBusy) {
+    // 消息窗口只装最近 SIDE 条：长一轮会把轮首用户消息挤出窗口，那一轮只剩无轮首的 leading 尾巴，
+    // 此时得按 turnKeys 上的轮 key（或会话级 leading key）认，不能再用 user 消息找不到就判成不在跑。
+    val activeTurnKey = remember(messages, isBusy, turnKeys, currentSessionId) {
         if (!isBusy) {
             null
         } else {
-            messages.lastOrNull { it.role == MessageRole.USER && !it.isBackgroundNotification }
-                ?.let { turnKeyOf(it.id) }
+            val headIndex = messages.indexOfLast { it.isTurnHead() }
+            if (headIndex >= 0) {
+                val head = messages[headIndex]
+                turnKeys[head.id]
+                    ?: messages.subList(headIndex + 1, messages.size).firstNotNullOfOrNull { turnKeys[it.id] }
+                    ?: turnKeyOf(head.id)
+            } else {
+                messages.lastOrNull()?.let { turnKeys[it.id] }
+                    ?: currentSessionId?.let(::leadingHeadSessionKey)
+            }
         }
     }
     // 取消态没有落库记录（历史里查不到），只能由实时状态指认，而且只对刚收工的那一轮有意义。

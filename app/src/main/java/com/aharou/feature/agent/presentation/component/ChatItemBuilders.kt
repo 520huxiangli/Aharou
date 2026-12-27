@@ -331,9 +331,12 @@ internal fun buildChatItems(
         } else {
             leadingHeadKey(leading.last())
         }
+        // 轮首用户消息被消息窗口挤出后，这一轮只剩 leading 尾巴；agent 忙时它仍是正在跑的那一轮，
+        // 要像正常轮一样标执行中并默认展开，否则运行中的整轮会被折叠头当成已完成收起。
+        val running = headKey == activeTurnKey
         // 这一截通常结尾就是上一轮的最终回复（窗口从某一轮中间切开）：它照旧常显，
         // 只有它的思考与更早的过程步骤折进折叠头，与完整轮次的呈现一致。
-        val resultId = leading.last().takeIf { it.isResultCandidate() }?.id
+        val resultId = if (running) null else leading.last().takeIf { it.isResultCandidate() }?.id
         // 身份行不在这里补：这一截的轮首助手消息已被窗口切掉，给它挂身份行等于把身份行挂到轮中间。
         val process = buildTurnProcessItems(leading, resultId, groupOverrides, holdBackGroupKeys, soulHeaderId = null)
         if (process.isNotEmpty()) {
@@ -344,8 +347,8 @@ internal fun buildChatItems(
                 turnHeader = TurnHeaderState(
                     key = headKey,
                     endMessageId = null,
-                    running = false,
-                    expanded = turnOverrides[headKey] ?: false,
+                    running = running,
+                    expanded = turnOverrides[headKey] ?: running,
                 ),
                 turnProcess = process,
             )

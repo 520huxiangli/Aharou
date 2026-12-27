@@ -40,7 +40,8 @@ class ToolGroupExpansionTest {
         turnOverrides: Map<String, Boolean> = emptyMap(),
         activeTurnKey: String? = null,
         sessionId: String? = null,
-    ) = buildChatItems(messages, overrides, turnOverrides, activeTurnKey, sessionId)
+        turnKeys: Map<String, String> = emptyMap(),
+    ) = buildChatItems(messages, overrides, turnOverrides, activeTurnKey, sessionId, turnKeys)
 
     /** 顶层 item 里唯一的轮头 item。 */
     private fun List<ChatRenderItem>.header() = first { it.turnHeader != null }
@@ -328,6 +329,31 @@ class ToolGroupExpansionTest {
         assertFalse(other.header().turnHeader!!.expanded)
         // 会话 id 缺失（旧调用点 / 未传）时退回块尾 id，不崩
         assertEquals("turn:head:t2", items(windows.first()).header().turnHeader!!.key)
+    }
+
+    @Test
+    fun truncatedWindow_runningLeadingTurnStaysExpanded() {
+        // 长一轮把轮首用户消息挤出窗口：此时按会话级 leading key 认作运行中的那一轮，
+        // 要像正常轮一样标执行中、默认展开，末尾正文不能当最终结果提前常显；收工后照旧默认收起
+        val key = "turn:head:session:s1"
+        val messages = listOf(assistant("a1"), tool("t1"), tool("t2"), assistant("a2"))
+        val running = items(
+            messages,
+            activeTurnKey = key,
+            sessionId = "s1",
+            turnKeys = mapOf("a2" to key),
+        )
+        val header = running.header().turnHeader!!
+        assertEquals(key, header.key)
+        assertTrue(header.running)
+        assertTrue(header.expanded)
+        assertFalse("运行中不把末尾正文当结果常显", running.any { it.key == "a2" })
+
+        val finished = items(messages, sessionId = "s1")
+        val done = finished.header().turnHeader!!
+        assertFalse(done.running)
+        assertFalse(done.expanded)
+        assertTrue("收工后末尾正文常显", finished.any { it.key == "a2" })
     }
 
     @Test

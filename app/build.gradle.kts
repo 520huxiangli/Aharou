@@ -286,6 +286,8 @@ android {
             excludes += "META-INF/DEPENDENCIES"
             excludes += "META-INF/LICENSE"
             excludes += "META-INF/LICENSE.txt"
+            // bcprov / bcpkix / bcutil 三个 jar 各自带一份同名许可证文件，路径重复。
+            excludes += "META-INF/LICENSE.md"
             excludes += "META-INF/license.txt"
             excludes += "META-INF/NOTICE"
             excludes += "META-INF/NOTICE.txt"
@@ -294,7 +296,7 @@ android {
             excludes += "/sshj.properties"
             excludes += "/kotlin-tooling-metadata.json"
             excludes += "/DebugProbesKt.bin"
-            // bcprov-jdk18on 1.78.1 与 jspecify 都带该 multi-release OSGi 元数据文件，打包路径冲突；
+            // bcprov-jdk18on 与 jspecify 都带该 multi-release OSGi 元数据文件，打包路径冲突；
             // 仅是 OSGi MANIFEST，排除即可。
             excludes += "/META-INF/versions/9/OSGI-INF/MANIFEST.MF"
         }
@@ -407,7 +409,7 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     // HTML 解析与清洗 (用于 WebFetchTool)
-    implementation("org.jsoup:jsoup:1.18.1")
+    implementation("org.jsoup:jsoup:1.24.1")
 
     // 本地 OCR（Tesseract4Android，JitPack）。给不支持视觉的模型补上「读图」能力：
     // 影子屏截图与图片附件会先在本机转成文字再进上下文。
@@ -428,8 +430,10 @@ dependencies {
     implementation("com.hierynomus:sshj:0.38.0")
     // BouncyCastle：sshj 0.38.0 用 X25519 密钥交换，Android 自带裁剪版 BC 不含该算法，
     // 需显式引入完整版并注册替换（见 AIEditorApp.registerBouncyCastle）。
-    // 1.75 命中 CVE-2024-30172（Ed25519 验证死循环 DoS），1.78 起修复；取与 sshj 0.39.0 对齐的 1.78.1。
-    implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
+    // 1.78.1 命中 6 条 OSV 公告（GOST CTR keystream 复用、Name Constraints 绕过、RSA 验签、ASN.1 深度保护等），1.85 起全部修复；
+    // 1.87 无误报，同时显式引入 bcpkix 对齐 sshj 0.38.0 传来的 1.75 版 bcpkix/bcutil。
+    implementation("org.bouncycastle:bcprov-jdk18on:1.87")
+    implementation("org.bouncycastle:bcpkix-jdk18on:1.87")
     implementation("commons-net:commons-net:3.10.0")
     implementation("org.apache.ftpserver:ftpserver-core:1.2.0")
     implementation("org.slf4j:slf4j-simple:2.0.9")
