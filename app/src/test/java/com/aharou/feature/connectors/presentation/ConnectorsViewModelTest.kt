@@ -1,6 +1,7 @@
 package com.aharou.feature.connectors.presentation
 
 import android.content.Context
+import androidx.lifecycle.viewModelScope
 import com.aharou.R
 import com.aharou.feature.agent.domain.mcp.McpConfigRepository
 import com.aharou.feature.agent.domain.mcp.McpScope
@@ -29,11 +30,13 @@ import io.mockk.mockkObject
 import io.mockk.unmockkObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.Assert.assertEquals
@@ -75,13 +78,18 @@ class ConnectorsViewModelTest {
         try {
             every { ConnectorLibrary.load(context) } returns ConnectorCatalog()
             val vm = ConnectorsViewModel(context, mockk(), mockk(), config, manager, workspaces)
-            assertEquals(listOf("visible"), vm.tools("/a", entry).map { it.name })
-            assertEquals(emptyList<McpToolDescriptor>(), vm.tools("/b", entry))
-            vm.reconnect("/b", "demo")
-            vm.reconnect("/a", "demo")
-            assertEquals("failed", vm.error.filterNotNull().first())
-            coVerify(exactly = 1) { manager.reloadServerStatus("/a", "demo") }
-            coVerify(exactly = 0) { manager.reloadServerStatus("/b", any()) }
+            try {
+                assertEquals(listOf("visible"), vm.tools("/a", entry).map { it.name })
+                assertEquals(emptyList<McpToolDescriptor>(), vm.tools("/b", entry))
+                vm.reconnect("/b", "demo")
+                vm.reconnect("/a", "demo")
+                assertEquals("failed", vm.error.filterNotNull().first())
+                coVerify(exactly = 1) { manager.reloadServerStatus("/a", "demo") }
+                coVerify(exactly = 0) { manager.reloadServerStatus("/b", any()) }
+            } finally {
+                vm.viewModelScope.cancel()
+                runCurrent()
+            }
         } finally {
             Dispatchers.resetMain()
             unmockkObject(ConnectorLibrary)
@@ -107,21 +115,26 @@ class ConnectorsViewModelTest {
         try {
             every { ConnectorLibrary.load(context) } returns ConnectorCatalog()
             val model = ConnectorsViewModel(context, installer, device, repository, mockk(), mockk())
-            assertNull(model.prepareOAuth(connector))
-            assertEquals("save-error", model.error.value)
-            model.consumeError()
-            model.setEnabled(connector.id, false, McpScope.PROJECT)
-            assertEquals("save-error", model.error.filterNotNull().first())
-            model.consumeError()
-            model.remove(connector.id)
-            assertEquals("save-error", model.error.filterNotNull().first())
-            model.beginDeviceAuth(connector)
-            assertEquals(
-                ConnectorsViewModel.DeviceAuthUi.Failed("save-error"),
-                model.deviceAuth.first {
-                    it is ConnectorsViewModel.DeviceAuthUi.Failed || it == ConnectorsViewModel.DeviceAuthUi.Success
-                }
-            )
+            try {
+                assertNull(model.prepareOAuth(connector))
+                assertEquals("save-error", model.error.value)
+                model.consumeError()
+                model.setEnabled(connector.id, false, McpScope.PROJECT)
+                assertEquals("save-error", model.error.filterNotNull().first())
+                model.consumeError()
+                model.remove(connector.id)
+                assertEquals("save-error", model.error.filterNotNull().first())
+                model.beginDeviceAuth(connector)
+                assertEquals(
+                    ConnectorsViewModel.DeviceAuthUi.Failed("save-error"),
+                    model.deviceAuth.first {
+                        it is ConnectorsViewModel.DeviceAuthUi.Failed || it == ConnectorsViewModel.DeviceAuthUi.Success
+                    }
+                )
+            } finally {
+                model.viewModelScope.cancel()
+                runCurrent()
+            }
         } finally {
             Dispatchers.resetMain()
             unmockkObject(ConnectorLibrary)
