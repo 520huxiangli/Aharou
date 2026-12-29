@@ -19,7 +19,23 @@ data class Suggestion(
     val artifactPath: String? = null,
     val sourceUrl: String? = null,
     val plan: SuggestionPlan? = null,
-)
+    /** 仅本地目录匹配写入，模型输出不决定跳转对象。 */
+    val connectorId: String? = null,
+    val todoId: String? = null,
+    val isNew: Boolean = false,
+    val origin: String? = null,
+    val eventTime: Long? = null,
+    val expiresAt: Long? = null,
+) {
+    internal val topicKey: String get() = when {
+        origin == "calendar" || origin == "automation" -> "local:$origin"
+        origin?.startsWith("rss:") == true -> "rss:$source"
+        origin == "push" -> "repo:$title"
+        connectorId != null -> "app:$connectorId"
+        sourceUrl != null && source == "GitHub Releases" -> "repo:${sourceUrl.substringBefore("/releases/").substringAfter("github.com/")}"
+        else -> "source:$source"
+    }
+}
 
 @Serializable
 data class SuggestionPlan(
@@ -47,4 +63,10 @@ data class AboutYouSnapshot(
     val dismissedReasons: List<String> = emptyList(),
     /** 上次自动核对星标发布的时间；打开推荐页时用它做 5 分钟节流。 */
     val lastReleaseCheckAt: Long = 0L,
+    val hiddenTopics: Set<String> = emptySet(),
+    val subscriptions: List<String> = emptyList(),
+    val calendarEnabled: Boolean = false,
+    val pushTimes: Map<String, Long> = emptyMap(),
+    val localLikes: Set<String> = emptySet(),
+    val localSeen: Set<String> = emptySet(),
 )

@@ -34,6 +34,34 @@ class WeatherHandler @Inject constructor(
         const val FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
     }
 
+    internal data class Forecast(
+        val place: String, val date: String, val code: Int?, val rain: Int?, val low: Double?,
+        val high: Double?, val previousHigh: Double?, val wind: Double?, val uv: Double?,
+    )
+
+    // 后台只用用户指定的城市，不回退到设备位置。用预报当地的日期防止跨时区报错天。
+    internal suspend fun tomorrow(city: String): Forecast? = withContext(Dispatchers.IO) {
+        if (city.isBlank()) return@withContext null
+        val place = geocode(city) ?: return@withContext null
+        val root = JSONObject(fetch(forecastUrl(place, 2)))
+        val daily = root.optJSONObject("daily") ?: return@withContext null
+        val dates = daily.optJSONArray("time") ?: return@withContext null
+        val today = java.time.LocalDate.now(java.time.ZoneId.of(root.getString("timezone")))
+        if (dates.optString(0) != today.toString() || dates.optString(1) != today.plusDays(1).toString()) return@withContext null
+        fun number(key: String, i: Int = 1) = daily.optJSONArray(key)?.optDouble(i)?.takeIf { it.isFinite() }
+        Forecast(place.third, dates.getString(1), number("weather_code")?.toInt(),
+            number("precipitation_probability_max")?.toInt()?.takeIf { it in 0..100 }, number("temperature_2m_min"),
+            number("temperature_2m_max"), number("temperature_2m_max", 0), number("wind_speed_10m_max"), number("uv_index_max"))
+    }
+
+    private fun forecastUrl(place: Triple<Double, Double, String>, days: Int) = String.format(
+        Locale.US, "$FORECAST_URL?latitude=%f&longitude=%f" +
+            "&daily=weather_code,temperature_2m_max,temperature_2m_min," +
+            "precipitation_probability_max,wind_speed_10m_max,uv_index_max" +
+            "&current=temperature_2m,weather_code,wind_speed_10m&timezone=auto&forecast_days=$days",
+        place.first, place.second,
+    )
+
     suspend fun today(city: String?): ToolResult = withContext(Dispatchers.IO) {
         val place = if (!city.isNullOrBlank()) {
             geocode(city) ?: return@withContext ToolResult.Error(
@@ -54,16 +82,7 @@ class WeatherHandler @Inject constructor(
                 )
         }
 
-        val url = String.format(
-            Locale.US,
-            "$FORECAST_URL?latitude=%f&longitude=%f" +
-                "&daily=weather_code,temperature_2m_max,temperature_2m_min," +
-                "precipitation_probability_max,wind_speed_10m_max,uv_index_max" +
-                "&current=temperature_2m,weather_code,wind_speed_10m" +
-                "&timezone=auto&forecast_days=1",
-            place.first,
-            place.second,
-        )
+        val url = forecastUrl(place, 1)
         val body = runCatching { fetch(url) }.getOrElse { e ->
             FileLogger.e(TAG, "取天气失败", e)
             return@withContext ToolResult.Error("天气服务暂时不可用（${e.message}）", "WEATHER_UNREACHABLE")

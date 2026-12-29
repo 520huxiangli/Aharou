@@ -4,6 +4,9 @@ import android.graphics.Color as AndroidColor
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,7 +23,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -30,6 +35,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,6 +60,9 @@ import com.aharou.core.ui.AppTextField
 import com.aharou.core.ui.dialogTextFieldColors
 import com.aharou.feature.agent.domain.mcp.MCP_OAUTH_CUSTOM_SCHEME_REDIRECT
 import com.aharou.feature.agent.domain.mcp.McpServerEntry
+import com.aharou.feature.agent.domain.mcp.McpServerStatus
+import com.aharou.feature.agent.domain.mcp.McpScope
+import com.aharou.feature.agent.domain.mcp.McpToolDescriptor
 import com.aharou.feature.connectors.domain.Connector
 import com.aharou.feature.connectors.domain.ConnectorAuthKind
 import com.aharou.feature.connectors.domain.ConnectorLibrary
@@ -79,7 +88,10 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun ConnectorsSection(
     languageTag: String?,
-    viewModel: ConnectorsViewModel = hiltViewModel()
+    viewModel: ConnectorsViewModel = hiltViewModel(),
+    initialQuery: String = "",
+    projectRoot: String? = null,
+    onAddToInput: ((String) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val oauthController = remember(context) {
@@ -87,16 +99,23 @@ internal fun ConnectorsSection(
             .mcpOAuthController()
     }
     val installed by viewModel.installed.collectAsStateWithLifecycle()
-    val installedByConnector = remember(installed) { installed.associateBy { it.server.name } }
+    val installedByConnector = remember(installed) { installed.orEmpty().associateBy { it.server.name } }
+    val statuses by viewModel.statuses.collectAsStateWithLifecycle()
+    val workspace by viewModel.workspace.collectAsStateWithLifecycle()
+    val root = projectRoot ?: workspace?.path.orEmpty()
+    val reconnecting by viewModel.reconnecting.collectAsStateWithLifecycle()
+    val runtime = if (viewModel.activeIn(root)) statuses.associateBy { it.name } else emptyMap()
     val installError by viewModel.error.collectAsStateWithLifecycle()
     val deviceAuth by viewModel.deviceAuth.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
 
-    var query by remember { mutableStateOf("") }
+    var query by rememberSaveable(initialQuery) { mutableStateOf(initialQuery) }
+    var filter by rememberSaveable { mutableStateOf(ConnectorFilter.ALL) }
     var keyTarget by remember { mutableStateOf<Connector?>(null) }
     var urlTarget by remember { mutableStateOf<Connector?>(null) }
     var clientTarget by remember { mutableStateOf<Connector?>(null) }
-    var manageTarget by remember { mutableStateOf<Pair<Connector, McpServerEntry>?>(null) }
+    var manageTarget by remember(root) { mutableStateOf<Connector?>(null) }
+    var preview by remember(root) { mutableStateOf<Connector?>(null) }
     var deviceTarget by remember { mutableStateOf<Connector?>(null) }
 
     // 首次接入与「重新授权」共用同一套分流：按鉴权方式弹对应表单或直接写配置
@@ -127,14 +146,26 @@ internal fun ConnectorsSection(
         }
     }
 
+    if (installed == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            androidx.compose.material3.CircularProgressIndicator()
+        }
+        return
+    }
     val keyword = query.trim()
-    val filtered = remember(viewModel.catalog, keyword, languageTag) {
-        viewModel.catalog.filter { connector ->
-            keyword.isEmpty() ||
-                connector.name.contains(keyword, ignoreCase = true) ||
-                connector.about.resolve(languageTag).contains(keyword, ignoreCase = true)
+    val matches = remember(viewModel.catalog, keyword, initialQuery) {
+        // 卡片按目录 ID 定位，避免简介里提到同一品牌的其他应用混入。
+        if (initialQuery.isNotBlank() && keyword == initialQuery) {
+            viewModel.catalog.filter { it.id == initialQuery }
+        } else viewModel.catalog.filter { connector ->
+            keyword.isEmpty() || listOf(connector.id, connector.name, connector.about.zh, connector.about.en)
+                .any { it.contains(keyword, ignoreCase = true) }
         }
     }
+    val grouped = matches.groupBy { connector ->
+        connectorFilter(installedByConnector[connector.id]?.server?.enabled, runtime[connector.id]?.state)
+    }
+    val filtered = if (filter == ConnectorFilter.ALL) matches else grouped[filter].orEmpty()
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -148,6 +179,21 @@ internal fun ConnectorsSection(
                 onQueryChange = { query = it },
                 placeholder = stringResource(R.string.connector_search_hint)
             )
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+            ) {
+                ConnectorFilter.entries.forEach { option ->
+                    val count = if (option == ConnectorFilter.ALL) matches.size else grouped[option].orEmpty().size
+                    if (count != 0 || option == filter || option == ConnectorFilter.ALL) {
+                        FilterChip(
+                            selected = option == filter,
+                            onClick = { filter = option },
+                            label = { Text("${stringResource(option.label)} · $count") },
+                        )
+                    }
+                }
+            }
             Spacer(Modifier.height(Spacing.sm))
 
             installError?.let { message ->
@@ -185,10 +231,11 @@ internal fun ConnectorsSection(
                                     ConnectorRow(
                                         connector = connector,
                                         languageTag = languageTag,
-                                        entry = installedByConnector[connector.id],
+                                        status = connectorFilter(installedByConnector[connector.id]?.server?.enabled, runtime[connector.id]?.state),
+                                        onDetails = { preview = connector },
                                         onClick = {
                                             val entry = installedByConnector[connector.id]
-                                            if (entry != null) manageTarget = connector to entry else startAuth(connector)
+                                            if (entry != null) manageTarget = connector else startAuth(connector)
                                         }
                                     )
                                 }
@@ -246,11 +293,58 @@ internal fun ConnectorsSection(
             }
         )
     }
-    manageTarget?.let { (connector, original) ->
-        val entry = installedByConnector[connector.id] ?: original
+    preview?.let { connector ->
+        val uri = LocalUriHandler.current
+        val installedNow = connector.id in installedByConnector
+        AlertDialog(
+            onDismissRequest = { preview = null },
+            title = { Text(connector.name) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
+                    Text(connector.about.resolve(languageTag))
+                    val auth = when (connector.authKind) {
+                        ConnectorAuthKind.NONE -> stringResource(R.string.subagent_editor_none)
+                        ConnectorAuthKind.DEVICE -> stringResource(R.string.connector_device_title, connector.name)
+                        ConnectorAuthKind.KEY_HEADER, ConnectorAuthKind.KEY_QUERY -> stringResource(R.string.connector_key_field)
+                        ConnectorAuthKind.OAUTH_CLIENT_ID -> stringResource(R.string.mcp_oauth_badge) + " · " + stringResource(R.string.connector_client_id)
+                        ConnectorAuthKind.URL -> stringResource(R.string.connector_url_field)
+                        ConnectorAuthKind.OAUTH, ConnectorAuthKind.AUTO -> stringResource(R.string.mcp_oauth_badge)
+                    }
+                    Text("${stringResource(R.string.mcp_auth_section)} · $auth")
+                    connector.docs?.takeIf { it.isNotBlank() }?.let { url ->
+                        TextButton(onClick = { runCatching { uri.openUri(url) } }) { Text(stringResource(R.string.connector_docs)) }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    preview = null
+                    if (installedNow) manageTarget = connector else startAuth(connector)
+                }) { Text(stringResource(if (installedNow) R.string.extension_action_open else R.string.connector_key_submit)) }
+            },
+            dismissButton = { TextButton(onClick = { preview = null }) { Text(stringResource(R.string.common_close)) } },
+        )
+    }
+    manageTarget?.let { connector ->
+        val entry = installedByConnector[connector.id] ?: return@let
+        val status = runtime[connector.id]
+        val state = connectorFilter(entry.server.enabled, status?.state)
         ConnectorManageDialog(
             connector = connector,
             entry = entry,
+            state = state,
+            tools = if (state == ConnectorFilter.CONNECTED) viewModel.tools(root, entry) else emptyList(),
+            retrying = (root to connector.id) in reconnecting,
+            onReconnect = if (viewModel.activeIn(root)) ({ viewModel.reconnect(root, connector.id) }) else null,
+            onAddToInput = onAddToInput?.let { append ->
+                { toolName ->
+                    val current = viewModel.installed.value?.firstOrNull { it.server.name == connector.id }
+                    val allowed = current?.let { viewModel.tools(root, it) }.orEmpty()
+                    if (allowed.isNotEmpty() && (toolName == null || allowed.any { it.name == toolName })) {
+                        append(if (toolName == null) connector.name else "${connector.name} · $toolName")
+                    }
+                }
+            },
             error = installError,
             onToggle = { enabled -> viewModel.setEnabled(entry.server.name, enabled, entry.scope) },
             onRemove = {
@@ -267,27 +361,41 @@ internal fun ConnectorsSection(
     }
 }
 
+internal enum class ConnectorFilter(@StringRes val label: Int) {
+    ALL(R.string.common_all), CONNECTED(R.string.mcp_connected), FAILED(R.string.mcp_connection_failed),
+    CONNECTING(R.string.mcp_connecting), DISABLED(R.string.connector_status_disabled),
+    ENABLED(R.string.common_enabled), ABSENT(R.string.connector_status_off),
+}
+
+// 配置可能早于握手写入；禁用或移除时也不能被残留的连接状态覆盖。
+internal fun connectorFilter(enabled: Boolean?, state: McpServerStatus.State?): ConnectorFilter = when {
+    enabled == null -> ConnectorFilter.ABSENT
+    !enabled -> ConnectorFilter.DISABLED
+    state == McpServerStatus.State.CONNECTED -> ConnectorFilter.CONNECTED
+    state == McpServerStatus.State.FAILED -> ConnectorFilter.FAILED
+    state == McpServerStatus.State.CONNECTING -> ConnectorFilter.CONNECTING
+    state == McpServerStatus.State.DISABLED -> ConnectorFilter.DISABLED
+    else -> ConnectorFilter.ENABLED
+}
+
 /** 单条连接器行：品牌色首字母圆标 + 名称/简介 + 文档外链 + 接入状态。整行可点。 */
 @Composable
 private fun ConnectorRow(
     connector: Connector,
     languageTag: String?,
-    entry: McpServerEntry?,
+    status: ConnectorFilter,
+    onDetails: () -> Unit,
     onClick: () -> Unit
 ) {
     val uriHandler = LocalUriHandler.current
     val brand = remember(connector.color) { parseBrandColor(connector.color) }
     val onBrand = if (brand.luminance() > 0.55f) Color.Black else Color.White
 
-    val statusText = when {
-        entry == null -> stringResource(R.string.connector_status_off)
-        entry.server.enabled -> stringResource(R.string.connector_status_connected)
-        else -> stringResource(R.string.connector_status_disabled)
-    }
-    val statusColor = when {
-        entry == null -> MaterialTheme.colorScheme.outline
-        entry.server.enabled -> MaterialTheme.colorScheme.tertiary
-        else -> MaterialTheme.colorScheme.outline
+    val statusText = stringResource(status.label)
+    val statusColor = when (status) {
+        ConnectorFilter.CONNECTED -> MaterialTheme.colorScheme.tertiary
+        ConnectorFilter.FAILED -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
     Row(
@@ -326,19 +434,14 @@ private fun ConnectorRow(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
+            TextButton(onClick = onDetails) { Text(stringResource(R.string.mcp_details)) }
         }
 
         val docs = connector.docs
         if (!docs.isNullOrBlank()) {
-            Spacer(Modifier.width(Spacing.sm))
-            Icon(
-                imageVector = FeatherIcons.ExternalLink,
-                contentDescription = stringResource(R.string.connector_docs),
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier
-                    .size(18.dp)
-                    .clickable { runCatching { uriHandler.openUri(docs) } }
-            )
+            IconButton(onClick = { runCatching { uriHandler.openUri(docs) } }) {
+                Icon(FeatherIcons.ExternalLink, stringResource(R.string.connector_docs), Modifier.size(Spacing.lg))
+            }
         }
 
         Spacer(Modifier.width(Spacing.sm))
@@ -554,13 +657,20 @@ private fun ConnectorClientDialog(
 private fun ConnectorManageDialog(
     connector: Connector,
     entry: McpServerEntry,
+    state: ConnectorFilter,
+    tools: List<McpToolDescriptor>,
+    retrying: Boolean,
+    onReconnect: (() -> Unit)?,
+    onAddToInput: ((String?) -> Unit)?,
     error: String?,
     onToggle: (Boolean) -> Unit,
     onRemove: () -> Unit,
     onReauth: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    var confirming by remember { mutableStateOf(false) }
+    var confirming by remember(connector.id) { mutableStateOf(false) }
+    var toolSearch by remember(connector.id) { mutableStateOf("") }
+    var showTools by remember(connector.id) { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -569,7 +679,8 @@ private fun ConnectorManageDialog(
             if (confirming) {
                 Text(stringResource(R.string.connector_remove_body))
             } else {
-                Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                    Text(stringResource(if (entry.scope == McpScope.PROJECT) R.string.mcp_scope_project else R.string.mcp_scope_global))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
@@ -581,6 +692,36 @@ private fun ConnectorManageDialog(
                             modifier = Modifier.weight(1f)
                         )
                         AppSwitch(checked = entry.server.enabled, onCheckedChange = onToggle)
+                    }
+                    Text(stringResource(state.label), style = MaterialTheme.typography.labelLarge)
+                    if (state == ConnectorFilter.CONNECTED) {
+                        TextButton(onClick = { showTools = !showTools }, enabled = tools.isNotEmpty()) {
+                            Text(stringResource(R.string.mcp_tools_count, tools.size))
+                        }
+                        if (showTools && tools.isNotEmpty()) {
+                            ModelSearchField(query = toolSearch, onQueryChange = { toolSearch = it },
+                                placeholder = stringResource(R.string.subagent_editor_tools_search))
+                            val matches = tools.filter { it.name.contains(toolSearch.trim(), true) || it.description.orEmpty().contains(toolSearch.trim(), true) }
+                            if (matches.isEmpty()) Text(stringResource(R.string.workflow_editor_no_tool_match))
+                            matches.forEach { tool ->
+                                SettingsDivider()
+                                Text(tool.name, style = MaterialTheme.typography.titleSmall)
+                                tool.description?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                                if (onAddToInput != null) {
+                                    TextButton(onClick = { onAddToInput(tool.name) }) { Text(stringResource(R.string.common_add_to_input)) }
+                                }
+                            }
+                        }
+                        if (!showTools && onAddToInput != null && tools.isNotEmpty()) {
+                            TextButton(onClick = { onAddToInput(null) }) {
+                                Text(stringResource(R.string.common_add_to_input))
+                            }
+                        }
+                    }
+                    if (onReconnect != null && entry.server.enabled && state != ConnectorFilter.CONNECTING) {
+                        TextButton(onClick = onReconnect, enabled = !retrying) {
+                            Text(stringResource(if (retrying) R.string.mcp_connecting else R.string.settings_reconnect))
+                        }
                     }
                     error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     // 密钥过期 / 授权失效时的唯一出路：不用先移除再重接，点这里直接重走一次接入流程

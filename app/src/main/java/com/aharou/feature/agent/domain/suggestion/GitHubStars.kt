@@ -26,6 +26,7 @@ import okhttp3.Response
 
 internal data class StarredAccount(val accountId: Long, val repos: Set<String>) {
     // 不进 data class 的打印、复制或持久化字段；只用于把扫描结果绑定到当时的工作区授权。
+    internal var pushedAt: Map<String, Long> = emptyMap()
     private var origin: String? = null
     private var fingerprint: ByteArray? = null
 
@@ -64,7 +65,7 @@ class GitHubStars internal constructor(
     }
 
     @Serializable private data class User(val id: Long)
-    @Serializable private data class Repo(val full_name: String? = null, val `private`: Boolean? = null, val visibility: String? = null)
+    @Serializable private data class Repo(val full_name: String? = null, val `private`: Boolean? = null, val visibility: String? = null, val pushed_at: String? = null)
     private class Page(val body: String, val links: List<String>)
 
     private suspend fun credential(workspace: String): String? {
@@ -112,6 +113,7 @@ class GitHubStars internal constructor(
         val identity = fetch(USER, token) ?: return@attempt null
         val id = json.decodeFromString<User>(identity.body).id.takeIf { it > 0 } ?: return@attempt null
         val result = mutableSetOf<String>()
+        val pushes = mutableMapOf<String, Long>()
         var pageNumber = 1
         while (true) {
             val url = STARS.newBuilder().addQueryParameter("per_page", "100").addQueryParameter("page", pageNumber.toString()).build()
@@ -119,12 +121,17 @@ class GitHubStars internal constructor(
             for (repo in json.decodeFromString<List<Repo>>(page.body)) {
                 if (repo.`private` != false || repo.visibility != "public") continue
                 val raw = repo.full_name ?: continue
-                publicRepository(raw)?.takeIf { it == raw.lowercase(Locale.ROOT) }?.let(result::add)
+                val slug = publicRepository(raw)?.takeIf { it == raw.lowercase(Locale.ROOT) } ?: continue
+                result.add(slug)
+                repo.pushed_at?.let { time ->
+                    runCatching { java.time.Instant.parse(time).toEpochMilli() }.getOrNull()?.let { pushes[slug] = it }
+                }
             }
             if (!hasNext(page.links, pageNumber)) break
             pageNumber++
         }
-        StarredAccount(id, result.toSet()).bind(workspace, fingerprint(token)).takeIf { isCurrent(workspace, it) }
+        StarredAccount(id, result.toSet()).apply { pushedAt = pushes }
+            .bind(workspace, fingerprint(token)).takeIf { isCurrent(workspace, it) }
     }
 
     private fun hasNext(links: List<String>, pageNumber: Int): Boolean {

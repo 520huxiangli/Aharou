@@ -1,6 +1,10 @@
 package com.aharou.feature.agent.data
 
 import com.aharou.core.config.ConfigError
+import com.aharou.core.config.ConfigRisk
+import com.aharou.core.config.fields.DataStoreStrField
+import com.aharou.feature.agent.domain.suggestion.CareOption
+import com.aharou.feature.agent.domain.suggestion.CareSettings
 import com.aharou.core.config.ConfigField
 import com.aharou.core.config.ConfigRegistry
 import com.aharou.core.config.ConfigSchema
@@ -33,6 +37,8 @@ class ConfigChatFields @Inject constructor(
     private val repository: ChatAppearanceRepository,
     private val sessionSuggestions: ConfigSessionSuggestionFields,
     private val sessionMemory: ConfigSessionMemoryFields,
+    private val care: CareSettings,
+    @dagger.hilt.android.qualifiers.ApplicationContext private val context: android.content.Context,
 ) {
 
     fun registerInto(registry: ConfigRegistry) {
@@ -141,8 +147,30 @@ class ConfigChatFields @Inject constructor(
             setter = { enabled -> repository.update { it.copy(compactMessages = enabled) } },
         ))
         registerBackground(registry)
+        registerCare(registry)
         registry.register(sessionSuggestions)
         registry.register(sessionMemory)
+    }
+
+    private fun registerCare(registry: ConfigRegistry) {
+        CareOption.entries.forEach { option ->
+            val name = context.getString(option.label)
+            registry.register(DataStoreBoolField("chat.care.${option.field}", name,
+                "主动关心：$name。跟随最近打开的普通聊天。", care.flow.map { it.allows(option) },
+                { enabled -> care.update { it.toggle(option, enabled) } }, ConfigRisk.SENSITIVE))
+        }
+        registry.register(DataStoreStrField("chat.care.city", "天气城市", "留空不查询天气，不自动使用设备位置。",
+            care.flow.map { it.city }, { value -> care.update { it.copy(city = value.trim()) } }, 80, ConfigRisk.SENSITIVE))
+        registry.register(DataStoreStrField("chat.care.birthday", "生日", "公历 MM-DD，留空不提醒。",
+            care.flow.map { it.birthday }, { value -> care.update { it.copy(birthday = value.trim()) } }, 5, ConfigRisk.SENSITIVE))
+        registry.register(DataStoreStrField("chat.care.muted", "不再推荐的主题", "每行一个停推主题。删除对应行可恢复。",
+            care.flow.map { it.muted.sorted().joinToString("\n") }, { value ->
+                care.update { it.copy(muted = value.lines().map(String::trim).filter(String::isNotEmpty).toSet()) }
+            }, risk = ConfigRisk.SENSITIVE))
+        registry.register(DataStoreIntField("chat.care.quietStart", "免打扰开始", "本地时间整点，与结束相同表示不设免打扰。",
+            care.flow.map { it.quietStart }, { value -> care.update { it.copy(quietStart = value) } }, 0, 23))
+        registry.register(DataStoreIntField("chat.care.quietEnd", "免打扰结束", "本地时间整点，支持跨午夜。",
+            care.flow.map { it.quietEnd }, { value -> care.update { it.copy(quietEnd = value) } }, 0, 23))
     }
 
     /**

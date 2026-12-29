@@ -208,6 +208,37 @@ class SuggestionUseCase @Inject constructor(
     fun observe(sessionId: String?, projectRoot: String?): Flow<AboutYouSnapshot> =
         store.observe(SuggestionFeedKey(sessionId, projectRoot))
 
+    suspend fun sources(session: String, root: String, text: String?, calendar: Boolean?) {
+        val parsed = text?.let(::feedUrls)
+        store.change(SuggestionFeedKey(session, root)) { feed ->
+            val urls = parsed ?: feed.subscriptions
+            feed.copy(subscriptions = urls, calendarEnabled = calendar ?: feed.calendarEnabled,
+                suggestions = feed.suggestions.filterNot { card ->
+                    card.origin?.startsWith("rss:") == true && card.origin.removePrefix("rss:") !in urls
+                })
+        }
+    }
+
+    internal suspend fun weatherCard(session: String, root: String, key: String, message: String, now: Long, midnight: Long, revision: Long) {
+        store.change(SuggestionFeedKey(session, root)) { feed ->
+            val id = stableSuggestionId(key)
+            if (!feed.enabled || feed.enableRevision != revision || id in feed.dismissedIds) return@change feed
+            val existing = feed.suggestions.firstOrNull { it.id == id }
+            val card = existing?.copy(title = message) ?: Suggestion(id, message, "", "", source = "Open-Meteo",
+                createdAt = now, origin = "weather", isNew = true, expiresAt = midnight)
+            feed.copy(suggestions = (listOf(card) + feed.suggestions.filterNot { it.origin == "weather" }).sortedWith(cardOrder))
+        }
+    }
+
+    internal suspend fun updateArticles(session: String, root: String, url: String, cards: List<Suggestion>, revision: Long) {
+        store.change(SuggestionFeedKey(session, root)) { feed ->
+            if (!feed.enabled || feed.enableRevision != revision || url !in feed.subscriptions) return@change feed
+            val merged = feed.suggestions.associateByTo(linkedMapOf()) { it.id }
+            for (card in cards) if (card.id !in feed.dismissedIds && card.origin == "rss:$url") merged.putIfAbsent(card.id, card)
+            feed.copy(suggestions = merged.values.sortedWith(cardOrder))
+        }
+    }
+
     suspend fun setEnabled(sessionId: String?, projectRoot: String?, enabled: Boolean): AboutYouSnapshot {
         val key = SuggestionFeedKey(sessionId, projectRoot)
         val snapshot = store.change(key) { feed ->
@@ -239,9 +270,22 @@ class SuggestionUseCase @Inject constructor(
             }
         }
 
-    private suspend fun scanReleases(key: SuggestionFeedKey, enableRevision: Long? = null): Boolean {
+    internal suspend fun checkCareProjects(key: SuggestionFeedKey): StarredAccount? = withContext(Dispatchers.IO) {
+        val root = key.projectRoot ?: return@withContext null
+        generators.computeIfAbsent(key) { Mutex() }.withLock {
+            val feed = store.read(key)
+            if (!feed.enabled) return@withLock null
+            val account = githubStars.read(root) ?: return@withLock null
+            if (account.accountId != feed.releaseAccountId || System.currentTimeMillis() - feed.lastReleaseCheckAt >= AUTO_RELEASE_CHECK_MS) {
+                if (!scanReleases(key, feed.enableRevision, account)) return@withLock null
+            }
+            account.takeIf { githubStars.isCurrent(root, it) }
+        }
+    }
+
+    private suspend fun scanReleases(key: SuggestionFeedKey, enableRevision: Long? = null, account: StarredAccount? = null): Boolean {
         val root = key.projectRoot ?: return false
-        val stars = githubStars.read(root) ?: return false
+        val stars = account ?: githubStars.read(root) ?: return false
         val observed = mutableMapOf<String, PublicRelease>()
         val empty = mutableSetOf<String>()
         if (!githubStars.isCurrent(root, stars)) return false
@@ -268,7 +312,27 @@ class SuggestionUseCase @Inject constructor(
         val now = System.currentTimeMillis()
         store.change(key) { current ->
             if (current.enabled && (enableRevision == null || current.enableRevision == enableRevision))
-                current.withReleases(stars, observed, empty, now).copy(lastReleaseCheckAt = now)
+                current.withReleases(stars, observed, empty, now).let { updated ->
+                    val existing = current.suggestions.mapTo(hashSetOf()) { it.id }
+                    val same = current.releaseAccountId == stars.accountId
+                    val previous = if (same) current.pushTimes.filterKeys { it in stars.repos } else emptyMap()
+                    val changes = stars.pushedAt.mapNotNull { (slug, time) ->
+                        val baseline = previous[slug] ?: return@mapNotNull null
+                        val id = stableSuggestionId("push:${stars.accountId}:$slug:$time")
+                        if (time <= baseline || time > now || id in current.dismissedIds) return@mapNotNull null
+                        Suggestion(id, slug, "", "", source = "GitHub", sourceUrl = "https://github.com/$slug",
+                            createdAt = time, origin = "push", isNew = true)
+                    }
+                    val prior = updated.suggestions.filterNot { card -> card.origin == "push" &&
+                        (!same || card.title !in stars.repos || changes.any { it.title == card.title }) }
+                    updated.copy(
+                        lastReleaseCheckAt = now,
+                        pushTimes = previous + stars.pushedAt.filter { (slug, time) -> time <= now && time > (previous[slug] ?: 0L) },
+                        suggestions = (changes + prior.map { if (it.id in existing) it else it.copy(isNew = true) }).sortedWith(cardOrder),
+                        hiddenTopics = if (current.releaseAccountId == updated.releaseAccountId) current.hiddenTopics
+                            else current.hiddenTopics.filterNot { it.startsWith("repo:") }.toSet(),
+                    )
+                }
             else current
         }
         return true
@@ -277,14 +341,23 @@ class SuggestionUseCase @Inject constructor(
     suspend fun feedback(sessionId: String?, projectRoot: String?, id: String, value: Int) =
         store.change(SuggestionFeedKey(sessionId, projectRoot)) { feed ->
             require(value in -1..1)
-            val cards = feed.suggestions.map { if (it.id == id) it.copy(feedback = value) else it }
-            feed.copy(suggestions = cards.sortedWith(cardOrder))
+            val cards = feed.suggestions.map { if (it.id == id) it.copy(feedback = value, isNew = false) else it }
+            feed.copy(suggestions = cards.sortedWith(cardOrder), localSeen = feed.localSeen + id,
+                localLikes = if (value == 1) feed.localLikes + id else feed.localLikes - id)
         }
 
-    /** 点「不感兴趣」：直接移除卡片并记下原因，后续合并不再把它加回来。 */
-    suspend fun dismiss(sessionId: String?, projectRoot: String?, id: String, reasons: List<String>) =
+    suspend fun acknowledge(sessionId: String?, projectRoot: String?, ids: Set<String>) =
         store.change(SuggestionFeedKey(sessionId, projectRoot)) { feed ->
-            if (feed.suggestions.none { it.id == id }) feed else feed.copy(
+            feed.copy(localSeen = feed.localSeen + ids, suggestions = feed.suggestions.map { if (it.id in ids) it.copy(isNew = false) else it })
+        }
+
+    suspend fun restoreTopic(sessionId: String?, projectRoot: String?, topic: String) =
+        store.change(SuggestionFeedKey(sessionId, projectRoot)) { it.copy(hiddenTopics = it.hiddenTopics - topic) }
+
+    suspend fun dismiss(sessionId: String?, projectRoot: String?, id: String, reasons: List<String>, hideTopic: Boolean = false, live: Suggestion? = null) =
+        store.change(SuggestionFeedKey(sessionId, projectRoot)) { feed ->
+            val card = feed.suggestions.firstOrNull { it.id == id } ?: live?.takeIf { it.id == id } ?: return@change feed
+            if (hideTopic) feed.copy(hiddenTopics = feed.hiddenTopics + card.topicKey) else feed.copy(
                 suggestions = feed.suggestions.filterNot { it.id == id },
                 dismissedIds = feed.dismissedIds + id,
                 dismissedReasons = (feed.dismissedReasons + reasons.map(String::trim).filter(String::isNotBlank)).takeLast(MAX_DISMISS_REASONS),
@@ -345,9 +418,11 @@ class SuggestionUseCase @Inject constructor(
             group(listOf(material.transcript, material.memorySummary))
             group(material.memoryLines)
             group(material.reminderLines)
+            if (material.todoIds.isNotEmpty()) group(material.todoIds.values.toList())
             group(material.connectorLines)
             (material.artifacts + fallback).forEach { card ->
                 group(listOf(card.artifactPath.orEmpty(), card.source, card.title, card.body, card.prompt, card.button))
+                card.connectorId?.let { group(listOf(it)) }
             }
         })
         if (!force && beforeModel.materialFingerprint == fingerprint) {
@@ -362,17 +437,27 @@ class SuggestionUseCase @Inject constructor(
         return store.change(key) { current ->
             if (current.enableRevision != enableRevision) return@change current
             val merged = current.suggestions.associateByTo(linkedMapOf()) { it.id }
-            val grounded = material.artifacts + fallback.filter { it.source == "已连接应用" }
-            for (card in grounded + composed.suggestions) {
-                val identity = card.artifactPath?.let { "artifact:$it" }
+            val grounded = material.artifacts + fallback.filter {
+                it.todoId != null || it.source == "已连接应用" || it.source == "连接器"
+            }
+            // 编号只在本次请求内有效，按证据表的同一过滤顺序还原真实待办。
+            val tasks = material.reminderLines.filter { '/' !in it && '\\' !in it && it.isNotBlank() }
+            for (candidate in grounded + composed.suggestions) {
+                val index = candidate.plan?.evidence?.takeIf { it.startsWith("[T") }
+                    ?.substringAfter("[T")?.substringBefore(']')?.toIntOrNull()
+                val taskId = index?.let { tasks.getOrNull(it - 1) }?.let { material.todoIds[it] }
+                val card = if (taskId == null) candidate else candidate.copy(todoId = taskId)
+                val identity = card.todoId?.let { "todo:$it" } ?: card.artifactPath?.let { "artifact:$it" }
                     ?: "prompt:${card.prompt.trim().replace(whitespace, " ")}"
                 val id = stableSuggestionId(identity)
                 if (id in current.dismissedIds) continue
                 val old = merged[id]
                 if (old == null) {
-                    merged[id] = card.copy(id = id, createdAt = now, feedback = 0)
-                } else if (old.plan == null && card.plan != null && old.artifactPath == null && old.sourceUrl == null) {
-                    merged[id] = card.copy(id = id, createdAt = old.createdAt, feedback = old.feedback)
+                    merged[id] = card.copy(id = id, createdAt = now, feedback = if (id in current.localLikes) 1 else 0, isNew = id !in current.localSeen)
+                } else if (old.connectorId == null && old.plan == null && old.artifactPath == null &&
+                    old.sourceUrl == null && (card.connectorId != null || card.plan != null)
+                ) {
+                    merged[id] = card.copy(id = id, createdAt = old.createdAt, feedback = old.feedback, isNew = old.isNew)
                 }
             }
             current.copy(

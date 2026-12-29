@@ -59,12 +59,15 @@ class SuggestionRepository @Inject constructor(
         val transcript: String = "",
         val artifacts: List<Suggestion> = emptyList(),
         val connectedLines: List<String> = emptyList(),
+        val connectorIds: Map<String, String> = emptyMap(),
+        val todoIds: Map<String, String> = emptyMap(),
     )
 
     suspend fun collect(sessionId: String?, projectRoot: String?): Material = withContext(Dispatchers.IO) {
         if (sessionId.isNullOrBlank() || projectRoot.isNullOrBlank()) return@withContext Material()
         if (sessions.getById(sessionId)?.workspacePath != projectRoot) return@withContext Material()
-        val rows = messages.getMessagesBySessionPaged(sessionId, 40).first().filter { it.isUsable(sessionId) }
+        val rows = messages.getMessagesBySessionPaged(sessionId, 40).first()
+            .filter { it.isUsable(sessionId) && !it.id.startsWith("care:") }
         val masker = OutboundMasker.create()
         fun clean(text: String, limit: Int): String {
             // 不截断后再匹配凭据：截在私钥中间时，残留的半截可能无法识别。
@@ -89,10 +92,12 @@ class SuggestionRepository @Inject constructor(
                 if (title.isBlank()) null else "此前检索结果标题（外部资料）：$title"
             }.distinct().take(3).toList()
         val transcript = (references + conversation.map { (role, text) -> "$role：$text" }).joinToString("\n\n")
-        val tasks = todos.getBySessionOnce(sessionId).filter { it.status in setOf("IN_PROGRESS", "PENDING") }
+        val todoIds = todos.getBySessionOnce(sessionId).filter { it.status in setOf("IN_PROGRESS", "PENDING") }
             .sortedWith(compareByDescending<TodoItemEntity> { it.status == "IN_PROGRESS" }
                 .thenByDescending { it.priority }.thenByDescending { it.updatedAt })
-            .map { clean(it.subject, 160) }.filter { it.isNotBlank() }.distinct().take(4)
+            .map { clean(it.subject, 160) to it.id }.filter { it.first.isNotBlank() }
+            .distinctBy { it.first }.take(4).toMap()
+        val tasks = todoIds.keys.toList()
         val topic = (conversation.takeLast(4).map { it.second } + tasks).joinToString("\n")
         val local = mode.currentMode() == ExecutionMode.LOCAL_PROOT
         // 推荐只取项目偏好；仅全局和独立模式都不应从旧工具结果重建项目记忆。
@@ -104,9 +109,15 @@ class SuggestionRepository @Inject constructor(
         } else emptyList()
         val statuses = mcp.statusesFor(projectRoot)
         val catalog = ConnectorLibrary.load(context).connectors
+        val configured = config.getEffectiveServersFor(projectRoot).associateBy { it.name }
+        val connectorIds = mutableMapOf<String, String>()
         val connected = statuses.filter { it.state == McpServerStatus.State.CONNECTED }.mapNotNull { server ->
+            val entry = configured[server.name]?.takeIf { it.enabled } ?: return@mapNotNull null
+            // 客户端保留完整工具清单，推荐只能引用当前工作区仍启用的那部分。
             val tools = mcp.clientFor(server.name, projectRoot)?.takeIf { it.isOpen }?.tools.orEmpty()
-            val displayName = catalog.firstOrNull { it.id == server.name }?.name ?: server.name
+                .filterNot { it.name in entry.disabledTools }
+            val connector = catalog.firstOrNull { it.id == server.name }
+            val displayName = connector?.name ?: server.name
             val names = tools.associate { McpTool.buildNamespacedName(server.name, it.name) to it.name }
             val used = rows.asReversed().firstNotNullOfOrNull { row ->
                 val name = row.toolName?.let(names::get) ?: return@firstNotNullOfOrNull null
@@ -122,19 +133,22 @@ class SuggestionRepository @Inject constructor(
                 val evidence = used?.let { (name, title) ->
                     if (title == null) "（当前会话曾成功调用 $name）" else "（$name 返回的公开条目标题：$title）"
                 }.orEmpty()
-                clean("$displayName：$capability$evidence", 240).takeIf { it.isNotBlank() }
+                clean("$displayName：$capability$evidence", 240).takeIf { it.isNotBlank() }?.also { line ->
+                    if (connector != null) connectorIds[line] = connector.id
+                }
             }
         }.take(3)
         val catalogMatches = catalog.filter { mentioned(topic, it.name) || mentioned(topic, it.id) }
-        val notConnected = if (catalogMatches.isEmpty() || connected.isNotEmpty()) emptyList() else {
-            val configured = config.getEffectiveServersFor(projectRoot).mapTo(mutableSetOf()) { it.name }
-            catalogMatches.filterNot { it.id in configured || statuses.any { status -> status.name == it.id } }
-                .take(3).map { "${it.name}：${it.about.zh.ifBlank { it.about.en }}" }
-        }
+        val notConnected = catalogMatches.filterNot { it.id in configured || statuses.any { status -> status.name == it.id } }
+            .take(3).map { app ->
+                val line = "${app.name}：${app.about.zh.ifBlank { app.about.en }}"
+                connectorIds[line] = app.id
+                line
+            }
         val artifacts = if (local) {
             suggestionArtifacts(File(projectRoot), sessionId, rows)
         } else emptyList()
-        Material(memories.take(2).joinToString("；"), memories, tasks, notConnected, transcript, artifacts, connected)
+        Material(memories.take(2).joinToString("；"), memories, tasks, notConnected, transcript, artifacts, connected, connectorIds, todoIds)
     }
 
     private fun mentioned(topic: String, name: String) = name.length >= 2 && topic.contains(name, ignoreCase = true)
@@ -152,6 +166,27 @@ class SuggestionRepository @Inject constructor(
             val public = item.text("visibility") == "public" || item.text("is_public") == "true"
             item.text("title")?.takeIf { public && it.isNotBlank() && it.length <= 160 && it.none(Char::isISOControl) }
         }
+    }
+
+    internal suspend fun interests(session: String, root: String, candidates: List<String>): List<String> = withContext(Dispatchers.IO) {
+        if (sessions.getById(session)?.workspacePath != root) return@withContext emptyList()
+        val rows = messages.getMessagesBySessionPaged(session, 40).first().filter { it.isUsable(session) }
+        val masker = OutboundMasker.create()
+        fun safe(raw: String): String {
+            if (raw.length > 16_384 || raw.contains("PRIVATE KEY-----")) return ""
+            return TextSanitizer.sanitize(masker.mask(vault.redact(MediaRedactor.redact(raw)))).take(800)
+        }
+        val inputs = rows.filter { it.role == "USER" && !it.content.startsWith(BACKGROUND_NOTIFICATION_PREFIX) }
+            .map { safe(it.content) }
+        val policy = memoryPolicy.effectiveMode(session)
+        val prefs = if (policy !in setOf(SessionMemoryMode.INDEPENDENT, SessionMemoryMode.GLOBAL_ONLY)) {
+            if (!memoryStore.isMemoryEnabled()) emptyList() else {
+                val local = if (mode.currentMode() == ExecutionMode.LOCAL_PROOT)
+                    projectPreferences(File(root), (inputs + candidates).joinToString("\n")) else emptyList()
+                (local + sessionMemories(rows)).map(::safe)
+            }
+        } else emptyList()
+        inputs + prefs + prefs
     }
 
     // 项目记忆的 list 会解析全库正文。先用文件名匹配话题，只读少量命中条目的有界文件头；不解析正文或核心档案。
@@ -206,11 +241,16 @@ class SuggestionRepository @Inject constructor(
         fun card(title: String, body: String, prompt: String, source: String) = Suggestion(
             id = suggestionId("$source:$prompt"), title = title, body = body, prompt = prompt, source = source,
         )
-        material.reminderLines.firstOrNull()?.let { add(card("跟进当前待办", it, "接着做这项待办：$it", "待办")) }
-        material.connectedLines.firstOrNull()?.let {
-            add(card("使用已连接应用", it, "结合当前任务，说明如何用这些已连接的能力：$it", "已连接应用"))
-        } ?: material.connectorLines.firstOrNull()?.let {
-            add(card("接入一个连接器", it, "帮我接入连接器：${it.substringBefore('：')}", "连接器"))
+        material.reminderLines.forEach {
+            add(card("跟进当前待办", it, "接着做这项待办：$it", "待办").copy(todoId = material.todoIds[it]))
+        }
+        material.connectedLines.forEach {
+            add(card("使用已连接应用", it, "结合当前任务，说明如何用这些已连接的能力：$it", "已连接应用")
+                .copy(connectorId = material.connectorIds[it]))
+        }
+        material.connectorLines.firstOrNull()?.let {
+            add(card("接入一个连接器", it, "帮我接入连接器：${it.substringBefore('：')}", "连接器")
+                .copy(connectorId = material.connectorIds[it]))
         }
         material.memoryLines.firstOrNull()?.let { add(card("接着之前的记忆", it, "结合当前任务，看看这条记忆可以怎么用：$it", "记忆")) }
         if (material.transcript.isNotBlank()) {

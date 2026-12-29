@@ -36,6 +36,7 @@ class MessagePersistenceUseCase @Inject constructor(
     private val agentDatabase: AgentDatabase,
     private val messageArchiveStore: MessageArchiveStore
 ) {
+    @Inject lateinit var careInterests: com.aharou.feature.agent.domain.suggestion.CareInterests
     private val json = Json { ignoreUnknownKeys = true }
 
     /** agent_messages 表变更版本号：任何写路径（含 rewind 删除、压缩标记、冷启动清理）触发递增，
@@ -147,6 +148,9 @@ class MessagePersistenceUseCase @Inject constructor(
             isContextExcluded = isContextExcluded
         )
         agentMessageDao.insert(prepareForStorage(entity))
+        if (role == MessageRole.USER && !isCompacted && !isContextExcluded && ::careInterests.isInitialized) {
+            careInterests.afterUser(sessionId, id, content)
+        }
         if (role == MessageRole.TOOL && toolImages.isNotEmpty() && attachments.none { it.isImage }) {
             messageArchiveStore.cacheToolImages(entity, toolImages)
         }

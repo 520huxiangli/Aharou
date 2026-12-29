@@ -610,6 +610,9 @@ fun AppNavigation(
     // ── 导出会话：SAF 保存文件 ──
     var pendingExportSessionId by remember { mutableStateOf<String?>(null) }
     val context = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(currentRoute, currentSessionId, currentWorkspace?.path) {
+        if (currentRoute == "chat") com.aharou.feature.agent.domain.suggestion.CareWorker.rememberChat(context, currentSessionId, currentWorkspace?.path)
+    }
     val sessionExportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
@@ -640,14 +643,9 @@ fun AppNavigation(
     val permanentDrawer = expanded
     com.aharou.deeplink.AharouDeepLinkEffect(navController, agentViewModel, drawerState, permanentDrawer)
 
-    // 侧栏出现时刷一次文件列表：本地模式兼顾 inotify 漏事件，远程模式无 inotify 则完全靠它。
-    // 不能直接盯 drawerState.isOpen：大屏常驻侧栏不走 ModalNavigationDrawer，drawerState 永远是 Closed，
-    // 那样大屏远程模式下文件树只能靠手动刷新按钮。改取「侧栏可见」：窄窗看抽屉开没开，
-    // 大屏看是否停在聊天页（侧栏只在聊天页展开）。
+    // 大屏常驻栏没有抽屉开关，改用聊天页是否可见触发文件列表刷新。
     val sidebarVisible = if (permanentDrawer) currentRoute == "chat" else drawerState.isOpen
-    LaunchedEffect(sidebarVisible) {
-        if (sidebarVisible) agentViewModel.refreshBrowse()
-    }
+    LaunchedEffect(sidebarVisible) { if (sidebarVisible) agentViewModel.refreshBrowse() }
 
     // 右栏工作台：大屏下编辑器 / 终端 / Git 与聊天并排，窄窗仍走全屏路由。
     var paneKind by rememberSaveable { mutableStateOf(WorkbenchPaneKind.NONE) }
@@ -786,7 +784,7 @@ fun AppNavigation(
             sessions = sessions, workspaces = allWorkspaces,
             sessionListLoaded = agentViewModel.sessionListLoaded.collectAsStateWithLifecycle().value,
             currentWorkspacePath = currentWorkspace?.path ?: "",
-            currentSessionId = currentSessionId,
+            currentSessionId = currentSessionId, sidebarVisible = sidebarVisible,
             agentStates = agentStates,
             awaitingPermissionSessionIds = awaitingPermissionSessionIds,
             subSessionsByParent = subSessionsByParent,
@@ -819,18 +817,10 @@ fun AppNavigation(
                     if (!ok) toastFileOpFailed(context, R.string.file_browser_delete_failed)
                 }
             },
-            onCopyEntry = { path, name ->
-                agentViewModel.copyBrowseEntry(path, name)
-            },
-            onCutEntry = { path, name ->
-                agentViewModel.cutBrowseEntry(path, name)
-            },
-            onAddToInput = { path ->
-                agentViewModel.attachWorkspaceEntryToInput(path)
-            },
-            onPasteEntry = { targetDir, onResult ->
-                agentViewModel.pasteBrowseEntry(targetDir, onResult)
-            },
+            onCopyEntry = { path, name -> agentViewModel.copyBrowseEntry(path, name) },
+            onCutEntry = { path, name -> agentViewModel.cutBrowseEntry(path, name) },
+            onAddToInput = { path -> agentViewModel.attachWorkspaceEntryToInput(path) },
+            onPasteEntry = { targetDir, onResult -> agentViewModel.pasteBrowseEntry(targetDir, onResult) },
             onClearClipboard = { agentViewModel.clearBrowseClipboard() },
             onPasteOverwrite = { agentViewModel.pasteBrowseEntryOverwrite() },
             onCancelPasteOverwrite = { agentViewModel.clearPasteConflict() },
@@ -851,6 +841,13 @@ fun AppNavigation(
             onNavigateToSettings = {
                 navController.navigate("settings")
                 if (!permanentDrawer) scope.launch { drawerState.snapTo(DrawerValue.Closed) }
+            },
+            onConnectorDraft = { sid, root, name ->
+                if (sid == agentViewModel.currentSessionId.value && root == workspaceViewModel.current.value?.path) {
+                    val draft = agentViewModel.inputDraftOf(sid)
+                    agentViewModel.updateInputDraft(draft + (if (draft.isBlank() || draft.last().isWhitespace()) "" else " ") + name + " ")
+                    if (!permanentDrawer) scope.launch { drawerState.close() }
+                }
             },
             onSuggestionSend = { sid, root, text ->
                 if (sid == agentViewModel.currentSessionId.value && root == workspaceViewModel.current.value?.path) {

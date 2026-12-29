@@ -5,8 +5,12 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.aharou.R
 import com.aharou.feature.agent.domain.mcp.McpConfigRepository
+import com.aharou.feature.agent.domain.mcp.McpManager
 import com.aharou.feature.agent.domain.mcp.McpScope
 import com.aharou.feature.agent.domain.mcp.McpServerEntry
+import com.aharou.feature.agent.domain.mcp.McpServerStatus
+import com.aharou.feature.agent.domain.mcp.McpToolDescriptor
+import com.aharou.feature.workspace.data.repository.WorkspaceRepository
 import com.aharou.feature.connectors.data.ConnectorInstaller
 import com.aharou.feature.connectors.domain.Connector
 import com.aharou.feature.connectors.domain.ConnectorLibrary
@@ -34,13 +38,52 @@ class ConnectorsViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     private val installer: ConnectorInstaller,
     private val deviceFlowClient: GitHubDeviceFlowClient,
-    configRepository: McpConfigRepository
+    configRepository: McpConfigRepository,
+    private val manager: McpManager,
+    private val workspaces: WorkspaceRepository,
 ) : ViewModel() {
 
     val catalog: List<Connector> = ConnectorLibrary.load(context).connectors
 
-    val installed: StateFlow<List<McpServerEntry>> = configRepository.effectiveEntriesFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    val statuses get() = manager.statuses
+
+    val workspace get() = workspaces.current
+
+    fun activeIn(projectRoot: String): Boolean = projectRoot.isNotBlank() &&
+        workspaces.current.value?.path == projectRoot && manager.activeWorkspacePath == projectRoot
+
+    fun tools(root: String, entry: McpServerEntry): List<McpToolDescriptor> {
+        if (!activeIn(root) || !entry.server.enabled) return emptyList()
+        val name = entry.server.name
+        if (manager.statusesFor(root).none { it.name == name && it.state == McpServerStatus.State.CONNECTED }) return emptyList()
+        val client = manager.clientFor(name, root)?.takeIf { it.isOpen } ?: return emptyList()
+        return client.tools.filterNot { it.name in entry.server.disabledTools }
+    }
+
+    private val _reconnecting = MutableStateFlow<Set<Pair<String, String>>>(emptySet())
+    val reconnecting = _reconnecting.asStateFlow()
+
+    fun reconnect(root: String, name: String) {
+        val key = root to name
+        if (!activeIn(root) || key in _reconnecting.value) return
+        _reconnecting.value += key
+        viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { manager.reloadServerStatus(root, name) }
+                if (activeIn(root)) _error.value = if (result?.state == McpServerStatus.State.CONNECTED) null
+                    else context.getString(R.string.mcp_connection_failed)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (activeIn(root)) _error.value = context.getString(R.string.mcp_connection_failed)
+            } finally {
+                _reconnecting.value -= key
+            }
+        }
+    }
+
+    val installed: StateFlow<List<McpServerEntry>?> = configRepository.effectiveEntriesFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0), null)
 
     /** 上一次接入失败的说明；接入走的是凭据库与配置文件，两者都可能抛（如 VaultError），不能不吭声。 */
     private val _error = MutableStateFlow<String?>(null)

@@ -20,7 +20,21 @@ In remote SSH mode an extra line appears below the title bar: the SSH connection
 
 Tap the menu button at the top-left, or swipe right from the left edge of the screen. The three tabs are **Sessions**, **Files** and **Recommended**.
 
+### Proactive reminders
+
+Open **Recommended → Source → Proactive reminders**. Reminders go to the last regular chat you opened, never to a bot bridge or child session. You can reply in that chat. Turn off recommendations for the session or disable reminders globally to stop delivery. Quiet hours default to 23:00–08:00 local time. Busy chats defer delivery. Notifications require system permission. Android can delay checks; these are not exact alarms.
+
+Set a city for evening checks of tomorrow’s weather. A blank city skips weather without using location. Optional sources include birthday, calendar times with calendar permission, recent failed automations, priority tasks unchanged for a day, breaks after extended use, public starred GitHub projects, and public feeds. Remote updates are normally checked hourly. First observations set a baseline. Local keyword matching compares new article titles with recent user messages and permitted preference summaries. Even without feeds, recent connector suggestions can surface when you have shown interest in an app. Chat and memory are not sent to feed sites. Reply **Not interested** directly after a recommendation to mute its topics, sites or repositories across chats. Restore them in Source. Reminders do not start a model call but become part of subsequent chat history.
+
 ### Recommended
+
+Open **Source** in an existing chat, even before sending a message. Add public HTTPS RSS or Atom URLs, one per line, without credentials, queries or fragments. Use direct feed URLs. Remove a line and save to unsubscribe. Opening the page checks for updates. Failed requests keep cached articles. Summaries come from the feed; open the original in your browser.
+
+Pending tasks and failed automations in scope update independently. Public starred GitHub repositories can show a push after their initial baseline, separately from stable releases. Enable calendar access to see timed events starting in the next 24 hours. Event titles are neither saved in recommendation history nor sent to the model. **New** opens and acknowledges a batch, **Helpful** filters likes, and **Restore** brings back hidden topics.
+
+Choose **Browse connectors** to find, connect or manage apps without leaving the sidebar. The GitHub hint and app cards with this button prefill the search. Filter by connection status or search by name, ID or description. **Enabled** alone does not mean the connection succeeded. Open a connected app with available tools and choose **Add to input** to append its name to the current draft. Open the tool count to search available tools and insert an individual tool name with the app name. Use Details to preview authentication and documentation, or reconnect a failed app separately. This neither sends the message nor reads app content.
+
+A conversation can suggest both connected and new apps. Linked setup cards hide after configuration. Linked usage cards hide when the app is unavailable, keeping their feedback.
 
 When recommendations are enabled, a successful turn with a substantial new result can generate cards in the background. You don't need to open the sidebar. The same material won't trigger another automatic generation. Existing cards and feedback are kept.
 

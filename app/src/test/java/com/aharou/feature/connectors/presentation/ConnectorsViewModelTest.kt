@@ -4,6 +4,16 @@ import android.content.Context
 import com.aharou.R
 import com.aharou.feature.agent.domain.mcp.McpConfigRepository
 import com.aharou.feature.agent.domain.mcp.McpScope
+import com.aharou.feature.agent.domain.mcp.McpServerStatus
+import com.aharou.feature.agent.domain.mcp.McpServerConfig
+import com.aharou.feature.agent.domain.mcp.McpServerEntry
+import com.aharou.feature.agent.domain.mcp.McpToolDescriptor
+import com.aharou.feature.agent.domain.mcp.McpManager
+import com.aharou.feature.agent.domain.mcp.McpClient
+import com.aharou.feature.workspace.data.repository.WorkspaceRepository
+import com.aharou.feature.workspace.domain.model.Workspace
+import kotlinx.coroutines.flow.MutableStateFlow
+import io.mockk.coVerify
 import com.aharou.feature.connectors.data.ConnectorInstaller
 import com.aharou.feature.connectors.domain.Connector
 import com.aharou.feature.connectors.domain.ConnectorAuth
@@ -32,6 +42,52 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ConnectorsViewModelTest {
+    @Test fun `配置和连接状态不同步时不误报已连接`() {
+        val connected = McpServerStatus.State.CONNECTED
+        assertEquals(ConnectorFilter.ABSENT, connectorFilter(null, connected))
+        assertEquals(ConnectorFilter.DISABLED, connectorFilter(false, connected))
+        assertEquals(ConnectorFilter.ENABLED, connectorFilter(true, null))
+        assertEquals(ConnectorFilter.CONNECTING, connectorFilter(true, McpServerStatus.State.CONNECTING))
+        assertEquals(ConnectorFilter.FAILED, connectorFilter(true, McpServerStatus.State.FAILED))
+        assertEquals(ConnectorFilter.CONNECTED, connectorFilter(true, connected))
+    }
+
+    @Test fun `工具过滤和单项重连不跨工作区`() = runTest {
+        val context = mockk<Context>()
+        val config = mockk<McpConfigRepository>()
+        val manager = mockk<McpManager>()
+        val client = mockk<McpClient>()
+        val workspaces = mockk<WorkspaceRepository>()
+        val workspace = mockk<Workspace>()
+        val entry = McpServerEntry(McpServerConfig(name = "demo", disabledTools = setOf("hidden")), McpScope.PROJECT)
+        every { workspace.path } returns "/a"
+        every { workspaces.current } returns MutableStateFlow<Workspace?>(workspace)
+        every { config.effectiveEntriesFlow } returns emptyFlow()
+        every { manager.activeWorkspacePath } returns "/a"
+        every { manager.statusesFor("/a") } returns listOf(McpServerStatus("demo", McpServerStatus.State.CONNECTED))
+        every { manager.clientFor("demo", "/a") } returns client
+        every { client.isOpen } returns true
+        every { client.tools } returns listOf(McpToolDescriptor("visible"), McpToolDescriptor("hidden"))
+        every { context.getString(R.string.mcp_connection_failed) } returns "failed"
+        coEvery { manager.reloadServerStatus("/a", "demo") } returns McpServerStatus("demo", McpServerStatus.State.FAILED)
+        mockkObject(ConnectorLibrary)
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            every { ConnectorLibrary.load(context) } returns ConnectorCatalog()
+            val vm = ConnectorsViewModel(context, mockk(), mockk(), config, manager, workspaces)
+            assertEquals(listOf("visible"), vm.tools("/a", entry).map { it.name })
+            assertEquals(emptyList<McpToolDescriptor>(), vm.tools("/b", entry))
+            vm.reconnect("/b", "demo")
+            vm.reconnect("/a", "demo")
+            assertEquals("failed", vm.error.filterNotNull().first())
+            coVerify(exactly = 1) { manager.reloadServerStatus("/a", "demo") }
+            coVerify(exactly = 0) { manager.reloadServerStatus("/b", any()) }
+        } finally {
+            Dispatchers.resetMain()
+            unmockkObject(ConnectorLibrary)
+        }
+    }
+
     @Test fun `保存失败中止授权并向管理页与设备码弹窗反馈`() = runTest {
         val context = mockk<Context>()
         every { context.getString(R.string.file_save_failed_toast) } returns "save-error"
@@ -50,7 +106,7 @@ class ConnectorsViewModelTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         try {
             every { ConnectorLibrary.load(context) } returns ConnectorCatalog()
-            val model = ConnectorsViewModel(context, installer, device, repository)
+            val model = ConnectorsViewModel(context, installer, device, repository, mockk(), mockk())
             assertNull(model.prepareOAuth(connector))
             assertEquals("save-error", model.error.value)
             model.consumeError()

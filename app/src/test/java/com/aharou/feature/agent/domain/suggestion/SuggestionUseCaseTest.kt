@@ -151,6 +151,20 @@ class SuggestionUseCaseTest {
         coVerify(exactly = 1) { composer.compose(session, any(), any()) }
     }
 
+    @Test fun setupAndConnectedCardsSurviveCompositionWithoutLosingFeedback() = runTest {
+        val setup = Suggestion("a", "Setup", "A", "Set up A", source = "连接器", connectorId = "a")
+        val connected = Suggestion("b", "Use", "B", "Use B", source = "已连接应用", connectorId = "b")
+        every { repository.fallback(any()) } returns listOf(setup, connected)
+        val cards = useCase.generate(session, root, revision = 1L).suggestions
+        assertEquals(setOf("a", "b"), cards.map { it.connectorId }.toSet())
+        val first = cards.single { it.connectorId == "a" }
+        useCase.feedback(session, root, first.id, 1)
+        useCase.dismiss(session, root, cards.single { it.connectorId == "b" }.id, emptyList())
+        val refreshed = useCase.generate(session, root, force = true).suggestions.single()
+        assertTrue(first.isNew)
+        assertEquals(first.copy(feedback = 1, isNew = false), refreshed)
+    }
+
     @Test fun newerEventWithSameMaterialSkipsModelButChangedMaterialAndManualRefreshRegenerate() = runTest {
         val initial = useCase.generate(session, root, revision = 1L)
         val unchanged = useCase.generate(session, root, revision = 2L)
@@ -273,6 +287,53 @@ class SuggestionUseCaseTest {
         assertEquals(first.release.url, card.sourceUrl)
         assertTrue(card.title.endsWith("· v1.0"))
         assertTrue(snapshot.releaseEmpty.isEmpty())
+    }
+
+    @Test fun independentSourcesDoNotNeedMessagesAndRespectCompletionAndPrivacy() = runTest {
+        val todo = card("work").copy(id = "task", todoId = "1", isNew = true)
+        val event = card("").copy(id = "event", origin = "calendar", eventTime = 100L, isNew = true)
+        val snapshot = AboutYouSnapshot(calendarEnabled = true)
+        assertEquals(listOf(event, todo), snapshot.visibleSuggestions(listOf(todo), listOf(event)))
+        assertTrue(snapshot.copy(calendarEnabled = false).visibleSuggestions(emptyList(), listOf(event)).isEmpty())
+        assertTrue(snapshot.copy(suggestions = listOf(todo)).visibleSuggestions(emptyList(), emptyList()).isEmpty())
+        useCase.dismiss(session, root, event.id, emptyList(), hideTopic = true, live = event)
+        assertEquals(setOf(event.topicKey), feeds.getValue(key).hiddenTopics)
+        assertTrue(feeds.getValue(key).suggestions.isEmpty())
+        assertTrue(useCase.observe("other", root).first().hiddenTopics.isEmpty())
+        useCase.restoreTopic(session, root, event.topicKey)
+        assertTrue(feeds.getValue(key).hiddenTopics.isEmpty())
+        coVerify(exactly = 0) { composer.compose(any(), any(), any()) }
+    }
+
+    @Test fun publicFeedsParsePlainTextAndIgnoreLateUnsubscribedResponses() = runTest {
+        val url = "https://example.invalid/feed"
+        val items = parsePublicFeed("<rss><channel><item><title>A</title><link>/a</link><description>&lt;b&gt;news&lt;/b&gt;</description></item></channel></rss>", url)
+        val entry = items.single()
+        assertEquals("news", entry.body)
+        assertEquals("https://example.invalid/a", entry.sourceUrl)
+        assertTrue(entry.prompt.isEmpty())
+        assertEquals(entry.id, parsePublicFeed("<feed><entry><title>A</title><link href='/a'/></entry></feed>", url).single().id)
+        useCase.sources(session, root, url, false)
+        repeat(2) { useCase.updateArticles(session, root, url, items, 0) }
+        assertEquals(entry, feeds.getValue(key).suggestions.single())
+        useCase.acknowledge(session, root, setOf(entry.id))
+        assertFalse(feeds.getValue(key).suggestions.single().isNew)
+        useCase.sources(session, root, "", null)
+        useCase.updateArticles(session, root, url, items, 0)
+        assertTrue(feeds.getValue(key).suggestions.isEmpty())
+        coVerify(exactly = 0) { repository.collect(any(), any()) }
+    }
+
+    @Test fun pushedAtUsesFirstReadingAsBaselineAndIsNotARelease() = runTest {
+        val slug = "sample/project"
+        fun starsAt(account: Long, time: Long) = StarredAccount(account, setOf(slug)).apply { pushedAt = mapOf(slug to time) }
+        coEvery { stars.read(root) } returnsMany listOf(starsAt(1, 10), starsAt(1, 11), starsAt(2, 12))
+        useCase.refreshReleases(session, root, true)
+        assertTrue(feeds.getValue(key).suggestions.isEmpty())
+        useCase.refreshReleases(session, root, true)
+        assertEquals("push", feeds.getValue(key).suggestions.single().origin)
+        useCase.refreshReleases(session, root, true)
+        assertTrue(feeds.getValue(key).suggestions.isEmpty())
     }
 
     @Test fun dismissRemovesCardAndPreventsItComingBack() = runTest {

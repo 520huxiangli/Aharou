@@ -554,6 +554,8 @@ class AIEditorApp : Application(), Configuration.Provider {
         subAgentTaskTracker.start(appScope)
         // 定时任务：启动时排好周期检查（无启用任务则取消），并投递一次「应用启动」触发。
         appScope.launch {
+            runCatching { com.aharou.feature.agent.domain.suggestion.CareWorker.schedule(this@AIEditorApp) }
+                .onFailure { FileLogger.w(TAG, "主动关心调度初始化失败", it) }
             runCatching { scheduledTaskScheduler.ensureScheduled(this@AIEditorApp) }
                 .onFailure { FileLogger.e("AIEditorApp", "定时任务调度初始化失败", it) }
             runCatching { scheduledInAppTimer.start() }

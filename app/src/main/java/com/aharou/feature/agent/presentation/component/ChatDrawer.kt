@@ -144,6 +144,7 @@ fun ChatDrawerContent(
     workspaces: List<Workspace> = emptyList(),
     currentWorkspacePath: String = "",
     currentSessionId: String?,
+    sidebarVisible: Boolean,
     agentStates: Map<String, AgentUIState>,
     awaitingPermissionSessionIds: Set<String> = emptySet(),
     onSelect: (ChatSession) -> Unit,
@@ -177,6 +178,7 @@ fun ChatDrawerContent(
     onClearClipboard: () -> Unit,
     onNavigateToBrowser: (() -> Unit)? = null,
     onNavigateToSettings: () -> Unit,
+    onConnectorDraft: (String, String, String) -> Unit,
     onSuggestionSend: (String, String, String) -> Unit,
     onSuggestionArtifact: (String, String, String) -> Unit,
     searchQuery: String,
@@ -377,8 +379,12 @@ fun ChatDrawerContent(
                     readAt = readAt
                 )
                 2 -> GuessYouLikeTab(
+                    sidebarVisible = sidebarVisible,
                     sessionId = currentSessionId,
                     projectRoot = currentWorkspacePath,
+                    onConnectorDraft = { name ->
+                        currentSessionId?.let { onConnectorDraft(it, currentWorkspacePath, name) }
+                    },
                     onSend = { prompt ->
                         currentSessionId?.let { onSuggestionSend(it, currentWorkspacePath, prompt) }
                     },
