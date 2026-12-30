@@ -25,8 +25,11 @@ import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.aharou.R
@@ -54,12 +57,13 @@ fun VerticalSplitHandle(
     val dragging by interactionSource.collectIsDraggedAsState()
     val description = stringResource(R.string.workbench_split_handle)
     Box(
-        modifier = modifier
+        modifier = Modifier
             .offset {
                 val touchWidthPx = HandleTouchWidth.roundToPx()
                 val dividerWidthPx = DividerWidth.roundToPx()
                 IntOffset(x = anchorX - (touchWidthPx - dividerWidthPx) / 2, y = 0)
             }
+            .then(modifier)
             .fillMaxHeight()
             .width(HandleTouchWidth)
             .semantics { contentDescription = description }
@@ -130,12 +134,21 @@ fun SplitPaneLayout(
             }
         }
         if (paneOpen && leftPaneWidthPx > 0) {
+            fun adjustSplit(value: Float): Boolean {
+                if (!value.isFinite()) return false
+                val next = value.coerceIn(minSplit, maxSplit)
+                if (next == paneSplit) return false
+                onSplitChange(next)
+                return true
+            }
             VerticalSplitHandle(
                 anchorX = leftPaneWidthPx,
                 onDragDelta = { dx ->
-                    if (rowWidthPx > 0) {
-                        onSplitChange((paneSplit + dx / rowWidthPx).coerceIn(minSplit, maxSplit))
-                    }
+                    if (rowWidthPx > 0) adjustSplit(paneSplit + dx / rowWidthPx)
+                },
+                modifier = Modifier.semantics {
+                    progressBarRangeInfo = ProgressBarRangeInfo(paneSplit, minSplit..maxSplit)
+                    setProgress { adjustSplit(it) }
                 }
             )
         }

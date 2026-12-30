@@ -27,7 +27,7 @@ TOTAL_LIMIT = 24000
 
 LEADING_COMMENT = re.compile(r"^<!--\s*(.*?)\s*-->\s*")
 INDEX_HEADER = "按需规则 (rules)（名称: 何时使用）："
-INDEX_FOOTER = "\n本轮已注入的规则直接遵循；其余匹配项按清单名称用 `loadRule` 补取。"
+INDEX_FOOTER = "\n本轮已注入的规则直接遵循。仅当 `loadRule` 本轮可用时，才按清单名称补取其余匹配规则。"
 
 
 def char_count(path: Path) -> int:

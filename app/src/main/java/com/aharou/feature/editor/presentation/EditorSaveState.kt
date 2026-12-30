@@ -10,6 +10,7 @@ import com.aharou.feature.agent.domain.container.ContainerProfile
 import com.aharou.feature.agent.domain.container.ContainerProfileResolver
 import com.aharou.feature.agent.domain.container.ContainerWorkspaceKeys
 import com.aharou.feature.agent.domain.container.RemoteSshConnection
+import com.aharou.feature.editor.domain.TextFileFormat
 import com.aharou.feature.settings.data.repository.ContainerSettingsRepository
 import com.aharou.feature.settings.data.repository.ExecutionMode
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -26,13 +27,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
+data class EditorFileBaseline(val fingerprint: String?, val format: TextFileFormat)
+
 data class EditorSaveRequest(
     val workspaceRoot: String,
     val workspaceIdentity: String,
     val generation: Long,
     val id: Long,
     val path: String,
-    val content: String
+    val content: String,
+    val baseline: EditorFileBaseline? = null
 )
 
 sealed interface SaveResult {

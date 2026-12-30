@@ -36,7 +36,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -81,6 +84,7 @@ internal fun CollapsibleGroupHeader(
         modifier = modifier
             .fillMaxWidth()
             .clickable(onClick = onToggle)
+            .heightIn(min = LocalViewConfiguration.current.minimumTouchTargetSize.height)
             .padding(start = Spacing.md, end = Spacing.sm, top = Spacing.sm, bottom = Spacing.xs),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -118,7 +122,10 @@ fun SettingsGroupHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .let { if (onToggle != null) it.clickable(onClick = onToggle) else it }
+            .let {
+                if (onToggle == null) it else it.clickable(onClick = onToggle)
+                    .heightIn(min = LocalViewConfiguration.current.minimumTouchTargetSize.height)
+            }
             .padding(start = Spacing.md, end = Spacing.sm, top = Spacing.lg, bottom = Spacing.sm),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -212,8 +219,15 @@ fun SettingsRow(
 ) {
     val baseModifier = modifier
         .fillMaxWidth()
-        .let { if (onClick != null && enabled) it.pressFeedback(onClick) else it }
-        .padding(horizontal = Spacing.lg, vertical = 11.dp)
+        .let {
+            when {
+                !enabled -> it.semantics(mergeDescendants = true) { disabled() }
+                onClick != null -> it.pressFeedback(onClick)
+                else -> it
+            }
+        }
+        .heightIn(min = LocalViewConfiguration.current.minimumTouchTargetSize.height)
+        .padding(horizontal = Spacing.lg, vertical = Spacing.sm)
     Row(
         modifier = baseModifier.alpha(if (enabled) 1f else 0.5f),
         verticalAlignment = Alignment.CenterVertically
@@ -227,7 +241,10 @@ fun SettingsRow(
             )
             Spacer(Modifier.width(Spacing.md))
         }
-        Column(modifier = Modifier.weight(1f)) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(Spacing.xs)
+        ) {
             Text(
                 text = title,
                 style = MaterialTheme.typography.bodyLarge,
@@ -242,7 +259,10 @@ fun SettingsRow(
                 )
             }
         }
-        trailing?.invoke(this)
+        if (trailing != null) {
+            Spacer(Modifier.width(Spacing.sm))
+            trailing()
+        }
         if (onClick != null && enabled) {
             Spacer(Modifier.width(Spacing.xs))
             Icon(
@@ -306,10 +326,9 @@ fun ModelSearchField(
         color = MaterialTheme.semanticColors.capsuleSurface
     ) {
         Row(
-            // 行高固定：尾部控件（清除按钮的 IconButton 自带最小触摸目标）可能比正文行高更高，
-            // 若由内容撑高，有无尾部控件时高度不一致，输入后整条搜索框会突然变高。
+            // 预留清除按钮的触摸高度，避免输入第一个字时搜索框突然变高。
             modifier = Modifier
-                .heightIn(min = 40.dp)
+                .heightIn(min = LocalViewConfiguration.current.minimumTouchTargetSize.height)
                 .padding(horizontal = Spacing.md),
             verticalAlignment = Alignment.CenterVertically
         ) {

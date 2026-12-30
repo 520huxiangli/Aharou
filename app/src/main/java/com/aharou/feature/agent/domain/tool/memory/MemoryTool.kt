@@ -43,6 +43,16 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 
+internal fun MemoryRepository.matchedFields(memory: Memory, terms: Set<String>): String {
+    val index = termIndexOf(memory)
+    return buildList {
+        if (terms.any(index.keywordTerms::contains)) add("关键词")
+        if (terms.any(index.nameTerms::contains)) add("名称")
+        if (terms.any(index.descriptionTerms::contains)) add("摘要")
+        if (terms.any(index.contentTerms::contains)) add("正文")
+    }.joinToString("、")
+}
+
 class MemoryTool @Inject constructor(
     private val memoryRepository: MemoryRepository,
     private val aharouMemory: com.aharou.core.memory.AharouMemoryStore,
@@ -100,7 +110,7 @@ class MemoryTool @Inject constructor(
             "sync=立刻把记忆同步到用户配置的仓库（返回收上的文件清单与跳过/失败分类）；" +
             "stats=使用统计、冷记忆清单与常驻正文预算占用；undo=回滚到最近一次归档；" +
             "compact=整理合并同主题碎片记忆；distill=立刻执行一次记忆蒸馏；recall_test=只读测试某句话会召回哪些记忆及是否常驻）。" +
-            "发现新的用户偏好、项目约定或架构决策时主动记录。" +
+            "search 返回摘要和命中字段，减词命中仅供参考。模式允许时查重记录已确认的长期偏好、约定或决策。" +
             "覆盖已有条目前必须带上 read 返回的 version（乐观锁）：版本不一致会拒绝写入并回你最新正文，合并后重试。"
 
     /** edits 数组单个元素的结构，供 function-calling 的 items schema，语义与 editFile 一致。 */
@@ -358,11 +368,13 @@ class MemoryTool @Inject constructor(
         }
         // 候选取全量后交给仓储层排序：IDF 加权 + 时间衰减，噪声（只有 bigram 碎片命中）在那边被挡掉。
         val candidates = memoryRepository.listMemories(projectRoot, scope)
+        var effectiveQuery: String = query
         var matched = memoryRepository.searchMemories(query, candidates, limit)
         if (matched.isEmpty()) {
             // 一次不中就减词重试，不要直接向模型报「没有」——用户用的词往往比记忆里的长。
             val relaxed = relaxedQueryOf(query)
             if (relaxed.isNotBlank()) {
+                effectiveQuery = relaxed
                 matched = memoryRepository.searchMemories(relaxed, candidates, limit)
             }
         }
@@ -370,14 +382,17 @@ class MemoryTool @Inject constructor(
         if (matched.isEmpty()) {
             return ToolResult.Success(JsonPrimitive("没有匹配「$query」的记忆。可先用 action=list 看全部名称。"))
         }
+        val terms = memoryRepository.termsOf(effectiveQuery).toSet()
+        val matchLabel = if (effectiveQuery == query) "匹配" else "减词后匹配（仅作线索）"
         val text = matched.joinToString("\n") { m ->
+            val fields = memoryRepository.matchedFields(m, terms)
             val kws = if (m.keywords.isEmpty()) "" else " [关键词: ${m.keywords.joinToString(", ")}]"
             // 过期的短期记忆不进注入，但仍在库里、能搜到：不标注的话模型会把它当现行知识用。
             val expired = if (memoryRepository.isExpired(m)) "/已过期" else ""
-            "- ${m.name} (${m.scope.name.lowercase()}/${m.type.key}${if (m.pending) "/待确认" else ""}$expired): ${m.description}$kws"
+            "- ${m.name} (${m.scope.name.lowercase()}/${m.type.key}${if (m.pending) "/待确认" else ""}$expired) [命中字段: $fields]: ${m.description}$kws"
         }
         return ToolResult.Success(
-            JsonPrimitive("匹配「$query」的记忆（最多 $limit 条）：\n$text\n\n用 action=read + name=<名称> + scope=<作用域> 取完整正文。")
+            JsonPrimitive("$matchLabel「$effectiveQuery」的记忆（最多 $limit 条）：\n$text\n\n用 action=read + name=<名称> + scope=<作用域> 取完整正文。")
         )
     }
 

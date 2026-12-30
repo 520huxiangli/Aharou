@@ -25,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -140,18 +141,22 @@ private fun FallbackNoticeBar(notice: ProviderFallbackNotice, onDismiss: () -> U
 @Composable
 internal fun ChatContinuePrompt(viewModel: AIAgentViewModel) {
     val tail by viewModel.resumableTail.collectAsStateWithLifecycle()
-    val latest = rememberLastNonNull(tail)
+    val sessionId by viewModel.currentSessionId.collectAsStateWithLifecycle()
+    val current = tail?.takeIf { it.sessionId == sessionId }
     AnimatedVisibility(
-        visible = tail != null,
+        visible = current != null,
         enter = fadeIn() + expandVertically(),
         exit = fadeOut() + shrinkVertically()
     ) {
-        latest?.let { current -> ContinueInterruptedRow { viewModel.continueInterrupted(current) } }
+        // 换提示时销毁旧点击手势，避免按下和抬起分别落在两个会话。
+        key(current) {
+            ContinueInterruptedRow(enabled = current != null) { current?.let(viewModel::continueInterrupted) }
+        }
     }
 }
 
 @Composable
-private fun ContinueInterruptedRow(onContinue: () -> Unit) {
+private fun ContinueInterruptedRow(enabled: Boolean, onContinue: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -177,7 +182,7 @@ private fun ContinueInterruptedRow(onContinue: () -> Unit) {
         Surface(
             modifier = Modifier
                 .clip(continueShape)
-                .clickable(onClick = onContinue),
+                .clickable(enabled = enabled, onClick = onContinue),
             shape = continueShape,
             color = MaterialTheme.colorScheme.primary,
             contentColor = MaterialTheme.colorScheme.onPrimary

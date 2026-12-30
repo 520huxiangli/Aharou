@@ -6,17 +6,24 @@ import com.aharou.feature.settings.domain.model.AIProviderConfig
 import com.aharou.feature.settings.domain.model.ProviderType
 import com.aharou.feature.settings.domain.repository.AIProviderRepository
 import com.aharou.feature.settings.domain.service.ModelCostCalculator
+import java.time.Instant
+import java.time.ZoneId
+import java.time.temporal.ChronoUnit
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -27,8 +34,7 @@ import kotlinx.coroutines.withContext
  * 从 `SettingsViewModel` 里整块搬出来：这部分自己订阅 Room 的调用记录，和设置页其余开关
  * 没有耦合，搬走后主 ViewModel 少 30 个符号。
  *
- * 生命周期：单例常驻，聚合在 [ensureStarted] 后才开始收集（设置页首次进 Token 统计时调用），
- * 避免 App 启动就挂着一串 Room Flow。
+ * 统计页持有 [ensureStarted] 返回的任务，离开时取消；单例只保留筛选条件和上次的结果。
  */
 @Singleton
 class TokenStatsController @Inject constructor(
@@ -38,7 +44,7 @@ class TokenStatsController @Inject constructor(
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var started = false
+    private var statsJob: Job? = null
 
     private val _period = MutableStateFlow(TokenStatsPeriod.LAST_7_DAYS)
     private val _state = MutableStateFlow(TokenStatsUiState())
@@ -56,19 +62,24 @@ class TokenStatsController @Inject constructor(
     @Volatile
     private var providerCache: List<AIProviderConfig> = emptyList()
 
-    fun ensureStarted() {
-        if (started) return
-        started = true
-        scope.launch {
+    @Synchronized
+    fun ensureStarted(): Job {
+        val previous = statsJob
+        if (previous != null && previous.isActive) return previous
+        return scope.launch {
+            previous?.join()
             combine(
                 _period,
                 _filterProviderId,
                 _filterModel
             ) { period, filterProviderId, filterModel ->
                 Triple(period, filterProviderId, filterModel)
-            }.flatMapLatest { (period, filterProviderId, filterModel) ->
-                val start = period.startMillis(System.currentTimeMillis())
-                val tz = java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()).toLong()
+            }.flatMapLatest { (period, provider, model) ->
+                tokenStatsWindows(period).map { Triple(it, provider, model) }
+            }.flatMapLatest { (window, filterProviderId, filterModel) ->
+                val period = window.period
+                val start = window.start
+                val tz = window.offsetMillis
                 combine(
                     combine(
                         if (period == TokenStatsPeriod.TODAY) {
@@ -105,8 +116,9 @@ class TokenStatsController @Inject constructor(
                     // 明细分页：页号或总数变化时重查当前页，其余聚合不重复计算
                     combine(_callsPage, llmCallRecordDao.getCallsCount(start, filterProviderId, filterModel)) { page, total -> page to total }
                         .flatMapLatest { (page, total) ->
-                            llmCallRecordDao.getRecentCalls(start, CALLS_PAGE_SIZE, page * CALLS_PAGE_SIZE, filterProviderId, filterModel)
-                                .map { calls -> Triple(calls, total, page) }
+                            val safePage = page.coerceAtMost((total - 1).coerceAtLeast(0) / CALLS_PAGE_SIZE)
+                            llmCallRecordDao.getRecentCalls(start, CALLS_PAGE_SIZE, safePage * CALLS_PAGE_SIZE, filterProviderId, filterModel)
+                                .map { calls -> Triple(calls, total, safePage) }
                         },
                     // 可选筛选选项列表（全局不限过滤条件时的渠道与模型列表）
                     combine(
@@ -124,7 +136,7 @@ class TokenStatsController @Inject constructor(
                         Triple(providerList, modelList, keyCounts)
                     }
                 ) { (rawTrend, summary), (pProviders, pPage, pTotal), (modelPaging, costStats), (calls, total, page), (availableProviders, availableModels, keyCounts) ->
-                    val trend = padTrend(period, rawTrend, tz)
+                    val trend = window.padTrend(rawTrend)
                     val costs = withContext(Dispatchers.Default) {
                         val perCall = calls.associate {
                             it.record.id to callCostUsd(
@@ -171,7 +183,7 @@ class TokenStatsController @Inject constructor(
                     )
                 }
             }.collectLatest { _state.value = it }
-        }
+        }.also { statsJob = it }
     }
 
     fun setPeriod(period: TokenStatsPeriod) {
@@ -269,26 +281,42 @@ class TokenStatsController @Inject constructor(
     }
 }
 
+internal data class TokenStatsWindow(
+    val period: TokenStatsPeriod,
+    val start: Long,
+    val now: Long,
+    val offsetMillis: Long
+)
+
+internal fun tokenStatsWindows(
+    period: TokenStatsPeriod,
+    nowMillis: () -> Long = System::currentTimeMillis
+): Flow<TokenStatsWindow> = flow {
+    while (true) {
+        val now = nowMillis()
+        val local = Instant.ofEpochMilli(now).atZone(ZoneId.systemDefault())
+        // 本地下一天不一定正好相隔 24 小时；「今天」还要在整点补齐没有调用的小时。
+        val next = if (period == TokenStatsPeriod.TODAY) {
+            local.truncatedTo(ChronoUnit.HOURS).plusHours(1)
+        } else {
+            local.toLocalDate().plusDays(1).atStartOfDay(local.zone)
+        }
+        emit(TokenStatsWindow(period, period.startMillis(now), now, local.offset.totalSeconds * 1000L))
+        delay((next.toInstant().toEpochMilli() - nowMillis()).coerceAtLeast(1L))
+    }
+}
+
 /**
  * 把趋势聚合补全为周期内的完整时间轴：无记录的天/小时补 0，避免周期内调用集中在同一天时
  * 趋势只有单个点而无法绘制折线图。「全部」周期从最早有记录的那天起补到当天。
  */
-private fun padTrend(
-    period: TokenStatsPeriod,
-    trend: List<DayCallStats>,
-    tzOffsetMillis: Long
-): List<DayCallStats> {
+internal fun TokenStatsWindow.padTrend(trend: List<DayCallStats>): List<DayCallStats> {
     if (trend.isEmpty()) return emptyList()
-    val now = System.currentTimeMillis()
     val byDay = trend.associateBy { it.day }
     val isHourly = period == TokenStatsPeriod.TODAY
     val bucketMillis = if (isHourly) 3_600_000L else 86_400_000L
-    val endIndex = (now + tzOffsetMillis) / bucketMillis
-    val startIndex = when (period) {
-        TokenStatsPeriod.TODAY -> (period.startMillis(now) + tzOffsetMillis) / bucketMillis
-        TokenStatsPeriod.ALL -> trend.first().day
-        else -> (period.startMillis(now) + tzOffsetMillis) / bucketMillis
-    }
+    val endIndex = (now + offsetMillis) / bucketMillis
+    val startIndex = if (period == TokenStatsPeriod.ALL) trend.first().day else (start + offsetMillis) / bucketMillis
     if (startIndex > endIndex) return trend
     return (startIndex..endIndex).map { index ->
         byDay[index] ?: DayCallStats(index, 0, 0, 0, 0, 0, null, null)

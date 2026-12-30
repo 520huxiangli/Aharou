@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -61,7 +62,7 @@ private fun readFailure(bytes: Long?): String = if (bytes == null) stringResourc
 /**
  * 规则页：列表列出全局 / 项目两份主规则与各自的 `rules.d` 片段，点任一条进详情页编辑。
  *
- * 版式照记忆分区来——进详情后顶部是「返回 / 删除」两行，下面是输入框与保存按钮，
+ * 版式照记忆分区来——进详情后顶部是「返回 / 删除」两行，下面是输入框与自动保存提示，
  * 而不是把大输入框直接摊在列表上。
  */
 @Composable
@@ -171,7 +172,10 @@ internal fun RulesSection(
             onDismissRequest = { if (!busy) creatingBuiltin = false },
             title = { Text(stringResource(R.string.rules_builtin_new)) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.sm)
+                ) {
                     Text(
                         text = stringResource(R.string.rules_builtin_new_hint),
                         style = MaterialTheme.typography.bodySmall,
@@ -336,7 +340,7 @@ private fun ruleSummary(document: RuleFileRepository.RuleDocument?): String {
     return stringResource(R.string.rules_file_path, document.displayPath)
 }
 
-/** 规则详情页：照记忆编辑器——顶部返回 / 删除，下面输入框与保存按钮。 */
+/** 规则详情页：顶部返回 / 删除，下面输入框与自动保存提示。 */
 @Composable
 private fun RuleEditorPane(
     target: RuleEditTarget,
@@ -364,6 +368,7 @@ private fun RuleEditorPane(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(bottom = Spacing.xl)
     ) {

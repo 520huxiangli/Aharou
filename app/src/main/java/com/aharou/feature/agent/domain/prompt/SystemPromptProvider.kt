@@ -396,7 +396,7 @@ class SystemPromptProvider @Inject constructor(
     }
 
     private inner class MemoryListSource : PromptSource {
-        // 换题或记忆写入后重算，延续性追问沿用原先的检索主题。
+        // 写入或越过有效期后重算，延续性追问仍沿用原先的检索主题。
         private val cachedByKey = ConcurrentHashMap<SourceCacheKey, CachedList>()
 
         /** 系统提示词里只留记忆纪律这段静态规则：清单随记忆写入而变，留在 system 会打断输入缓存。 */
@@ -404,29 +404,24 @@ class SystemPromptProvider @Inject constructor(
             if (memoryMode(ctx.sessionId) == SessionMemoryMode.NORMAL) memoryDiscipline(ctx.projectRoot) else null
 
         /** 记忆清单正文：注入到当轮 user 消息前缀（见 [MemoryPrefixInjector]），不进 system。 */
-        fun listContent(ctx: AgentContext): CachedList? {
+        fun listContent(ctx: AgentContext, now: Long): CachedList? {
             val mode = memoryMode(ctx.sessionId)
             if (mode == SessionMemoryMode.INDEPENDENT) return null
             val key = SourceCacheKey(ctx.sessionId, ctx.projectRoot)
             val revision = MemoryFileCache.revision
             val cached = cachedByKey[key]?.takeIf { it.mode == mode }
             val sameTopic = cached != null && !memoryRepository.isTopicDrift(cached.query, ctx.currentUserText)
-            if (cached != null && sameTopic && cached.revision == revision) return cached
+            if (cached != null && sameTopic && cached.revision == revision && now <= cached.validThrough) return cached
             val query = if (cached != null && sameTopic) cached.query else ctx.currentUserText
-            val memories = try {
-                memoryRepository.listMemoriesForPrompt(ctx.projectRoot, query, allowedScope = mode.allowedScope)
+            val selection = try {
+                memoryRepository.promptSnapshot(ctx.projectRoot, query, allowedScope = mode.allowedScope, now = now)
             } catch (e: Exception) {
                 FileLogger.w(TAG, "生成记忆清单失败，本轮不注入清单: ${e.message}", e)
                 return null
             }
-            // 清单末尾附一行规模反馈：注入有 60 条硬上限，让模型知道看到的只是一部分抽样，
-            // 其余要靠 memory(action=search) 取回。总数取不到时退化为只报清单内的条数。
-            val totalInScope = try {
-                memoryRepository.listMemories(ctx.projectRoot, mode.allowedScope).size
-            } catch (e: Exception) { memories.size }
-            val rendered = MemoryPromptRenderer.renderWithNames(memories)
-            val content = MemoryPromptRenderer.withScaleNotice(rendered.content, rendered.names.size, totalInScope)
-            val snapshot = CachedList(query, content, mode, rendered.names, revision, rendered.inlineKeys)
+            val rendered = MemoryPromptRenderer.renderWithNames(selection.memories)
+            val content = MemoryPromptRenderer.withScaleNotice(rendered.content, rendered.names.size, selection.totalInScope)
+            val snapshot = CachedList(query, content, mode, rendered.names, revision, rendered.inlineKeys, selection.validThrough)
             cachedByKey[key] = snapshot
             trimIfNeeded()
             return snapshot
@@ -455,7 +450,7 @@ class SystemPromptProvider @Inject constructor(
      */
     private data class CachedList(
         val query: String, val content: String, val mode: SessionMemoryMode, val names: List<String>, val revision: Long,
-        val inlineKeys: List<Pair<String, String>>
+        val inlineKeys: List<Pair<String, String>>, val validThrough: Long
     )
 
     private val staticRuleSource = StaticRuleSource()
@@ -825,8 +820,10 @@ class SystemPromptProvider @Inject constructor(
         val content: String, val names: List<String>, val inlineKeys: List<Pair<String, String>> = emptyList()
     )
 
-    internal fun requestMemory(ctx: AgentContext): RequestMemory? =
-        memorySnapshot(ctx)?.let { RequestMemory(it.content, it.names, it.inlineKeys) }
+    internal fun requestMemory(ctx: AgentContext): RequestMemory? = requestMemory(ctx, System.currentTimeMillis())
+
+    internal fun requestMemory(ctx: AgentContext, now: Long): RequestMemory? =
+        memorySnapshot(ctx, now)?.let { RequestMemory(it.content, it.names, it.inlineKeys) }
 
     /**
      * 当轮易变附加上下文（今日日志尾巴 + 当轮匹配规则正文 + 共享区信箱未读消息）。
@@ -849,10 +846,10 @@ class SystemPromptProvider @Inject constructor(
     }
 
 
-    private fun memorySnapshot(agentContext: AgentContext): CachedList? {
+    private fun memorySnapshot(agentContext: AgentContext, now: Long = System.currentTimeMillis()): CachedList? {
         if (InjectionBlock.MEMORIES.key in promptFragmentCatalog.disabledBlocks()) return null
         if (agentContext.agentDefinition?.let { InjectPart.MEMORY !in it.inject } == true) return null
-        return memoryListSource.listContent(agentContext)
+        return memoryListSource.listContent(agentContext, now)
     }
 
     /** 失效记忆清单的会话级缓存：整理器写入新记忆后调用，让下一轮注入看到新清单。 */

@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -48,6 +49,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aharou.core.theme.Radius
@@ -350,51 +352,53 @@ fun RemoteMountCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(start = Spacing.lg, end = Spacing.lg, top = Spacing.sm, bottom = Spacing.sm),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 if (mount.isActive) {
+                    val actionPadding = PaddingValues(horizontal = Spacing.sm, vertical = Spacing.xs)
                     OutlinedButton(
                         onClick = { onDisconnect(mount) },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(32.dp),
-                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.weight(1f),
+                        contentPadding = actionPadding,
+                        shape = RoundedCornerShape(Radius.sm),
                         colors = ButtonDefaults.outlinedButtonColors(
                             contentColor = MaterialTheme.colorScheme.error
                         )
                     ) {
-                        Text(stringResource(R.string.sync_disconnect), style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            stringResource(R.string.sync_disconnect),
+                            style = MaterialTheme.typography.labelLarge,
+                            textAlign = TextAlign.Center
+                        )
                     }
                     OutlinedButton(
                         onClick = { onUpload(mount) },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(32.dp),
-                        shape = RoundedCornerShape(8.dp)
+                        modifier = Modifier.weight(1f),
+                        contentPadding = actionPadding,
+                        shape = RoundedCornerShape(Radius.sm)
                     ) {
                         Text(
                             stringResource(R.string.sync_upload_changes),
                             style = MaterialTheme.typography.labelLarge,
-                            maxLines = 1
+                            textAlign = TextAlign.Center
                         )
                     }
                     OutlinedButton(
                         onClick = { onDownload(mount) },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(32.dp),
-                        shape = RoundedCornerShape(8.dp)
+                        modifier = Modifier.weight(1f),
+                        contentPadding = actionPadding,
+                        shape = RoundedCornerShape(Radius.sm)
                     ) {
                         Text(
                             stringResource(R.string.sync_download_all),
                             style = MaterialTheme.typography.labelLarge,
-                            maxLines = 1
+                            textAlign = TextAlign.Center
                         )
                     }
                     Box {
                         IconButton(
-                            onClick = { actionsExpanded = true },
-                            modifier = Modifier.size(32.dp)
+                            onClick = { actionsExpanded = true }
                         ) {
                             Icon(
                                 imageVector = FeatherIcons.MoreHorizontal,

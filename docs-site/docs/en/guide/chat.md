@@ -4,6 +4,8 @@ This page explains what every button and area on the main screen does.
 
 ## Top Title Bar
 
+Swipe the left side of the input toolbar horizontally to reach the model and reasoning controls when space is limited. The sidebar search has a larger clear target. Full-screen editing keeps text clear of system bars in landscape.
+
 - **Menu button** (top-left): opens the sidebar, where you manage your session list and browse files.
 - **New session**: starts a new conversation. If the current workspace still holds an empty session that never received a message, you're switched to it instead of creating another one.
 - **Git entry**: jumps to the Git version management page.
@@ -50,7 +52,7 @@ A short press switches to a session; **a long press opens an action menu**:
 
 - **Pin / Unpin**: a pinned session stays at the front.
 - **Rename**: change the session title; ordering is not affected.
-- **Export**: export this session.
+- **Export**: the system file picker keeps the selected session as its export target when Android restores the screen.
 - **Batch select**: enter multi-select mode, where you can check several sessions, use one-tap "Select all" and "Delete selected" (with a second confirmation). Leave multi-select with the × at the top-left or the back key.
 - **Delete**: a confirmation dialog appears; confirming deletes the session and all its messages.
 
@@ -151,6 +153,8 @@ Switching workspaces or having the process killed by the system clears the queue
 :::
 
 ## Replies & Tool Cards
+
+After an interruption, **Continue** applies only to the original session and workspace. Switching sessions or tapping twice does not resend the previous request to another chat.
 
 The AI's reply is typed out character by character, and the speed follows the model's output speed automatically: when the model produces fast, the display speeds up too, staying just a short piece behind instead of falling further and further back. The thinking preview line and live tool output keep updating in real time, unaffected by the typewriter; when generation ends, the small remainder is finished quickly (in a fraction of a second) instead of the whole thing jumping in at once.
 

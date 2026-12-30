@@ -1,5 +1,6 @@
 package com.aharou.feature.agent.domain.memory
 
+import com.aharou.feature.agent.domain.tool.memory.matchedFields
 import io.mockk.mockk
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -53,6 +54,15 @@ class MemorySearchNoiseTest {
         val exact = memoryOf("exact", "描述", "记忆同步的周期设置")
         val result = repository.searchMemories("记忆同步", listOf(fragment, exact), 8)
         assertEquals(listOf("exact"), result.map { it.name })
+    }
+
+    @Test
+    fun `命中依据只列索引字段而不是正文`() {
+        val bodyOnly = memoryOf("entry", "说明", "记忆同步的周期设置")
+        val terms = repository.termsOf("记忆同步").toSet()
+        assertEquals("正文", repository.matchedFields(bodyOnly, terms))
+        val mixed = memoryOf("quartz", "quartz", "unrelated").copy(keywords = listOf("quartz"))
+        assertEquals("关键词、名称、摘要", repository.matchedFields(mixed, repository.termsOf("Quartz").toSet()))
     }
 
     @Test

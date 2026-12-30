@@ -17,6 +17,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -48,6 +49,7 @@ internal fun RemoteBackupDialog(
     targetName: String,
     items: List<RemoteBackup>,
     busy: Boolean,
+    errorRes: Int?,
     onUpload: () -> Unit,
     onRefresh: () -> Unit,
     onRestore: (RemoteBackup) -> Unit,
@@ -86,6 +88,13 @@ internal fun RemoteBackupDialog(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+
+            if (busy) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            if (errorRes != null) {
+                Text(text = stringResource(errorRes), color = MaterialTheme.colorScheme.error)
             }
 
             TextButton(onClick = onUpload, enabled = !busy) {

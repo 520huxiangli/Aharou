@@ -5,12 +5,17 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.aharou.R
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -235,6 +240,7 @@ class FileBrowserViewModel(
     // the opaque /data/user/0/.../minis-sessions/<sid>/workspace/foo.py host
     // path. When null, [linuxRootPath] (if any) drives the copy path as before.
     private val displayLinuxPrefix: String? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(FileBrowserUiState())
@@ -242,6 +248,8 @@ class FileBrowserViewModel(
 
     /** Cached unsorted listing so re-sort doesn't need to re-stat the dir. */
     private var rawItems: List<FileItem> = emptyList()
+    private var loadJob: Job? = null
+    private var loadId = 0L
 
     /** Path relative to [rootPath] (e.g. "skills/skill-creator"); empty = at root. */
     private var relativePath: String = initialPath?.let { init ->
@@ -300,7 +308,6 @@ class FileBrowserViewModel(
         if (persisted) {
             _uiState.value = _uiState.value.copy(showHidden = true)
         }
-        updatePathComponents()
         loadItems()
     }
 
@@ -312,19 +319,17 @@ class FileBrowserViewModel(
      */
     fun setShowHidden(value: Boolean) {
         if (_uiState.value.showHidden == value) return
-        _uiState.value = _uiState.value.copy(showHidden = value)
         appContext
             ?.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
             ?.edit()
             ?.putBoolean(PREF_KEY_SHOW_HIDDEN, value)
             ?.apply()
-        loadItems()
+        loadItems(showHidden = value)
     }
 
     fun navigateTo(item: FileItem) {
         if (!isDirectoryWithinRoot(item, rootPath)) return
         relativePath = if (relativePath.isEmpty()) item.name else "$relativePath/${item.name}"
-        updatePathComponents()
         loadItems()
     }
 
@@ -353,7 +358,6 @@ class FileBrowserViewModel(
             parent == initial || parent.startsWith("$initial/") -> parent
             else -> initial
         }
-        updatePathComponents()
         loadItems()
         return true
     }
@@ -373,22 +377,27 @@ class FileBrowserViewModel(
             candidate == initial || candidate.startsWith("$initial/") -> candidate
             else -> initial
         }
-        updatePathComponents()
         loadItems()
     }
 
     fun deleteItem(item: FileItem) {
-        viewModelScope.launch(Dispatchers.IO) {
+        val directory = relativePath
+        viewModelScope.launch {
             _uiState.value = _uiState.value.copy(isDeleting = true)
             try {
-                if (runCatching { com.aharou.feature.workspace.domain.deleteTree(item.file, writableDirs = true) }.isFailure) {
-                    appContext?.getString(R.string.file_browser_delete_failed)?.let { msg ->
-                        _uiState.value = _uiState.value.copy(errorMessage = msg)
-                    }
+                withContext(ioDispatcher) {
+                    com.aharou.feature.workspace.domain.deleteTree(item.file, writableDirs = true)
                 }
-                loadItems()
+                if (directory == relativePath) loadItems()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _uiState.value = _uiState.value.copy(errorMessage = e.message)
+                if (directory == relativePath) {
+                    loadItems()
+                    _uiState.value = _uiState.value.copy(
+                        errorMessage = appContext?.getString(R.string.file_browser_delete_failed) ?: e.message
+                    )
+                }
             } finally {
                 _uiState.value = _uiState.value.copy(isDeleting = false)
             }
@@ -410,7 +419,7 @@ class FileBrowserViewModel(
             foldersFirst = foldersFirst,
         )
         val sorted = applySort(rawItems, newState)
-        _uiState.value = newState.copy(items = sorted, isEmpty = sorted.isEmpty())
+        _uiState.value = newState.copy(items = sorted, isEmpty = !newState.isLoading && sorted.isEmpty())
     }
 
     private fun applySort(
@@ -453,60 +462,29 @@ class FileBrowserViewModel(
         return items.sortedWith(final)
     }
 
-    private fun loadItems() {
-        _uiState.value = _uiState.value.copy(isLoading = true)
+    private fun loadItems(showHidden: Boolean = _uiState.value.showHidden) {
+        val request = ++loadId
+        loadJob?.cancel()
         val hostPath = currentHostPath
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                // Resolve symlinks for listing but keep logical path for breadcrumbs
-                val resolvedPath = try {
-                    hostPath.toPath().toRealPath().toFile()
-                } catch (_: Exception) {
-                    hostPath
-                }
-
-                // Dotfile filter is gated on the user-facing "Show Hidden
-                // Files" preference (T-hidden-files a3e7f1d0). Snapshot
-                // showHidden here so we don't see a torn read if the
-                // setter races with this background load.
-                val showHidden = _uiState.value.showHidden
-                val files = resolvedPath.listFiles()
-                    ?.filter { showHidden || !it.name.startsWith(".") }
-                    ?.mapNotNull { FileItem.from(it) }
-                    ?: emptyList()
-
-                rawItems = files
-                val sorted = applySort(files, _uiState.value)
-                _uiState.value = _uiState.value.copy(
-                    items = sorted,
-                    isLoading = false,
-                    isEmpty = sorted.isEmpty(),
-                )
-            } catch (e: Exception) {
-                _uiState.value = _uiState.value.copy(
-                    items = emptyList(),
-                    isLoading = false,
-                    isEmpty = true,
-                    errorMessage = e.message,
-                )
-            }
-        }
-    }
-
-    private fun updatePathComponents() {
+        rawItems = emptyList()
         val components = mutableListOf(rootLabel)
         if (relativePath.isNotEmpty()) {
             components += relativePath.split("/").filter { it.isNotEmpty() }
         }
 
-        _uiState.value = _uiState.value.copy(
+        val loading = _uiState.value.copy(
             pathComponents = components,
+            items = emptyList(),
+            isLoading = true,
+            isEmpty = false,
+            errorMessage = null,
+            showHidden = showHidden,
             // T145: only "can go back" when we're below the entry
             // directory; at the initial root the back button should
             // exit the screen instead of trying to ascend into the
             // wrapping rootfs.
             canGoBack = relativePath != initialRelativePath,
-            currentPath = currentHostPath.absolutePath,
+            currentPath = hostPath.absolutePath,
             // [T-android-file-context-copy-abs-path] Linux dir path for the
             // "Copy Absolute Path" menu item — derived from the VM's own
             // linuxRootPath + relativePath (the same mapping directory
@@ -519,6 +497,45 @@ class FileBrowserViewModel(
                 else "${root.trimEnd('/')}/$relativePath"
             },
         )
+        _uiState.value = loading
+        loadJob = viewModelScope.launch {
+            try {
+                val (files, sorted) = withContext(ioDispatcher) {
+                    val resolvedPath = try {
+                        hostPath.toPath().toRealPath().toFile()
+                    } catch (_: IOException) {
+                        hostPath
+                    }
+                    val entries = resolvedPath.listFiles()
+                        ?: throw IOException(appContext?.getString(R.string.file_browser_error) ?: hostPath.absolutePath)
+                    val files = entries.filter { showHidden || !it.name.startsWith(".") }
+                        .mapNotNull { FileItem.from(it) }
+                    files to applySort(files, loading)
+                }
+                if (request != loadId) return@launch
+                val latest = _uiState.value
+                val sameSort = latest.sortKey == loading.sortKey && latest.sortAscending == loading.sortAscending &&
+                    latest.foldersFirst == loading.foldersFirst
+                rawItems = files
+                _uiState.value = latest.copy(
+                    items = if (sameSort) sorted else applySort(files, latest),
+                    isLoading = false,
+                    isEmpty = files.isEmpty(),
+                )
+            } catch (e: CancellationException) {
+                if (request == loadId) _uiState.value = _uiState.value.copy(isLoading = false)
+                throw e
+            } catch (e: Exception) {
+                if (request != loadId) return@launch
+                rawItems = emptyList()
+                _uiState.value = _uiState.value.copy(
+                    items = emptyList(),
+                    isLoading = false,
+                    isEmpty = true,
+                    errorMessage = e.message ?: appContext?.getString(R.string.file_browser_error),
+                )
+            }
+        }
     }
 
     companion object {

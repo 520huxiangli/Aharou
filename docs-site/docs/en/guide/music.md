@@ -18,6 +18,8 @@ AI passes the lyrics along: LRC text with timestamps, or an LRC file URL for the
 
 ## Player in Chat
 
+You can pause while a track buffers, from either the chat bar or the lyrics page. It will stay paused when loading finishes until you press play.
+
 Once playback starts, a player bar appears above the input box with the title, artist and the current lyric line:
 
 - Left: song title and current lyric (the artist or "Now playing" when there are no lyrics);

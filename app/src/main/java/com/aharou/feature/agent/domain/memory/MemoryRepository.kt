@@ -25,34 +25,14 @@ class MemoryRepository @Inject constructor(
 
     /** 扫描并聚合全局和项目级的 memory。同名 memory 项目级优先。 */
     fun listMemories(projectRoot: String?, scope: MemoryScope? = null): List<Memory> =
-        collectMemories(projectRoot, scope, includePending = true)
+        fullView(readScope(projectRoot, scope), scope).toList()
 
-    private fun collectMemories(
-        projectRoot: String?,
-        scope: MemoryScope?,
-        includePending: Boolean,
-        includeLocalConflicts: Boolean = false,
-    ): List<Memory> {
-        val memories = if (scope != null) listMemoriesInScope(scope, projectRoot) else
+    private fun readScope(projectRoot: String?, scope: MemoryScope?): List<Memory> =
+        if (scope != null) listMemoriesInScope(scope, projectRoot) else
             listMemoriesInScope(MemoryScope.GLOBAL, projectRoot) + listMemoriesInScope(MemoryScope.PROJECT, projectRoot)
-        // 项目里的待确认候选不能遮住全局同名的正式条目；
-        // 但跨设备同步冲突的本机侧条目仍在本机生效，需放行进入提示词渲染（由 MemoryPromptRenderer 标出 LOCAL_CONFLICT_LABEL）。
-        val eligible = if (includePending) memories else memories.filter {
-            !it.pending || (includeLocalConflicts && isLocalSideConflict(it))
-        }
-        if (scope != null) return eligible
-        // listMemories（includePending=true）保持历史约定：同名始终项目级优先；
-        // listMemoriesForPrompt（includePending=false）归并时，确保全局已确认正式条目不被项目级 pending（含本机冲突）遮蔽。
-        if (includePending) return eligible.associateBy { it.name.lowercase() }.values.toList()
-        val merged = LinkedHashMap<String, Memory>(eligible.size)
-        for (memory in eligible) {
-            val key = memory.name.lowercase()
-            val previous = merged[key]
-            if (previous != null && !previous.pending && memory.pending) continue
-            merged[key] = memory
-        }
-        return merged.values.toList()
-    }
+
+    private fun fullView(memories: List<Memory>, scope: MemoryScope?): Collection<Memory> =
+        if (scope != null) memories else memories.associateBy { it.name.lowercase() }.values
 
     fun listMemoriesInScope(scope: MemoryScope, projectRoot: String?): List<Memory> =
         when (scope) {
@@ -103,21 +83,44 @@ class MemoryRepository @Inject constructor(
         // 数出来的 identity 条数会远小于实际（曾经只报出 7 条而实际 18 条）。
         limit: Int = MAX_INJECTED_MEMORIES,
         allowedScope: MemoryScope? = null
-    ): List<Memory> {
+    ): List<Memory> = promptSnapshot(projectRoot, query, limit, allowedScope).memories
+
+    internal data class PromptSnapshot(val memories: List<Memory>, val totalInScope: Int, val validThrough: Long)
+
+    private class TimedMemory(val memory: Memory, val validThrough: Long)
+
+    internal fun promptSnapshot(
+        projectRoot: String?,
+        query: String? = null,
+        limit: Int = MAX_INJECTED_MEMORIES,
+        allowedScope: MemoryScope? = null,
+        now: Long = System.currentTimeMillis(),
+    ): PromptSnapshot {
+        val raw = readScope(projectRoot, allowedScope)
+        val totalInScope = fullView(raw, allowedScope).size
+        // 先排除不能注入的条目，再按名称覆盖，否则全局正式条目可能被无效项目条目遮住。
+        val eligible = raw.mapNotNull { memory ->
+            if (!memory.type.injected || (memory.pending && !isLocalSideConflict(memory))) return@mapNotNull null
+            if (memory.description.isBlank() && memory.content.isBlank() && !isCoreArchiveName(memory.name)) return@mapNotNull null
+            val ttl = ttlDeadline(memory)
+            if (now > ttl) return@mapNotNull null
+            val stale = staleDeadline(memory)
+            if (now > stale) null else TimedMemory(memory, minOf(ttl, stale))
+        }
+        val active = if (allowedScope != null) eligible else {
+            val merged = LinkedHashMap<String, TimedMemory>(eligible.size)
+            for (entry in eligible) {
+                val key = entry.memory.name.lowercase()
+                // 本机同步冲突仍生效，但不能覆盖已确认的同名条目。
+                if (entry.memory.pending && merged[key]?.memory?.pending == false) continue
+                merged[key] = entry
+            }
+            merged.values
+        }
+        // 未命中或被截断的候选仍影响词频和同名覆盖，不能只看最终渲染的条目。
+        val validThrough = active.minOfOrNull { it.validThrough } ?: Long.MAX_VALUE
         val normalizedQuery = query?.trim()?.lowercase().orEmpty()
-        return collectMemories(projectRoot, allowedScope, includePending = false, includeLocalConflicts = true)
-            // 事件类（某次测试结果、某天的排查记录）只留档：它们不是跨会话仍成立的知识，
-            // 留在清单里只会把真正该被记住的东西挤淡。需要时靠 memory(action=search/read) 取回。
-            .filter { it.type.injected }
-            // 短期记忆过期即不再进清单：文件留着，需要时仍可 read/edit，不必人工清理。
-            .filterNot { isExpired(it) }
-            // 没有一句话摘要的条目不算「摘要式记忆」：注入它的名字等于白占一行，
-            // 使用者看到名字也无从判断要不要读。
-            // 但核心档案（CORE / GLOBAL / SOUL / OPS 等）是按文件名直接读的，本来就没有
-            // frontmatter，若一并滤掉等于把全局约定和身份直接从提示词里除名。
-            // 摘要为空但有正文的条目也放行：漏写 description 不该让一条记忆永久隐形（渲染时用首行兜底）。
-            .filter { it.description.isNotBlank() || isCoreArchiveName(it.name) || it.content.isNotBlank() }
-            .filterNot { isStale(it) }
+        val memories = active.map { it.memory }
             // 先算一次分再排序：写在 comparator 里会随比较次数反复重算、反复切词。
             // 打分依赖全库的词频统计（IDF），所以先把候选集整好、算一次文档频数，再逐条打分。
             .let { candidates ->
@@ -142,6 +145,7 @@ class MemoryRepository @Inject constructor(
             )
             .take(limit)
             .map { it.memory }
+        return PromptSnapshot(memories, totalInScope, validThrough)
     }
 
     /** 注入候选：一条记忆 + 它的相关度与使用证据（次数/最近一次）。 */
@@ -159,10 +163,9 @@ class MemoryRepository @Inject constructor(
     /**
      * 短期记忆是否已过期。取不到过期时间时视为永久——宁可多注入也不能把长期知识误判成过期。
      */
-    internal fun isExpired(memory: Memory): Boolean {
-        val at = memory.expiresAt ?: return false
-        return at > 0L && System.currentTimeMillis() > at
-    }
+    internal fun isExpired(memory: Memory): Boolean = System.currentTimeMillis() > ttlDeadline(memory)
+
+    private fun ttlDeadline(memory: Memory): Long = memory.expiresAt?.takeIf { it > 0L } ?: Long.MAX_VALUE
 
     /**
      * 判定一条记忆是否已「遗忘」（长期未改动）。
@@ -171,16 +174,12 @@ class MemoryRepository @Inject constructor(
      * 长期不动是正常状态，被降级等于用户丢了自己的全局偏好。
      * 取不到文件或时间戳时保守保留，宁可多注入也不误伤。
      */
-    private fun isStale(memory: Memory): Boolean {
-        if (isCoreArchiveName(memory.name)) return false
-        // 长期约定类（type: identity）与核心档案同理：长期不动是正常状态，
-        // 被降级等于用户丢了自己的约定，也与 MemoryType.IDENTITY「永远保留」的语义相符。
-        if (memory.type == MemoryType.IDENTITY) return false
-        val lastModified = memory.file?.lastModified() ?: return false
-        if (lastModified <= 0L) return false
+    private fun staleDeadline(memory: Memory): Long {
+        if (isCoreArchiveName(memory.name) || memory.type == MemoryType.IDENTITY) return Long.MAX_VALUE
+        val lastModified = memory.file?.lastModified()?.takeIf { it > 0L } ?: return Long.MAX_VALUE
         // 被频繁取用、只是内容没改的条目不算陈旧：判断依据取「修改」与「取用」中更近的一次。
         val lastUsed = memoryUsageStore.lastUsedAt(memory.usageScopeKey(), memory.name)
-        return System.currentTimeMillis() - maxOf(lastModified, lastUsed) > STALE_MEMORY_MILLIS
+        return maxOf(lastModified, lastUsed).coerceAtMost(Long.MAX_VALUE - STALE_MEMORY_MILLIS) + STALE_MEMORY_MILLIS
     }
 
     /**
@@ -387,7 +386,7 @@ class MemoryRepository @Inject constructor(
     private fun isCjk(ch: Char): Boolean = ch.code in 0x4E00..0x9FFF
 
     /** 条目切词索引（走 [MemoryFileCache.termIndexOf] 惰性缓存，避免每次检索全库重切正文）。 */
-    private fun termIndexOf(memory: Memory): MemoryFileCache.TermIndex =
+    internal fun termIndexOf(memory: Memory): MemoryFileCache.TermIndex =
         MemoryFileCache.termIndexOf(memory) { mem ->
             val keywordTerms = HashSet<String>()
             mem.keywords.forEach { keywordTerms.addAll(termsOf(it)) }
@@ -892,7 +891,7 @@ class MemoryRepository @Inject constructor(
  * 取不到文件或 mtime（内存构造、远端同步中）时返回 1.0——缺时间信息不该变成降权理由。
  * 提成顶层纯函数是为了让检索与注入排序共用一套口径，两边各写一套阈值必然随时间漂移。
  *
- * 刻意只看 mtime、不像 [MemoryRepository.isStale] 那样把 lastUsedAt 也算进来：两者回答的
+ * 刻意只看 mtime、不像 [MemoryRepository.staleDeadline] 那样把 lastUsedAt 也算进来：两者回答的
  * 不是同一个问题——这里问「内容新不新」（读得多但没改过的旧知识依然是旧的），那里问「要不要
  * 遗忘」（被反复取用说明仍有价值）。把两套口径合并会让「经常 read 的老条目」在排序上被人为加热。
  */

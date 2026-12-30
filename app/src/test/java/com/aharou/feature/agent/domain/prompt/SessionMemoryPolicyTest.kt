@@ -7,6 +7,7 @@ import com.aharou.feature.agent.data.local.dao.ChatSessionDao
 import com.aharou.feature.agent.domain.inbox.SharedInbox
 import com.aharou.feature.agent.domain.rule.RuleRepository
 import com.aharou.feature.agent.data.local.entity.ChatSessionEntity
+import com.aharou.feature.agent.domain.memory.GlobalMemorySource
 import com.aharou.feature.agent.domain.memory.Memory
 import com.aharou.feature.agent.domain.memory.MemoryRepository
 import com.aharou.feature.agent.domain.memory.MemoryScope
@@ -108,15 +109,42 @@ class SessionMemoryPolicyTest {
         verify(exactly = 1) { inbox.dropDelivered("/test", 1, "system_prompt", "root") }
     }
 
+    @Test fun sameTopicRefreshesAfterExpiryWithOriginalQuery() {
+        val expiresAt = 1_800_000_000_000L
+        val source = mockk<GlobalMemorySource>()
+        val temporary = Memory("temporary", "quartz", MemoryScope.GLOBAL, content = "fixture", expiresAt = expiresAt)
+        val stable = temporary.copy(name = "stable", expiresAt = null)
+        every { source.listMemories() } returns listOf(temporary, stable)
+        val repository = MemoryRepository(source, mockk(), mockk(), mockk(), mockk(relaxed = true))
+        val catalog = mockk<PromptFragmentCatalog>()
+        every { catalog.disabledBlocks() } returns emptySet()
+        val provider = SystemPromptProvider(
+            context, mockk(), repository, mockk(), mockk(), mockk(), mockk(), mockk(), catalog,
+            mockk(), dao, mockk(), mockk(), mockk(), policy, mockk()
+        )
+        policy.setMode("root", SessionMemoryMode.GLOBAL_ONLY)
+        val first = AgentContext(null, null, "/test", null, currentUserText = "quartz", sessionId = "root")
+        val followUp = first.copy(currentUserText = "继续")
+        val names = setOf("global:temporary", "global:stable")
+        assertEquals(names, provider.requestMemory(first, expiresAt - 1)?.names?.toSet())
+        assertEquals(names, provider.requestMemory(followUp, expiresAt)?.names?.toSet())
+        verify(exactly = 1) { source.listMemories() }
+        assertEquals(listOf("global:stable"), provider.requestMemory(followUp, expiresAt + 1)?.names)
+        assertEquals(listOf("global:stable"), provider.requestMemory(followUp, expiresAt + 2)?.names)
+        verify(exactly = 2) { source.listMemories() }
+    }
+
     @Test fun prefixRecordsOnlyRenderedNamesAndNeverReusesAnotherScope() = runTest {
         val repository = mockk<MemoryRepository>(relaxed = true)
         val catalog = mockk<PromptFragmentCatalog>()
         every { catalog.disabledBlocks() } returns emptySet()
         val global = Memory("example", "summary", MemoryScope.GLOBAL, content = "private fixture")
         val huge = global.copy(name = "excluded", description = "x".repeat(MemoryPromptRenderer.MAX_INDEX_CHARS))
-        every { repository.listMemoriesForPrompt("/test", "", allowedScope = MemoryScope.GLOBAL) } returns listOf(global, huge)
-        every { repository.listMemoriesForPrompt("/test", "", allowedScope = MemoryScope.PROJECT) } returns
-            listOf(global.copy(name = "project-item", scope = MemoryScope.PROJECT))
+        every { repository.promptSnapshot("/test", "", allowedScope = MemoryScope.GLOBAL, now = any()) } returns
+            MemoryRepository.PromptSnapshot(listOf(global, huge), 2, Long.MAX_VALUE)
+        val projectItem = global.copy(name = "project-item", scope = MemoryScope.PROJECT)
+        every { repository.promptSnapshot("/test", "", allowedScope = MemoryScope.PROJECT, now = any()) } returns
+            MemoryRepository.PromptSnapshot(listOf(projectItem), 1, Long.MAX_VALUE)
         val provider = SystemPromptProvider(
             context, mockk(), repository, mockk(), mockk(), mockk(), mockk(), mockk(), catalog,
             mockk(), dao, mockk(), mockk(), mockk(), policy, mockk()
@@ -145,6 +173,7 @@ class SessionMemoryPolicyTest {
         assertSame(messages, independent.messages)
         provider.recordMemoryInjection(ctx, independent.injectedNames)
         assertTrue(policy.lastInjection("child").first().isEmpty())
-        verify(exactly = 2) { repository.listMemoriesForPrompt(any(), any(), any(), any()) }
+        verify(exactly = 2) { repository.promptSnapshot(any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { repository.listMemories(any(), any()) }
     }
 }

@@ -20,16 +20,14 @@ import com.aharou.core.theme.Spacing
 private val FILE_TITLE_BAR_HEIGHT = 16.dp
 private val FILE_TITLE_HORIZONTAL_PADDING = 12.dp
 
-/** 文件读写统一按 UTF-8，小栏右侧展示用。 */
-private const val FILE_ENCODING = "UTF-8"
-
 /** 导航栏下方的文件名小栏：左侧文件名（未保存时名前加星号），右侧行:列与文件编码。
  * 光标位置通过 [cursorPosition] 传入 State 对象并只在这里读取，避免每次敲键/移光标重组整个 CodeEditorScreen。 */
 @Composable
 internal fun EditorFileTitleBar(
     fileName: String,
     dirty: Boolean,
-    cursorPosition: State<Pair<Int, Int>>
+    cursorPosition: State<Pair<Int, Int>>,
+    encoding: String
 ) {
     Row(
         modifier = Modifier
@@ -57,7 +55,7 @@ internal fun EditorFileTitleBar(
         )
         CursorPositionLabel(cursorPosition = cursorPosition)
         Text(
-            text = FILE_ENCODING,
+            text = encoding,
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(start = Spacing.md)

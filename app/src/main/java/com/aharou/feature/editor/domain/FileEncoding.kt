@@ -1,9 +1,9 @@
 package com.aharou.feature.editor.domain
 
 import java.nio.ByteBuffer
+import java.nio.CharBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
-import java.nio.charset.CodingErrorAction
 
 /**
  * 文本文件的字符编码检测：把「字节 → 字符串」的编码歧义收敛到单一实现，
@@ -11,11 +11,8 @@ import java.nio.charset.CodingErrorAction
  *
  * 检测规则（按优先级）：
  * 1. 带 UTF-8 / UTF-16 BOM → 按 BOM 解码（并剥掉 BOM）；
- * 2. 否则严格 UTF-8 解码（[CodingErrorAction.REPORT]）成功 → UTF-8；
- * 3. 仍失败 → 按 GBK 解码（GBK 是常见的中文 Windows 传统编码，覆盖绝大多数乱码场景）。
- *
- * 写侧约定：读入时记住检测到的 [FileEncoding.charset]，保存时用同一编码写回，
- * 避免「GBK 文件被静默转成 UTF-8」破坏原文件。
+ * 2. 否则严格 UTF-8 解码成功 → UTF-8；
+ * 3. 仍失败 → 严格 GBK，不能无损还原时抛 [CharacterCodingException]。
  */
 enum class FileEncoding(val charset: Charset, val bom: ByteArray?) {
     UTF_8(Charsets.UTF_8, byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())),
@@ -37,37 +34,46 @@ enum class FileEncoding(val charset: Charset, val bom: ByteArray?) {
          * 检测字节流编码并解码为字符串。空输入返回 UTF-8 空串。
          */
         fun decode(bytes: ByteArray): DecodedText {
-            if (bytes.isEmpty()) return DecodedText("", UTF_8)
-            val withBom = bytes.mapBom()?.let { (enc, rest) -> enc to rest }
-            val (enc, body) = withBom ?: (detectBomless(bytes) to bytes)
-            val text = String(body, enc.charset)
-            return DecodedText(text, enc)
-        }
-
-        private fun ByteArray.mapBom(): Pair<FileEncoding, ByteArray>? {
-            for (enc in entries) {
-                val bom = enc.bom ?: continue
-                if (size >= bom.size && bom.indices.all { this[it] == bom[it] }) {
-                    return enc to copyOfRange(bom.size, size)
-                }
+            val marked = bomEncoding(bytes)
+            if (marked != null) {
+                val offset = checkNotNull(marked.bom).size
+                val text = marked.charset.newDecoder().decode(ByteBuffer.wrap(bytes, offset, bytes.size - offset))
+                return DecodedText(text.toString(), marked, hasBom = true)
             }
-            return null
-        }
-
-        /** 无 BOM 时：严格 UTF-8 成功即 UTF-8，否则 GBK。 */
-        private fun detectBomless(bytes: ByteArray): FileEncoding {
-            val decoder = Charsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
             return try {
-                decoder.decode(ByteBuffer.wrap(bytes))
-                UTF_8
-            } catch (e: CharacterCodingException) {
-                GBK
+                DecodedText(UTF_8.charset.newDecoder().decode(ByteBuffer.wrap(bytes)).toString(), UTF_8)
+            } catch (_: CharacterCodingException) {
+                val text = GBK.charset.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
+                // 部分字符集映射并非一一对应，合法字节也可能在重新编码后变化。
+                if (!GBK.charset.newEncoder().encode(CharBuffer.wrap(text)).equals(ByteBuffer.wrap(bytes))) {
+                    throw CharacterCodingException()
+                }
+                DecodedText(text, GBK)
             }
+        }
+
+        internal fun bomEncoding(bytes: ByteArray): FileEncoding? = entries.firstOrNull { enc ->
+            val bom = enc.bom ?: return@firstOrNull false
+            bytes.size >= bom.size && bom.indices.all { bytes[it] == bom[it] }
         }
     }
 }
 
-/** 解码结果：字符串 + 检测到的编码（写回时用）。 */
-data class DecodedText(val text: String, val encoding: FileEncoding)
+data class DecodedText(val text: String, val encoding: FileEncoding, val hasBom: Boolean = false) {
+    val format get() = TextFileFormat(encoding, hasBom)
+}
+
+data class TextFileFormat(val encoding: FileEncoding = FileEncoding.UTF_8, val hasBom: Boolean = false) {
+    fun encode(text: String): ByteArray {
+        val body = encoding.charset.newEncoder().encode(CharBuffer.wrap(text))
+        val prefix = if (hasBom) checkNotNull(encoding.bom) else null
+        val bytes = ByteArray((prefix?.size ?: 0) + body.remaining())
+        prefix?.copyInto(bytes)
+        body.get(bytes, prefix?.size ?: 0, body.remaining())
+        // GBK 字节可能恰好也是合法 UTF-8；无 BOM 文本开头的 U+FEFF 也会改变下次读取结果。
+        if (!hasBom && (encoding == FileEncoding.GBK || text.startsWith('\uFEFF')) &&
+            FileEncoding.decode(bytes).text != text
+        ) throw CharacterCodingException()
+        return bytes
+    }
+}

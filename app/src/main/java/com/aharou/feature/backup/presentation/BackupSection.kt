@@ -368,7 +368,8 @@ internal fun BackupSection(viewModel: BackupViewModel) {
         RemoteBackupDialog(
             targetName = remoteList.targetName,
             items = remoteList.items,
-            busy = false,
+            busy = remoteList.busy,
+            errorRes = remoteList.errorRes,
             onUpload = { networkAction = NetworkAction.Upload(remoteList.targetId) },
             onRefresh = { viewModel.loadRemoteBackups(remoteList.targetId) },
             onRestore = { networkAction = NetworkAction.Restore(remoteList.targetId, it.name) },

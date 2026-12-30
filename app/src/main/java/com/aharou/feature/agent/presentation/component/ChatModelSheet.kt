@@ -10,7 +10,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -81,7 +82,8 @@ internal fun ModelIconButton(
             ?.customIcon?.takeIf { it.isNotBlank() }
             ?: modelMetadata[modelMetadataKey(provider?.id.orEmpty(), effectiveModel)]?.customIcon.orEmpty()
     }
-    IconButton(onClick = { showSheet = true }, modifier = modifier.size(36.dp)) {
+    val label = stringResource(R.string.onboarding_open_model_picker_title)
+    IconButton(onClick = { showSheet = true }, modifier = modifier.semantics { contentDescription = label }) {
         ModelLogoIcon(modelName = effectiveModel, customIcon = customIcon, size = 20.dp)
     }
 
@@ -173,10 +175,7 @@ internal fun ReasoningEffortSelector(
                 text = stringResource(effort.labelRes()),
                 style = MaterialTheme.typography.labelMedium,
                 color = tint,
-                maxLines = 1,
-                // 这一行被左侧一组按钮挤压时，普通 Text 会被压到一个字的宽度；
-                // 放开父约束让它按自身宽度排版，宁可溢出也不截成半个词。
-                modifier = Modifier.wrapContentWidth(unbounded = true)
+                maxLines = 1
             )
             if (showFastMode && fastMode) {
                 Spacer(Modifier.width(Spacing.xs))

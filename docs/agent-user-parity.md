@@ -15,7 +15,7 @@
 - 同任务明确续接时，未完待办下无新结果的相同只读查询复用现有停滞提示，不跨轮累计熔断。`turn_end` 提醒只依据本轮输入后的工具结果，未解除才续行一次。
 - `todo` 全部完成后自动清空当前会话清单；`search` 的 `symbols` 可配 `context_lines` 合查多处上下文。重复搜索仅在请求投影中引用相同结果，工具卡保留原始输出。
 - 子代理：`task(action="read")` 返回 `termination`、`accepted`、`terminationReason`（有原因时）和 `changedFiles`。列表仅表示运行状态；运行中、失败、停止、中断和缺少最终结论都不是交付证明。文件列表依据本轮成功的文件写入工具记录，不覆盖所有命令产生的变更。
-- 按需规则：内置 20 份，`TaskRuleMatcher` 可按本轮请求自动匹配其中 14 类（原 8 类含合并中断续做的大任务规则，加上任务验收、测试验证、跨会话复核、安全隐私核查，以及 Git 操作与浏览器自动化）。沿用同名覆盖和区块开关，未自动加载的启用条目仍可用 `loadRule` 读取。
+- 按需规则：内置 20 份，`TaskRuleMatcher` 支持全部 20 类，包括 Android 构建排障、设备操作、定时任务、扩展、工作区信箱及记忆仓库。沿用同名覆盖和区块开关；新建规则只按需读取。命中不扩大工具权限，`loadRule` 可用时才手动补取。
 
 ## 1. 自动化任务
 
@@ -35,7 +35,7 @@
 
 | 用户能做什么 | 界面入口（file:line） | Agent 有对应工具吗 | 工具名与入口（file:line） | 差距说明 |
 |---|---|---|---|---|
-| 查看和筛选记忆 | `MemorySection.kt`、`MemorySettingsController.kt` | 部分 | `memory` 的 `list`、`search`、`read` | 界面在全局或项目内搜索名称、摘要、关键词和正文，可叠加全部、待确认或冲突筛选；工具没有同名筛选开关 |
+| 查看和筛选记忆 | `MemorySection.kt`、`MemorySettingsController.kt` | 部分 | `memory` 的 `list`、`search`、`read` | 界面在全局或项目内搜索名称、摘要、关键词和正文，可叠加全部、待确认或冲突筛选；工具列出命中字段和减词重试的实际查询，不额外展示正文；没有同名筛选开关 |
 | 读取正文 | `MemorySection.kt:348`（点行进 `MemoryEditorPane` `:575`） | 有 | `memory` `action=read`（`MemoryTool.kt:438`） | 无；read 会回 `version` 供乐观锁 |
 | 保存（新建/覆盖） | `MemorySection.kt:624`、`:632` | 有 | `memory` `action=save`（`MemoryTool.kt:497`） | 无；覆盖必须带 `version` |
 | 局部编辑 | `MemorySection.kt:575`（同一编辑器改正文） | 有 | `memory` `action=edit`（`MemoryTool.kt:606`） | 无 |

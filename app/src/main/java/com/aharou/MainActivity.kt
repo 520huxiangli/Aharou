@@ -607,8 +607,7 @@ fun AppNavigation(
     val chatSearchQuery by agentViewModel.chatSearchQuery.collectAsStateWithLifecycle()
     val chatSearchState by agentViewModel.chatSearchState.collectAsStateWithLifecycle()
 
-    // ── 导出会话：SAF 保存文件 ──
-    var pendingExportSessionId by remember { mutableStateOf<String?>(null) }
+    var pendingExportSessionId by rememberSaveable { mutableStateOf<String?>(null) }
     val context = androidx.compose.ui.platform.LocalContext.current
     LaunchedEffect(currentRoute, currentSessionId, currentWorkspace?.path) {
         if (currentRoute == "chat") com.aharou.feature.agent.domain.suggestion.CareWorker.rememberChat(context, currentSessionId, currentWorkspace?.path)

@@ -24,7 +24,13 @@ class TaskRuleMatcherTest {
         "cross-session-review" to "复核一下另一个会话",
         "security-and-privacy" to "做一次安全审查",
         "git-workflow" to "帮我提交一下代码",
-        "browser-automation" to "打开这个网页看看"
+        "browser-automation" to "打开这个网页看看",
+        "android-build-troubleshooting" to "排查 Gradle 同步失败",
+        "host-automation" to "用影子屏打开微信",
+        "scheduled-tasks" to "创建一个定时任务",
+        "extension-management" to "添加 MCP 服务器",
+        "workspace-inbox" to "给另一个工作区留言",
+        "memory-repo" to "查看其他项目的记忆"
     )
     private val rules = tasks.keys.map { RuleEntry(it, "摘要", "正文-$it") }
     private fun render(text: String) = requireNotNull(TaskRuleMatcher.render(rules, text))
@@ -38,8 +44,12 @@ class TaskRuleMatcherTest {
         assertFalse("正文-" in render("谢谢"))
     }
 
+    private fun selected(text: String): Set<String> {
+        val prompt = render(text)
+        return rules.filter { it.content in prompt }.map { it.name }.toSet()
+    }
+
     @Test fun naturalFollowUpsSelectOnlyRelatedRules() {
-        fun selected(text: String) = rules.filter { it.content in render(text) }.map { it.name }.toSet()
         assertEquals(setOf("task-completion-audit", "cross-session-review"), selected("再复核一下另一个会话，有没有全部做完"))
         assertEquals(setOf("task-completion-audit"), selected("这个任务是不是还没做完"))
         assertEquals(setOf("large-task-execution"), selected("上次子代理中断了，继续做"))
@@ -76,11 +86,58 @@ class TaskRuleMatcherTest {
         assertEquals(emptySet<String>(), selected("继续"))
     }
 
+    @Test fun specializedRequestsRequireSpecificActionsOrFailures() {
+        val examples = mapOf(
+            "android-build-troubleshooting" to listOf("Troubleshoot the Android build", "Gradle build failed", "Android 编译失败"),
+            "host-automation" to listOf("Use vscreen to tap the button", "Read my call history", "查看通话记录"),
+            "scheduled-tasks" to listOf("Create a scheduled task", "Pause the recurring task", "Scheduled task is not running", "自动化任务怎么没触发"),
+            "extension-management" to listOf("Install a skill", "Reconnect the MCP server", "排查插件 hooks", "安装这个技能"),
+            "workspace-inbox" to listOf("Check the workspace inbox", "Leave a message for another workspace", "核实工作区投递回执"),
+            "memory-repo" to listOf("Read the memory repository", "Check another project's memory", "同步记忆仓库")
+        )
+        for ((name, requests) in examples) {
+            for (request in requests) {
+                assertEquals(request, setOf(name), selected(request))
+                for (text in listOf("Don't $request", "Do not $request", "For example, $request", "‘$request’", "`$request`")) {
+                    assertNull(text, TaskRuleMatcher.renderMatchedBodies(rules, text))
+                }
+            }
+        }
+        assertEquals(setOf("debugging-workflow", "android-build-troubleshooting"), selected("排查 Android 构建失败"))
+        assertEquals(setOf("memory-repo"), selected("请别创建定时任务，查看记忆仓库"))
+        assertEquals(setOf("workspace-inbox"), selected("不要安装技能，查一下工作区信箱"))
+        assertEquals(setOf("extension-management"), selected("‘创建定时任务’只是标题，重连 MCP 服务"))
+    }
+
+    @Test fun genericMentionsAndOrdinaryBuildsDoNotLoadSpecializedRules() {
+        for (text in listOf(
+            "打一个 Debug 包", "编译 Android 项目", "Run a Gradle build", "Make a debug Android build", "Gradle 版本是多少",
+            "打开设置页面", "推送通知没收到", "手机型号", "影子屏", "app on my phone",
+            "今天有什么任务", "定时器", "scheduled tasks", "插件列表", "MCP", "skill tree",
+            "打开工作区", "给同事留言", "查看邮箱", "workspace inbox", "查看项目记忆", "记住这件事",
+            "memory repository", "示例：添加 MCP 服务器", "比如，查看记忆仓库", "'Install a skill'", "暂时不创建定时任务"
+        )) assertNull(text, TaskRuleMatcher.renderMatchedBodies(rules, text))
+    }
+
+    @Test fun loadHintsAreConditionalForStaticAndDynamicPrompts() {
+        val hint = "仅当 `loadRule` 本轮可用时"
+        val index = requireNotNull(TaskRuleMatcher.renderIndexOnly(rules))
+        assertTrue(hint in index)
+        assertFalse("正文-" in index)
+        assertEquals(index, render("你好"))
+        val bodies = requireNotNull(TaskRuleMatcher.renderMatchedBodies(rules, "创建定时任务"))
+        assertTrue(hint in bodies)
+        assertTrue(bodies in render("创建定时任务"))
+    }
+
     @Test fun newRulesRespectQuotesNegationAndOverrides() {
         for ((name, request) in tasks.entries.drop(8)) {
             val entry = RuleEntry(name, "摘要", "项目覆盖", overridden = true)
             assertTrue("项目覆盖" in requireNotNull(TaskRuleMatcher.renderMatchedBodies(listOf(entry), request)))
             assertNull(TaskRuleMatcher.renderMatchedBodies(listOf(entry.copy(enabled = false)), request))
+            val custom = entry.copy(userDefined = true, overridden = false)
+            assertNull(TaskRuleMatcher.renderMatchedBodies(listOf(custom), request))
+            assertTrue(custom.description in requireNotNull(TaskRuleMatcher.renderIndexOnly(listOf(custom))))
             for (text in listOf("不要$request", "例如$request", "“$request”", "> $request", "~~~\n$request\n~~~")) {
                 assertNull(text, TaskRuleMatcher.renderMatchedBodies(rules, text))
             }

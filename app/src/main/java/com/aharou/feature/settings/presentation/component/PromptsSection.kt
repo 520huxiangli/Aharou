@@ -8,6 +8,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,7 +21,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -36,6 +40,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -46,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.aharou.R
+import com.aharou.core.theme.Radius
 import com.aharou.core.theme.Spacing
 import com.aharou.core.theme.semanticColors
 import com.aharou.core.ui.AppSwitch
@@ -149,6 +155,15 @@ internal fun PromptsSection(
                 modifier = Modifier
                     .padding(horizontal = Spacing.lg)
                     .padding(top = Spacing.sm)
+                    // 横屏大字时限制固定区，避免片段列表被挤到零高度。
+                    .layout { measurable, constraints ->
+                        val limit = if (constraints.hasBoundedHeight) {
+                            maxOf(constraints.minHeight, constraints.maxHeight / 2)
+                        } else constraints.maxHeight
+                        val card = measurable.measure(constraints.copy(maxHeight = limit))
+                        layout(card.width, card.height) { card.placeRelative(0, 0) }
+                    }
+                    .verticalScroll(rememberScrollState())
             ) {
                 SettingsRow(
                     icon = null,
@@ -419,9 +434,7 @@ private fun BlockSwitchRow(
                 text = blockLabel(state.block),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f).padding(end = Spacing.sm)
             )
             AppSwitch(checked = state.enabled, onCheckedChange = onToggle)
         }
@@ -468,16 +481,11 @@ private fun AuxFragmentRow(
                 .padding(start = Spacing.lg, end = Spacing.xs, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = fragment.title,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            FragmentHeading(
+                title = fragment.title,
+                source = fragment.source,
                 modifier = Modifier.weight(1f)
             )
-            Spacer(modifier = Modifier.width(Spacing.sm))
-            SourceBadge(fragment.source)
             Spacer(modifier = Modifier.width(Spacing.sm))
             AppSwitch(checked = fragment.enabled, onCheckedChange = onToggle)
         }
@@ -529,13 +537,14 @@ private fun PromptRow(
                     )
                 }
                 Spacer(modifier = Modifier.width(Spacing.md))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "%02d · %s".format(fragment.number, fragment.title),
-                        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.xs)
+                ) {
+                    FragmentHeading(
+                        title = "%02d · %s".format(fragment.number, fragment.title),
+                        source = fragment.source,
+                        numbered = true
                     )
                     if (fragment.description.isNotBlank()) {
                         Text(
@@ -549,8 +558,6 @@ private fun PromptRow(
                 }
             }
 
-            Spacer(modifier = Modifier.width(Spacing.sm))
-            SourceBadge(fragment.source)
             Spacer(modifier = Modifier.width(Spacing.sm))
             if (selectionMode) {
                 Icon(
@@ -583,6 +590,32 @@ private fun PromptRow(
     ) { row() }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FragmentHeading(
+    title: String,
+    source: PromptFragmentSource,
+    modifier: Modifier = Modifier,
+    numbered: Boolean = false
+) {
+    FlowRow(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+        verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+        itemVerticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = title,
+            style = if (numbered) MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium)
+                else MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+        SourceBadge(source)
+    }
+}
+
 /** 来源徽章：一眼看出该编号的内容来自哪一层。 */
 @Composable
 private fun SourceBadge(source: PromptFragmentSource) {
@@ -603,8 +636,10 @@ private fun SourceBadge(source: PromptFragmentSource) {
         ),
         style = MaterialTheme.typography.labelSmall,
         color = color,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
         modifier = Modifier
-            .background(color.copy(alpha = 0.12f), RoundedCornerShape(6.dp))
+            .background(color.copy(alpha = 0.12f), RoundedCornerShape(Radius.xs))
             .padding(horizontal = 6.dp, vertical = 2.dp)
     )
 }

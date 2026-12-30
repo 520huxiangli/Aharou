@@ -8,6 +8,8 @@ import com.aharou.feature.agent.domain.tool.FileVersionRegistry
 import com.aharou.feature.editor.data.EditorSettings
 import com.aharou.feature.editor.data.EditorSettingsRepository
 import com.aharou.feature.editor.domain.EditorSessionManager
+import com.aharou.feature.editor.domain.FileEncoding
+import com.aharou.feature.editor.domain.TextFileFormat
 import com.aharou.feature.editor.domain.TextMateSetup
 import com.aharou.feature.editor.lsp.DefinitionTarget
 import com.aharou.feature.editor.lsp.EditorLspManager
@@ -31,16 +33,23 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.nio.charset.CharacterCodingException
 import javax.inject.Inject
 
 sealed interface EditorUiState {
     data object Loading : EditorUiState
-    data class Success(val content: String, val scopeName: String?, val path: String, val fingerprint: String) : EditorUiState {
+    data class Success(
+        val content: String,
+        val scopeName: String?,
+        val path: String,
+        val fingerprint: String,
+        val format: TextFileFormat = TextFileFormat()
+    ) : EditorUiState {
         fun restore(snapshot: EditorSessionManager.Snapshot?): EditorSessionManager.Snapshot {
             if (snapshot?.dirty == true) return snapshot
             return EditorSessionManager.Snapshot(
                 content, false, snapshot?.cursorLine ?: 1, snapshot?.cursorColumn ?: 1,
-                snapshot?.scrollY ?: 0, baselineFingerprint = fingerprint
+                snapshot?.scrollY ?: 0, baselineFingerprint = fingerprint, format = format
             )
         }
     }
@@ -79,7 +88,7 @@ class CodeEditorViewModel @Inject constructor(
     private var loadId = 0L
     private var currentPath: String? = null
     private val loadedStates = DocumentCache()
-    private val loadedFingerprints = mutableMapOf<DocumentKey, String?>()
+    private val baselines = mutableMapOf<DocumentKey, EditorFileBaseline>()
     private val pendingSaves = mutableSetOf<EditorSaveRequest>()
     private val writeMutex = Mutex()
 
@@ -105,7 +114,7 @@ class CodeEditorViewModel @Inject constructor(
         val bound = binding ?: return
         val key = DocumentKey(bound.identity, path)
         loadedStates.remove(key)
-        loadedFingerprints.remove(key)
+        baselines.remove(key)
         if (currentPath == path) currentPath = null
         load(path)
     }
@@ -138,13 +147,18 @@ class CodeEditorViewModel @Inject constructor(
 
     fun createSaveRequest(path: String, content: String): EditorSaveRequest? {
         val bound = binding ?: return null
-        return EditorSaveRequest(bound.root, bound.identity, bound.generation, ++requestId, path, content)
+        val baseline = baselines[DocumentKey(bound.identity, path)]
+        if (currentPath == path && _uiState.value !is EditorUiState.Success) return null
+        return EditorSaveRequest(bound.root, bound.identity, bound.generation, ++requestId, path, content, baseline)
     }
 
     internal fun savedBaseline(identity: String, path: String): EditorUiState.Success? {
         val key = DocumentKey(identity, path)
         // 恢复草稿后，磁盘缓存可能已是别人的新版本，不能拿它替换草稿的保存基准。
-        return (loadedStates[key] as? EditorUiState.Success)?.takeIf { it.fingerprint == loadedFingerprints[key] }
+        val baseline = baselines[key] ?: return null
+        return (loadedStates[key] as? EditorUiState.Success)?.takeIf {
+            it.fingerprint == baseline.fingerprint && it.format == baseline.format
+        }
     }
 
     private class DocumentCache {
@@ -227,8 +241,10 @@ class CodeEditorViewModel @Inject constructor(
     private fun showDocument(key: DocumentKey, state: EditorUiState) {
         if (state is EditorUiState.Success) {
             val restored = state.restore(EditorSessionManager.forWorkspace(key.root).snapshot(key.path))
-            loadedFingerprints[key] = restored.baselineFingerprint
-                ?: sha256Fingerprint(restored.baselineContent.toByteArray(Charsets.UTF_8))
+            baselines[key] = EditorFileBaseline(restored.baselineFingerprint, restored.format)
+        } else {
+            baselines.remove(key)
+            loadedStates.remove(key)
         }
         _uiState.value = state
         _documentVersion.value++
@@ -244,9 +260,10 @@ class CodeEditorViewModel @Inject constructor(
             return EditorUiState.TooLarge(maxOf(e.maxBytes + 1, access.fileSize(path)))
         }
         if (looksBinary(bytes)) return EditorUiState.Binary
+        val decoded = FileEncoding.decode(bytes)
         TextMateSetup.ensureInitialized(context)
         val scope = TextMateSetup.scopeNameFor(path)
-        return EditorUiState.Success(bytes.toString(Charsets.UTF_8), scope, path, sha256Fingerprint(bytes))
+        return EditorUiState.Success(decoded.text, scope, path, sha256Fingerprint(bytes), decoded.format)
     }
 
     fun save(request: EditorSaveRequest) = submitSave(request, force = false)
@@ -261,20 +278,22 @@ class CodeEditorViewModel @Inject constructor(
             try {
                 writeMutex.withLock {
                     val key = DocumentKey(bound.identity, request.path)
-                    val baseline = loadedFingerprints[key]
+                    val baseline = request.baseline
+                    val format = baseline?.format ?: TextFileFormat()
                     val result = withContext(Dispatchers.IO) {
                         try {
                             check(workspaceIdentity.matches(bound.root, bound.identity))
                             val current = if (!force && baseline != null) {
                                 bound.access.readBytes(request.path, MAX_EDITABLE_BYTES)
                             } else null
-                            if (current != null && sha256Fingerprint(current) != baseline) {
-                                SaveResult.Conflict(request, current.toString(Charsets.UTF_8)) to null
+                            if (current != null && sha256Fingerprint(current) != baseline?.fingerprint) {
+                                if (looksBinary(current)) throw CharacterCodingException()
+                                SaveResult.Conflict(request, FileEncoding.decode(current).text) to null
                             } else {
+                                val bytes = format.encode(request.content)
                                 check(workspaceIdentity.matches(bound.root, bound.identity))
-                                bound.access.writeFile(request.path, request.content)
-                                SaveResult.Success(request) to
-                                    sha256Fingerprint(request.content.toByteArray(Charsets.UTF_8))
+                                bound.access.writeBytes(request.path, bytes)
+                                SaveResult.Success(request) to sha256Fingerprint(bytes)
                             }
                         } catch (e: CancellationException) {
                             throw e
@@ -283,18 +302,18 @@ class CodeEditorViewModel @Inject constructor(
                             SaveResult.Error(request, e.message) to null
                         }
                     }
-                    if (result.first is SaveResult.Success) {
+                    // 同一路径可能在写入期间重载。旧结果不能重置新文档的草稿，也不能弹出旧冲突。
+                    if (binding === bound && baselines[key] !== baseline) return@withLock
+                    if (binding === bound && result.first is SaveResult.Success) {
                         lastSelfWriteAt = System.currentTimeMillis()
                         val fingerprint = checkNotNull(result.second)
-                        EditorSessionManager.forWorkspace(bound.identity).markSaved(request.path, request.content, fingerprint)
+                        EditorSessionManager.forWorkspace(bound.identity).markSaved(request.path, request.content, fingerprint, format)
                         val saved = EditorUiState.Success(request.content,
-                            (loadedStates[key] as? EditorUiState.Success)?.scopeName, request.path, fingerprint)
+                            (loadedStates[key] as? EditorUiState.Success)?.scopeName, request.path, fingerprint, format)
                         loadedStates[key] = saved
-                        loadedFingerprints[key] = fingerprint
-                        if (binding === bound) {
-                            versions.recordExternal(bound.access.toDisplayPath(request.path), fingerprint)
-                            if (currentPath == key.path) _uiState.value = saved
-                        }
+                        baselines[key] = EditorFileBaseline(fingerprint, format)
+                        versions.recordExternal(bound.access.toDisplayPath(request.path), fingerprint)
+                        if (currentPath == key.path) _uiState.value = saved
                     }
                     _saveEvents.send(result.first)
                 }
@@ -309,7 +328,7 @@ class CodeEditorViewModel @Inject constructor(
         val bound = binding ?: return
         val key = DocumentKey(bound.identity, path)
         loadedStates.remove(key)
-        loadedFingerprints.remove(key)
+        baselines.remove(key)
         if (currentPath == path) {
             currentPath = null
             load(path)
@@ -322,7 +341,15 @@ class CodeEditorViewModel @Inject constructor(
         const val BINARY_SNIFF_BYTES = 8000
 
         fun looksBinary(bytes: ByteArray): Boolean {
-            for (i in 0 until minOf(bytes.size, BINARY_SNIFF_BYTES)) {
+            val marked = FileEncoding.bomEncoding(bytes)
+            val limit = minOf(bytes.size, BINARY_SNIFF_BYTES)
+            if (marked == FileEncoding.UTF_16_LE || marked == FileEncoding.UTF_16_BE) {
+                for (i in 2 until limit - 1 step 2) {
+                    if (bytes[i].toInt() == 0 && bytes[i + 1].toInt() == 0) return true
+                }
+                return false
+            }
+            for (i in 0 until limit) {
                 if (bytes[i].toInt() == 0) return true
             }
             return false

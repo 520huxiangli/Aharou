@@ -63,7 +63,7 @@ internal fun DrawerSearchField(
         modifier = Modifier.fillMaxWidth(),
         trailing = if (query.isEmpty()) null else {
             {
-                IconButton(onClick = onClear, modifier = Modifier.size(24.dp)) {
+                IconButton(onClick = onClear) {
                     Icon(
                         imageVector = FeatherIcons.X,
                         contentDescription = stringResource(R.string.common_clear),

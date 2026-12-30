@@ -325,6 +325,12 @@ android {
         unitTests.isIncludeAndroidResources = true
         // 失败用例打印完整堆栈：CI 日志默认只留首行，定位迁移校验差异时看不到 Room 的期望/实际结构
         unitTests.all {
+            // Robolectric 自带的 Conscrypt 没有 Linux ARM64 JNI，测试启动时改用 JVM 默认提供者。
+            if (System.getProperty("os.name").equals("Linux", ignoreCase = true) &&
+                System.getProperty("os.arch").lowercase() in setOf("aarch64", "arm64")
+            ) {
+                it.systemProperty("robolectric.conscryptMode", "OFF")
+            }
             it.testLogging {
                 exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
             }

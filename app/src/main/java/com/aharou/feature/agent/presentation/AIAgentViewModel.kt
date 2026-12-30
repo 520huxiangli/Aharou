@@ -795,7 +795,7 @@ class AIAgentViewModel @Inject constructor(
     fun dismissFallbackNotice() = _currentSessionId.value?.let { turnRuntime.dismissFallbackNotice(it) }
 
     /** 尾部断在哪一形状（非空即展示「继续」入口）；流式中、有提问待答时为 null。 */
-    val resumableTail: StateFlow<ResumableTail?> = chatRecovery.resumableTail(_currentSessionId, agentState, askUserQuestionManager.pendingQuestion, viewModelScope)
+    val resumableTail: StateFlow<ResumableTail?> = chatRecovery.resumableTail(currentSessionState, askUserQuestionManager.pendingQuestion, viewModelScope)
 
     private fun setKeySwitchState(sessionId: String, state: KeySwitchState?) =
         turnRuntime.setKeySwitchState(sessionId, state)
@@ -1269,13 +1269,12 @@ class AIAgentViewModel @Inject constructor(
         }
     }
 
-    /**
-     * 尾部中断后的「继续」：发一条普通用户消息触发下一轮，与手打发送完全同一条链路；
-     * 界面看到的文案是「继续」，真正给模型的是重发的用户问题或继续提醒（[ChatRecoveryController.continueModelRequest]）。
-     */
     fun continueInterrupted(tail: ResumableTail) {
-        val sid = _currentSessionId.value ?: return
-        enqueueAgentRequest(context.getString(R.string.chat_continue_interrupted), modelRequest = chatRecovery.continueModelRequest(tail), projectRoot = currentSessionState.value?.workspacePath.orEmpty(), targetSessionId = sid)
+        if (!chatRecovery.claimContinuation(tail, resumableTail.value, currentSessionState.value, pendingUserQuestion.value)) return
+        enqueueAgentRequest(
+            context.getString(R.string.chat_continue_interrupted), modelRequest = chatRecovery.continueModelRequest(tail),
+            projectRoot = tail.workspacePath, targetSessionId = tail.sessionId
+        )
     }
 
     /** 导出单个会话为文本/JSON 并交系统分享；不碰备份（备份走抽屉里的导出）。 */

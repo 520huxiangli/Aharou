@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -198,7 +199,9 @@ internal fun PluginToolbarButtons(
     val available = enabled && entries.none { it.busy }
     Box {
         if (entries.any { it.busy }) {
-            Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(Spacing.lg)) }
+            Box(Modifier.minimumInteractiveComponentSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(Modifier.size(Spacing.lg))
+            }
         } else if (entries.size == 1) {
             UploadIconButton(available, resolveIcon(first.icon) ?: pluginPageIcon(first.icon), first.title.resolve(language)) {
                 open(entries.first())

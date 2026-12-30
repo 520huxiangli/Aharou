@@ -136,7 +136,7 @@ class CodeEditorViewModelTest {
             every { first.readBytes(path, 2L * 1024 * 1024) } throws IOException("offline")
             model.save(request)
             assertEquals(SaveResult.Error(request, "offline"), model.saveEvents.first())
-            verify(exactly = 0) { first.writeFile(any(), any(), any(), any()) }
+            verify(exactly = 0) { first.writeBytes(any(), any(), any()) }
         } finally {
             unmockkObject(TextMateSetup)
             session.forget(path)
@@ -144,10 +144,47 @@ class CodeEditorViewModelTest {
     }
 
     @Test
+    fun gbkSave_preservesBytesAndRejectsUnmappableEdits() = runTest(dispatcher) {
+        val path = "~/workspace/legacy"
+        val workspace = java.util.UUID.randomUUID().toString()
+        bindRemote(path, workspace)
+        val gbk = charset("GBK")
+        val original = "中文测试".toByteArray(gbk)
+        val updated = "中文内容".toByteArray(gbk)
+        every { first.readBytes(path, 2L * 1024 * 1024) } returns original
+        mockkObject(TextMateSetup)
+        try {
+            every { TextMateSetup.ensureInitialized(any()) } returns Unit
+            every { TextMateSetup.scopeNameFor(path) } returns null
+            model.load(path)
+            val loaded = model.uiState.first { it !is EditorUiState.Loading } as EditorUiState.Success
+            assertEquals("中文测试", loaded.content)
+            val invalid = requireNotNull(model.createSaveRequest(path, "\uD800\uDC00"))
+            model.save(invalid)
+            assertTrue(model.saveEvents.first() is SaveResult.Error)
+            verify(exactly = 0) { first.writeBytes(any(), any(), any()) }
+            val valid = requireNotNull(model.createSaveRequest(path, "中文内容"))
+            model.save(valid)
+            assertEquals(SaveResult.Success(valid), model.saveEvents.first())
+            verify(exactly = 1) { first.writeBytes(path, updated, true) }
+            assertEquals(sha256Fingerprint(updated), model.savedBaseline(workspace, path)?.fingerprint)
+            val overwrite = requireNotNull(model.createSaveRequest(path, "中文覆盖"))
+            model.save(overwrite)
+            assertEquals(SaveResult.Conflict(overwrite, "中文测试"), model.saveEvents.first())
+            model.saveForce(overwrite)
+            assertEquals(SaveResult.Success(overwrite), model.saveEvents.first())
+            verify(exactly = 1) { first.writeBytes(path, "中文覆盖".toByteArray(gbk), true) }
+        } finally {
+            unmockkObject(TextMateSetup)
+            EditorSessionManager.forWorkspace(workspace).forget(path)
+        }
+    }
+
+    @Test
     fun lateSave_keepsOriginalBoundRootAndCannotAffectNewBinding() = runTest(dispatcher) {
         val started = CountDownLatch(1)
         val release = CountDownLatch(1)
-        every { first.writeFile(any(), any(), any(), any()) } answers {
+        every { first.writeBytes(any(), any(), any()) } answers {
             started.countDown()
             check(release.await(5, TimeUnit.SECONDS))
         }
@@ -163,8 +200,69 @@ class CodeEditorViewModelTest {
         assertEquals(SaveResult.Success(request), event.await())
         assertFalse(model.accepts(request))
         assertEquals(EditorUiState.Loading, model.uiState.value)
-        verify(exactly = 1) { first.writeFile("~/workspace/a", "saved", any(), any()) }
-        verify(exactly = 0) { second.writeFile(any(), any(), any(), any()) }
+        verify(exactly = 1) { first.writeBytes("~/workspace/a", "saved".toByteArray(), any()) }
+        verify(exactly = 0) { second.writeBytes(any(), any(), any()) }
+    }
+
+    @Test
+    fun lateSave_afterRebindingSameWorkspace_keepsReplacementDraftAndBaseline() = runTest(dispatcher) {
+        val workspace = java.util.UUID.randomUUID().toString()
+        val path = "~/workspace/rebound"
+        val session = EditorSessionManager.forWorkspace(workspace)
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        every { first.writeBytes(path, any(), true) } answers {
+            started.countDown()
+            check(release.await(5, TimeUnit.SECONDS))
+        }
+        val original = model.bindWorkspace("/one", workspace)
+        val request = requireNotNull(model.createSaveRequest(path, "old"))
+        val draft = EditorSessionManager.Snapshot("new draft", true, 1, 1, 0, "new", "new-hash")
+        try {
+            model.save(request)
+            runCurrent()
+            try {
+                assertTrue(withContext(Dispatchers.IO) { started.await(5, TimeUnit.SECONDS) })
+                model.unbindWorkspace(original)
+                model.bindWorkspace("/one", workspace)
+                session.saveSnapshot(path, draft)
+            } finally {
+                release.countDown()
+            }
+            assertEquals(SaveResult.Success(request), model.saveEvents.first())
+            assertFalse(model.accepts(request))
+            assertEquals(draft, session.snapshot(path))
+            assertNull(model.savedBaseline(workspace, path))
+        } finally {
+            session.forget(path)
+        }
+    }
+
+    @Test
+    fun bomOnlyChangeIsAConflictAndForceSaveKeepsOriginalEncoding() = runTest(dispatcher) {
+        val path = "~/workspace/mark"
+        val workspace = java.util.UUID.randomUUID().toString()
+        bindRemote(path, workspace)
+        val body = "plain".toByteArray()
+        val marked = byteArrayOf(0xef.toByte(), 0xbb.toByte(), 0xbf.toByte()) + body
+        every { first.readBytes(path, 2L * 1024 * 1024) } returnsMany listOf(body, marked)
+        mockkObject(TextMateSetup)
+        try {
+            every { TextMateSetup.ensureInitialized(any()) } returns Unit
+            every { TextMateSetup.scopeNameFor(path) } returns null
+            model.load(path)
+            assertTrue(model.uiState.first { it !is EditorUiState.Loading } is EditorUiState.Success)
+            val request = requireNotNull(model.createSaveRequest(path, "changed"))
+            model.save(request)
+            assertEquals(SaveResult.Conflict(request, "plain"), model.saveEvents.first())
+            verify(exactly = 0) { first.writeBytes(any(), any(), any()) }
+            model.saveForce(request)
+            assertEquals(SaveResult.Success(request), model.saveEvents.first())
+            verify(exactly = 1) { first.writeBytes(path, "changed".toByteArray(), true) }
+        } finally {
+            unmockkObject(TextMateSetup)
+            EditorSessionManager.forWorkspace(workspace).forget(path)
+        }
     }
 
     @Test
@@ -185,8 +283,8 @@ class CodeEditorViewModelTest {
         val event = async(UnconfinedTestDispatcher(testScheduler)) { model.saveEvents.first() }
         model.save(request)
         assertTrue(event.await() is SaveResult.Error)
-        verify(exactly = 0) { first.writeFile(any(), any(), any(), any()) }
-        verify(exactly = 0) { second.writeFile(any(), any(), any(), any()) }
+        verify(exactly = 0) { first.writeBytes(any(), any(), any()) }
+        verify(exactly = 0) { second.writeBytes(any(), any(), any()) }
     }
 
     @Test
@@ -198,8 +296,8 @@ class CodeEditorViewModelTest {
         val event = async(UnconfinedTestDispatcher(testScheduler)) { model.saveEvents.first() }
         model.saveForce(request)
         assertEquals(SaveResult.Success(request), event.await())
-        verify(exactly = 1) { first.writeFile("~/workspace/a", "original", any(), any()) }
-        verify(exactly = 0) { first.writeFile("~/workspace/b", any(), any(), any()) }
+        verify(exactly = 1) { first.writeBytes("~/workspace/a", "original".toByteArray(), any()) }
+        verify(exactly = 0) { first.writeBytes("~/workspace/b", any(), any()) }
         assertTrue(model.isShowing("/one", "one", "~/workspace/b"))
     }
 

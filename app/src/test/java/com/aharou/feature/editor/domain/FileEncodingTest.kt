@@ -3,7 +3,9 @@ package com.aharou.feature.editor.domain
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Test
+import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
 
 /**
@@ -82,10 +84,44 @@ class FileEncodingTest {
     }
 
     @Test
-    fun decode_invalidUtf8Bytes_fallsBackToGbk() {
-        // 0xFF 在任何位置都不是合法 UTF-8，必须落到 GBK 回退分支。
-        val decoded = FileEncoding.decode(byteArrayOf(0xFF.toByte(), 0xFF.toByte()))
-        assertEquals(FileEncoding.GBK, decoded.encoding)
+    fun decode_malformedBomBodyOrIncompleteGbk_neverSubstitutesCharacters() {
+        for (bytes in listOf(
+            FileEncoding.UTF_8.bom!! + "中文".toByteArray(gbk),
+            FileEncoding.UTF_16_LE.bom!! + byteArrayOf(0x41),
+            FileEncoding.UTF_16_BE.bom!! + byteArrayOf(0xd8.toByte(), 0x00),
+            byteArrayOf(0x81.toByte()),
+            byteArrayOf(0xff.toByte(), 0xff.toByte())
+        )) {
+            assertThrows(CharacterCodingException::class.java) { FileEncoding.decode(bytes) }
+        }
+    }
+
+    @Test
+    fun encode_preservesExactBytesIncludingBomLineEndingsAndLeadingContentMark() {
+        for (encoding in FileEncoding.entries) {
+            val prefix = encoding.bom ?: byteArrayOf()
+            val bytes = prefix + "A中文\r\n".toByteArray(encoding.charset)
+            val decoded = FileEncoding.decode(bytes)
+            assertEquals(encoding, decoded.encoding)
+            assertEquals(encoding.bom != null, decoded.hasBom)
+            assertArrayEquals(bytes, decoded.format.encode(decoded.text))
+            assertArrayEquals(prefix, decoded.format.encode(""))
+        }
+        val bytes = "plain".toByteArray()
+        assertArrayEquals(bytes, FileEncoding.decode(bytes).format.encode("plain"))
+        val doubled = "\uFEFF\uFEFFtitle".toByteArray()
+        val decoded = FileEncoding.decode(doubled)
+        assertEquals("\uFEFFtitle", decoded.text)
+        assertArrayEquals(doubled, decoded.format.encode(decoded.text))
+    }
+
+    @Test
+    fun encode_unrepresentableCharactersOrMalformedSurrogates_failBeforeWrite() {
+        assertThrows(CharacterCodingException::class.java) { TextFileFormat(FileEncoding.GBK).encode("\uD840\uDC00") }
+        for (encoding in FileEncoding.entries) {
+            assertThrows(CharacterCodingException::class.java) { TextFileFormat(encoding).encode("\uD800") }
+        }
+        assertThrows(CharacterCodingException::class.java) { TextFileFormat().encode("\uFEFFtext") }
     }
 
     @Test

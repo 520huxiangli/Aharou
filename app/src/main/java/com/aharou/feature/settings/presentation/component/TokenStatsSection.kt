@@ -47,6 +47,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.aharou.R
 import com.aharou.core.theme.Spacing
 import com.aharou.core.theme.TokenStatsPalette
@@ -79,6 +80,7 @@ import compose.icons.FeatherIcons
 import compose.icons.feathericons.Check
 import compose.icons.feathericons.ChevronDown
 import compose.icons.feathericons.X
+import kotlinx.coroutines.Job
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -96,7 +98,7 @@ private const val CALLS_PAGE_SIZE = 10
 @Composable
 internal fun TokenStatsSection(
     state: TokenStatsUiState,
-    onEnsureStarted: () -> Unit = {},
+    onEnsureStarted: () -> Job,
     onSelectPeriod: (TokenStatsPeriod) -> Unit,
     onSelectPage: (Int) -> Unit,
     onSelectProviderPage: (Int) -> Unit = {},
@@ -105,7 +107,10 @@ internal fun TokenStatsSection(
     onSelectFilterModel: (String?) -> Unit = {},
     onClearFilters: () -> Unit = {}
 ) {
-    LaunchedEffect(Unit) { onEnsureStarted() }
+    LifecycleResumeEffect(Unit) {
+        val subscription = onEnsureStarted()
+        onPauseOrDispose { subscription.cancel() }
+    }
     val context = LocalContext.current
     val lazyListState = rememberLazyListState()
 

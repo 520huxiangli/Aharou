@@ -16,6 +16,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -58,6 +59,7 @@ internal class ReadAloudViewModel @Inject constructor(
     val currentText: StateFlow<String?> = _currentText.asStateFlow()
 
     private var job: Job? = null
+    private var generation = 0L
 
     /** 朗读独占的播报会话：与通话分开，点朗读不会掐断正在进行的通话。 */
     private val playback = playbackHub.newSession()
@@ -112,17 +114,28 @@ internal class ReadAloudViewModel @Inject constructor(
         toggle(text)
     }
 
-    /** 朗读一段文本；正在播同一段时再点即停止。 */
+    /** 合成或播放时再点同一段即停止。 */
     fun toggle(text: String, speaker: VoiceSpeaker = VoiceSpeaker.AI) {
-        if (_currentText.value == text && _state.value is ReadAloudState.Playing) {
+        if (_currentText.value == text) {
             stop()
             return
         }
+        val request = ++generation
         job?.cancel()
+        playback.stop()
+        _currentText.value = text
+        _state.value = ReadAloudState.Synthesizing
+        // 同一段也可能停止后立即重播，不能仅凭文本判断迟到的回调属于哪一轮。
+        fun finish(result: ReadAloudState) {
+            if (request != generation) return
+            generation++
+            _currentText.value = null
+            _state.value = result
+        }
+        val onCompletion: () -> Unit = {
+            viewModelScope.launch { finish(ReadAloudState.Idle) }
+        }
         job = viewModelScope.launch {
-            playback.stop()
-            _currentText.value = text
-            _state.value = ReadAloudState.Synthesizing
             try {
                 // 用户侧没单独设音色时跟 AI 共用同一个；空音色交给服务端默认。
                 val voice = if (speaker == VoiceSpeaker.USER) {
@@ -139,14 +152,11 @@ internal class ReadAloudViewModel @Inject constructor(
                         // 直接边合成边播；云端整条都走不通才落到下面的本机合成。
                         val cloudUri = loaded.profile.cloudVoiceUri
                         if (cloudUri.isNotBlank()) {
+                            ensureActive()
                             _state.value = ReadAloudState.Playing
-                            val started = playback.speakStreamed(text, voice = cloudUri) {
-                                viewModelScope.launch {
-                                    _currentText.value = null
-                                    _state.value = ReadAloudState.Idle
-                                }
-                            }
-                            if (started) return@launch
+                            if (playback.speakStreamed(text, cloudUri, onCompletion)) return@launch
+                            ensureActive()
+                            _state.value = ReadAloudState.Synthesizing
                         }
                         val localKey = TtsCache.key(text, voice, LOCAL_TTS_MODEL, LOCAL_TTS_SOURCE)
                         val audio = ttsCache.get(localKey)?.let { cached ->
@@ -159,13 +169,9 @@ internal class ReadAloudViewModel @Inject constructor(
                             }
                             .getOrNull()?.also { ttsCache.put(localKey, it) }
                         if (audio != null) {
+                            ensureActive()
                             _state.value = ReadAloudState.Playing
-                            playback.playOnce(audio) {
-                                viewModelScope.launch {
-                                    _currentText.value = null
-                                    _state.value = ReadAloudState.Idle
-                                }
-                            }
+                            playback.playOnce(audio, onCompletion)
                             return@launch
                         }
                     }
@@ -177,42 +183,34 @@ internal class ReadAloudViewModel @Inject constructor(
                 } else {
                     null
                 }
+                ensureActive()
                 if (provider == null || model.isBlank() || provider.firstUsableApiKey.isBlank()) {
                     // 没配云端合成：落回手机自带的引擎；连它也没有才算真没法念
                     _state.value = ReadAloudState.Playing
                     val spoken = playback.speakSystem(text)
-                    _currentText.value = null
-                    _state.value = if (spoken) {
-                        ReadAloudState.Idle
-                    } else {
-                        ReadAloudState.Error(R.string.voice_tts_not_configured)
-                    }
+                    finish(
+                        if (spoken) ReadAloudState.Idle
+                        else ReadAloudState.Error(R.string.voice_tts_not_configured),
+                    )
                     return@launch
                 }
                 _state.value = ReadAloudState.Playing
                 // 边合成边播；服务商不支持 PCM 流时内部会自己整段回退
-                val started = playback.speakStreamed(text, voice = voice) {
-                    // 自然播完：回到空闲。在 IO 线程回调，切回主线程改状态
-                    viewModelScope.launch {
-                        _currentText.value = null
-                        _state.value = ReadAloudState.Idle
-                    }
-                }
-                if (!started) {
-                    _currentText.value = null
-                    _state.value = ReadAloudState.Error(R.string.voice_tts_failed)
+                if (!playback.speakStreamed(text, voice, onCompletion)) {
+                    finish(ReadAloudState.Error(R.string.voice_tts_failed))
                 }
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
+                ensureActive()
                 FileLogger.e(TAG, "朗读失败", e)
-                _currentText.value = null
-                _state.value = ReadAloudState.Error(R.string.voice_tts_failed)
+                finish(ReadAloudState.Error(R.string.voice_tts_failed))
             }
         }
     }
 
     /** 停止朗读。 */
     fun stop() {
+        generation++
         job?.cancel()
         job = null
         playback.stop()

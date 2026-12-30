@@ -17,11 +17,45 @@ internal object TaskRuleMatcher {
         "cross-session-review" to Regex("(?:复核|回查|核实|看看|查看|接手|检查|对照).{0,10}(?:另一个|其他|上个|上一个|之前的|上次的)会话|跨会话(?:复核|核对|接手)|\\b(?:review|check) (?:the )?(?:other|previous) session\\b"),
         "security-and-privacy" to Regex("(?:安全|隐私|权限).{0,6}(?:审查|审计|评估|排查|检查|漏洞|风险|越界|边界|问题|隐患|泄漏)|(?:检查|排查|审查|核实|评估|看看).{0,8}(?:安全|隐私|权限|凭据|密钥|越权|注入|泄漏)|(?:排查|检查|修复|防止).{0,8}(?:安全漏洞|注入|路径穿越|越权|权限绕过|凭据泄漏|密钥泄漏|隐私泄漏)|\\b(?:security (?:audit|review)|privacy review|path traversal|command injection|credential leak)\\b"),
         "git-workflow" to Regex("\\bgit\\b|提交(?:信息|记录|规范|一下|这段|代码|改动)|推送(?:到|远端|代码|分支|一下|上去|仓库)|强推|变基|合并冲突|回滚(?:提交|版本|这次|到)|分支(?:切换|合并|删除)|stash|\\bcommit\\b"),
-        "browser-automation" to Regex("浏览器|打开(?:这个|那个|一下)?(?:网页|链接|网址)|网页(?:抓取|自动化|操作|点击|填写)|抓(?:取|一下)?(?:网页|页面)|填写表单|提交表单|爬虫|\\bbrowser\\b")
+        "browser-automation" to Regex("浏览器|打开(?:这个|那个|一下)?(?:网页|链接|网址)|网页(?:抓取|自动化|操作|点击|填写)|抓(?:取|一下)?(?:网页|页面)|填写表单|提交表单|爬虫|\\bbrowser\\b"),
+        "android-build-troubleshooting" to Regex(
+            """(?:android\s*(?:项目)?\s*(?:构建|编译|打包)|gradle\s*(?:构建|编译|打包|同步)?|aapt2)\s*(?:一直|又|总是)?(?:失败|报错|出错|异常|卡住|超时|排障|错误)|""" +
+                """(?:排查|诊断|修复|定位|解决).{0,6}(?:android\s*(?:构建|编译|打包)|gradle\s*(?:构建|编译|打包|同步)?)\s*(?:问题|故障)|""" +
+                """\b(?:(?:troubleshoot|diagnose) (?:the |an? )?(?:android|gradle) build|(?:android build|gradle(?: build| sync)?|aapt2) (?:failed|fails|failure|error|timeout))\b"""
+        ),
+        "host-automation" to Regex(
+            """(?:启动|打开|使用|通过|用|操作|关闭)\s*(?:影子屏|vscreen|a11y|shizuku|无障碍服务)|(?:用|通过)无障碍(?:点击|操作|截图|读取)|(?:操作|控制)(?:我的|这台)?手机|""" +
+                """(?:打开|启动)(?:一下)?(?:手机上的?(?:应用|app|微信|支付宝|抖音|qq)|微信|支付宝|抖音)|(?:查看|读取|查询|查一下|看看)(?:一下)?(?:手机|系统|最近的?|今天的?)?(?:通知栏|通话记录|剪贴板|短信记录|手机屏幕|手机通知|系统通知|最近的?通知)|(?:设置|设个|定个|创建).{0,8}闹钟|""" +
+                """\b(?:(?:use|start|open|stop) (?:vscreen|shizuku|a11y)|(?:open|launch) (?:an? |the )?app on my phone|(?:read|check) (?:my |the )?(?:phone notifications|call history|clipboard)|set an alarm)\b"""
+        ),
+        "scheduled-tasks" to Regex(
+            """(?:设置|配置|创建|新建|添加|新增|修改|暂停|恢复|删除|取消|启用|禁用|排查|查看).{0,6}(?:(?:定时|周期性?|自动化|计划|事件触发(?:的)?)任务|scheduledtasks)|""" +
+                """(?:定时任务|自动化任务|周期任务|scheduledtasks).{0,6}(?:没触发|不触发|未触发|没执行|不执行|未执行)|(?:每天|每隔|每周|收到通知后|开机后).{0,10}自动(?:运行|执行)|""" +
+                """\b(?:(?:create|add|configure|pause|resume|delete|disable|troubleshoot) (?:an? |the )?(?:scheduled|recurring|event-triggered|automation) tasks?|schedule (?:a |the )?task|scheduled task (?:is )?not (?:running|triggering))\b"""
+        ),
+        "extension-management" to Regex(
+            """(?:安装|装)(?:一下|这个|一个|个)?\s*(?:技能|skills?\b)|(?:开发|排查|调试|配置|检查).{0,6}插件\s*(?:hooks?|钩子|事件|设置入口)|""" +
+                """(?:添加|新增|配置|管理|移除|删除|重连|列出|排查).{0,5}(?:mcp\s*(?:服务(?:器)?|server)|自动提醒规则|工具自动提醒)|""" +
+                """\b(?:install (?:an? |this |the )?skill|(?:add|configure|manage|remove|reconnect|list) (?:an? |the )?mcp servers?|(?:debug|develop|configure|troubleshoot) (?:the )?plugin (?:hooks?|settings entry))\b"""
+        ),
+        "workspace-inbox" to Regex(
+            """(?:跨工作区|(?:给|向|到).{1,12}工作区)(?:的?信箱)?(?:发(?:个|一条)?消息|发信|留言|留话|留个言|留个话|投递|交接|转交|传话)|(?:交接|转交|投递).{0,8}(?:给|到).{1,12}工作区|""" +
+                """(?:查|看|读|核实|核对|检查).{0,8}(?:工作区|共享区?)(?:的)?(?:信箱|收件箱|投递回执|消息回执)|""" +
+                """\b(?:(?:check|read|open) (?:the |my )?workspace inbox|(?:send|leave) (?:a |the )?message (?:to|for|in) (?:another|the other) workspace|hand off (?:a |the )?task to another workspace)\b"""
+        ),
+        "memory-repo" to Regex(
+            """(?:查|读取|搜索|同步|配置|核对|翻一下|看看).{0,6}(?:记忆仓库|memory-repo)|记忆仓库(?:的)?同步(?:失败|冲突|异常)|""" +
+                """(?:查看|查阅|读取|参照|对照|参考|看看|查一下).{0,6}(?:其他|其它|另一个|别的)(?:项目|工作区)(?:的)?(?:项目)?记忆|跨(?:项目|工作区)(?:查阅|查看|读取|参照|参考|对照)记忆|""" +
+                """\b(?:check|read|inspect|search|sync|configure) (?:the |my |remote )?(?:memory repo(?:sitory)?|another (?:project|workspace)'s memory)\b"""
+        )
     )
     private val clauses = Regex("[，。！？；,;!?]+")
-    private val quoted = Regex("`[^`]*`|“[^”]*”|「[^」]*」|\"[^\"]*\"")
-    private val skip = Regex("(?<!要)不要|(?<!需)不需要|(?<!用)不用|无需|别再|暂不|先别|禁止|不是要|什么是|是什么意思|举例|例如|翻译|改写句子|^\\s*(?:别|不必|不想|不许|不跑|不做)|\\b(?:do not|don't|what is|example)\\b")
+    private val quoted = Regex("`[^`]*`|“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’|\"[^\"]*\"|(?<![a-zA-Z])'[^']*'(?![a-zA-Z])")
+    private val exampleSeparator = Regex("(?:例如|比如|举例|示例|\\bfor example)\\s*[,，]")
+    private val skip = Regex(
+        """(?<!要)不要|(?<!需)不需要|(?<!用)不用|无需|别再|暂时?不|先不|先别|请别|请勿|禁止|不是要|什么是|是什么意思|举例|例如|比如|示例|样例|翻译|改写句子|""" +
+            """^\s*(?:别|不必|不想|不许|不跑|不做|引用[:：])|\b(?:do not|should not|never|don['’]t|what is|example|translate|quote)\b"""
+    )
 
     private fun matches(text: String): Set<String> {
         if (text.isBlank()) return emptySet()
@@ -38,7 +72,8 @@ internal object TaskRuleMatcher {
                 continue
             }
             if (plain.isEmpty() || plain.startsWith('>')) continue
-            for (part in clauses.split(quoted.replace(plain, " ").lowercase())) {
+            val request = quoted.replace(plain, " ").lowercase()
+            for (part in clauses.split(exampleSeparator.replace(request, "示例："))) {
                 if (part.isBlank() || skip.containsMatchIn(part)) continue
                 for ((name, pattern) in triggers) {
                     if (name !in selected && pattern.containsMatchIn(part)) selected.add(name)
@@ -50,7 +85,9 @@ internal object TaskRuleMatcher {
 
     fun containsBody(prompt: String, body: String): Boolean = "]\n$body\n[/规则]" in prompt
 
-    const val LOADED_HEADER = "本轮已加载的规则无需重复调用 `loadRule`，其他规则仍可按需读取。"
+    private const val LOAD_HINT = "仅当 `loadRule` 本轮可用时，才按清单名称补取其余匹配规则。"
+    const val LOADED_HEADER = "本轮已加载的规则无需重复读取。$LOAD_HINT"
+    private const val INDEX_FOOTER = "\n本轮已注入的规则直接遵循。$LOAD_HINT"
 
     /** 静态规则清单（放进 system prompt，不随当轮用户输入变化，保住前缀缓存）。 */
     fun renderIndexOnly(rules: List<RuleEntry>): String? {
@@ -59,7 +96,7 @@ internal object TaskRuleMatcher {
         return buildString {
             append("按需规则 (rules)（名称: 何时使用）：")
             for (rule in enabled) append("\n- ${rule.name}: ${rule.description.ifBlank { "（无摘要）" }}")
-            append("\n本轮已注入的规则直接遵循；其余匹配项按清单名称用 `loadRule` 补取。")
+            append(INDEX_FOOTER)
         }
     }
 
@@ -87,7 +124,7 @@ internal object TaskRuleMatcher {
             append("按需规则 (rules)（名称: 何时使用）：")
             for (rule in enabled) append("\n- ${rule.name}: ${rule.description.ifBlank { "（无摘要）" }}")
             if (matched == null) {
-                append("\n本轮已注入的规则直接遵循；其余匹配项按清单名称用 `loadRule` 补取。")
+                append(INDEX_FOOTER)
             } else {
                 append("\n\n").append(matched)
             }

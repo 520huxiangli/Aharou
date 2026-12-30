@@ -10,6 +10,7 @@ import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.export.ExportFormat
 import com.aharou.feature.agent.domain.export.SessionExportMapper
 import com.aharou.feature.agent.domain.model.AgentMessage
+import com.aharou.feature.agent.domain.model.ChatSession
 import com.aharou.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aharou.feature.agent.domain.session.SessionUseCase
 import com.aharou.feature.agent.domain.tool.question.PendingUserQuestion
@@ -21,18 +22,29 @@ import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.withContext
 
-/**
- * 断尾可否继续：尾部形状 + 最后一条用户消息（用户提问没被回答时重发它，而不是发「继续」提醒）。
- */
-data class ResumableTail(val shape: InterruptedTailShape, val lastUserText: String)
+// 两次中断即使问题完全相同，也是不同的点击目标，不能按内容合并。
+class ResumableTail(
+    val sessionId: String,
+    val workspacePath: String,
+    val shape: InterruptedTailShape,
+    val lastUserText: String,
+) {
+    private var consumed = false
+
+    internal fun consume(): Boolean {
+        if (consumed) return false
+        consumed = true
+        return true
+    }
+}
 
 /**
  * 聊天页的两件「会话级」附带能力：中断后继续、把会话导出成文本/JSON 分享出去。
@@ -45,35 +57,59 @@ data class ResumableTail(val shape: InterruptedTailShape, val lastUserText: Stri
 class ChatRecoveryController @Inject constructor(
     private val messagePersistenceUseCase: MessagePersistenceUseCase,
     private val sessionUseCase: SessionUseCase,
+    private val runs: SessionRunRegistry,
 ) {
 
-    /**
-     * 当前会话尾部是否「跑到一半断了」；null 表示不展示「继续」入口。
-     *
-     * 三个前置条件都在这里判：会话在流式中（状态机 Loading/Streaming）、有提问待答
-     * （问题卡片本身就是入口）、尾部已被 [InterruptedTailDetector] 判为可继续。
-     */
+    private fun canResume(sessionId: String, state: AgentUIState?, question: PendingUserQuestion?): Boolean =
+        state !is AgentUIState.Loading && state !is AgentUIState.Streaming &&
+            (question == null || (question.sessionId.isNotBlank() && question.sessionId != sessionId))
+
     fun resumableTail(
-        sessionIds: Flow<String?>,
-        agentState: Flow<AgentUIState>,
-        pendingQuestion: Flow<PendingUserQuestion?>,
+        session: StateFlow<ChatSession?>,
+        pendingQuestion: StateFlow<PendingUserQuestion?>,
         scope: CoroutineScope,
-    ): StateFlow<ResumableTail?> = combine(sessionIds, agentState, pendingQuestion) { id, state, question ->
-        Triple(id, state, question)
-    }.mapLatest { (sessionId, state, question) ->
-        val sid = sessionId ?: return@mapLatest null
-        if (state is AgentUIState.Loading || state is AgentUIState.Streaming) return@mapLatest null
-        if (question != null && (question.sessionId.isBlank() || question.sessionId == sid)) return@mapLatest null
+    ): StateFlow<ResumableTail?> {
+        val idleSession = combine(
+            runs.currentSessionId, runs.agentStates, runs.activeSessions, runs.runningCommandSessions, pendingQuestion
+        ) { id, states, active, commands, question ->
+            id?.takeIf { it !in active && it !in commands && canResume(it, states[it], question) }
+        }
+        return combine(idleSession, session, runs.currentWorkspace) { id, current, path ->
+            if (id == null || current?.id != id || path.isBlank() || current.workspacePath != path) null
+            else id to path
+        }.distinctUntilChanged().transformLatest { target ->
+            // 先撤掉旧入口，不能让它在等待另一会话的历史时继续响应。
+            emit(null)
+            if (target != null) emit(readTail(target.first, target.second))
+        }.stateIn(scope, SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0), null)
+    }
+
+    private suspend fun readTail(sid: String, workspacePath: String): ResumableTail? {
         val messages = messagePersistenceUseCase.buildHistory(sid, SessionUseCase.PENDING_TOOL_MARKER)
         // 尾部的 askUserQuestion 没有结果时 detector 自己会返回 NONE，这里再挡一次是为了
         // 不让「问题已被别处答掉、结果刚补进历史」的那一瞬闪出一个多余的继续入口。
-        if (InterruptedTailDetector.awaitsUserAnswer(messages)) return@mapLatest null
+        if (InterruptedTailDetector.awaitsUserAnswer(messages)) return null
         val shape = InterruptedTailDetector.classify(messages)
-        if (shape == InterruptedTailShape.NONE) return@mapLatest null
+        if (shape == InterruptedTailShape.NONE) return null
         val lastUserText = messages.lastOrNull { it is AgentMessage.UserMessage }
             ?.let { (it as AgentMessage.UserMessage).content }.orEmpty()
-        ResumableTail(shape, lastUserText)
-    }.stateIn(scope, SharingStarted.WhileSubscribed(5_000), null)
+        return ResumableTail(sid, workspacePath, shape, lastUserText)
+    }
+
+    // 与运行注册表一样在主线程使用，复核、消费和发起请求之间不挂起。
+    internal fun claimContinuation(
+        tail: ResumableTail,
+        latest: ResumableTail?,
+        session: ChatSession?,
+        question: PendingUserQuestion?,
+    ): Boolean {
+        val id = tail.sessionId
+        if (tail !== latest || id != runs.currentSessionId.value || session?.id != id) return false
+        if (tail.workspacePath != session.workspacePath || tail.workspacePath != runs.currentWorkspace.value) return false
+        if (id in runs.activeSessions.value || id in runs.runningCommandSessions.value) return false
+        if (id in runs.stopping || runs.jobs[id]?.isCompleted == false) return false
+        return canResume(id, runs.agentStates.value[id], question) && tail.consume()
+    }
 
     /**
      * 「继续」时真正发给模型的正文：用户提问没被回答时重发它，其余尾部形状发标准继续提醒。

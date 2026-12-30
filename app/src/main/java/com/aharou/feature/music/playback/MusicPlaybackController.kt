@@ -50,9 +50,28 @@ data class MusicPlaybackState(
     val durationMs: Long = 0L,
     val lyrics: List<LyricLine> = emptyList(),
     val error: String? = null,
+    val pauseOnToggle: Boolean = false,
 ) {
     val hasNext: Boolean get() = queueIndex < queueSize - 1
     val hasPrevious: Boolean get() = queueIndex > 0
+}
+
+internal fun MusicPlaybackState.withPlayerStatus(player: Player): MusicPlaybackState {
+    val phase = player.playbackState
+    // 缓冲时还没出声，结束或失败时 playWhenReady 又可能仍为真。
+    val pendingPlay = error == null && player.playWhenReady &&
+        (phase == Player.STATE_BUFFERING || phase == Player.STATE_READY)
+    return copy(
+        isPlaying = player.isPlaying,
+        isLoading = pendingPlay && phase == Player.STATE_BUFFERING,
+        pauseOnToggle = pendingPlay,
+    )
+}
+
+internal fun Player.resumeTrack() {
+    if (playbackState == Player.STATE_ENDED) seekTo(0L)
+    if (playbackState == Player.STATE_IDLE) prepare()
+    play()
 }
 
 /**
@@ -86,18 +105,21 @@ class MusicPlaybackController @Inject constructor(
 
     private val listener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            _state.value = _state.value.copy(isPlaying = isPlaying)
+            val p = player ?: return
+            _state.value = _state.value.withPlayerStatus(p)
             if (isPlaying) startTicker() else stopTicker()
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            val p = player ?: return
+            _state.value = _state.value.withPlayerStatus(p)
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             val p = player ?: return
-            val loading = playbackState == Player.STATE_BUFFERING
             val duration = durationOf(p)
             if (playbackState == Player.STATE_READY) refreshLyrics(_state.value.track, duration)
-            _state.value = _state.value.copy(
-                isLoading = loading,
-                isPlaying = p.isPlaying,
+            _state.value = _state.value.withPlayerStatus(p).copy(
                 durationMs = if (duration > 0) duration else _state.value.durationMs,
                 positionMs = p.currentPosition.coerceAtLeast(0L),
             )
@@ -115,6 +137,7 @@ class MusicPlaybackController @Inject constructor(
             _state.value = _state.value.copy(
                 isPlaying = false,
                 isLoading = false,
+                pauseOnToggle = false,
                 error = error.message?.take(200) ?: error.errorCodeName,
             )
         }
@@ -135,28 +158,30 @@ class MusicPlaybackController @Inject constructor(
             stopTicker()
             p.setMediaItems(safeQueue.map { mediaItem(it) }, target, 0L)
             publishTrack(target, keepError = false)
-            _state.value = _state.value.copy(isLoading = true, isPlaying = false, positionMs = 0L, durationMs = 0L)
+            _state.value = _state.value.copy(durationMs = 0L)
             p.prepare()
             p.play()
+            _state.value = _state.value.withPlayerStatus(p)
         }
     }
 
     suspend fun pause() = withContext(Dispatchers.Main.immediate) {
-        player?.pause()
+        val p = player ?: return@withContext
+        p.pause()
         stopTicker()
-        _state.value = _state.value.copy(isPlaying = false)
+        _state.value = _state.value.withPlayerStatus(p)
     }
 
     suspend fun resume() = withContext(Dispatchers.Main.immediate) {
         val p = player ?: return@withContext
-        if (p.playbackState == Player.STATE_ENDED) p.seekTo(0L)
-        if (p.playbackState == Player.STATE_IDLE) p.prepare()
-        p.play()
+        _state.value = _state.value.copy(error = null)
+        p.resumeTrack()
+        _state.value = _state.value.withPlayerStatus(p)
     }
 
     suspend fun toggle() = withContext(Dispatchers.Main.immediate) {
         val p = player ?: return@withContext
-        if (p.isPlaying) pause() else resume()
+        if (_state.value.withPlayerStatus(p).pauseOnToggle) pause() else resume()
     }
 
     /** 停止并清空当前曲目，聊天里的播放器条随之消失。 */

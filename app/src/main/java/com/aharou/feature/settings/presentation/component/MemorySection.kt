@@ -16,14 +16,19 @@ import kotlinx.coroutines.delay
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -33,6 +38,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -44,6 +50,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -89,6 +96,7 @@ import kotlinx.coroutines.launch
  * 条目与归档都走 [SettingsViewModel] 的数据源（全局 + 项目两个作用域），
  * 只在这一层做展示与编辑——文件路径、frontmatter 都由记忆层负责，界面不直接碰文件。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
     val context = LocalContext.current
@@ -342,7 +350,7 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
     }
 
     val visible = results.orEmpty()
-    LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+    LazyColumn(state = listState, modifier = Modifier.fillMaxSize().imePadding()) {
         item(key = "maintenance") { Column {
         SettingsGroupHeader(text = stringResource(R.string.memory_settings_title))
         SettingsGroup {
@@ -382,7 +390,8 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
                         )
                     }
                 },
-                onClick = { if (!compacting) viewModel.compactMemory() },
+                enabled = !compacting,
+                onClick = { viewModel.compactMemory() },
             )
             SettingsDivider()
             SettingsRow(
@@ -411,7 +420,8 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
                         )
                     }
                 },
-                onClick = { if (!distilling) viewModel.distillNow() },
+                enabled = !distilling,
+                onClick = { viewModel.distillNow() },
             )
         }
 
@@ -492,7 +502,7 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
             SettingsGroup {
                 archives.take(ARCHIVE_DISPLAY_LIMIT).forEachIndexed { index, info ->
                     if (index > 0) SettingsDivider()
-                    Row(
+                    FlowRow(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable(enabled = loadingArchiveName == null) {
@@ -509,15 +519,16 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
                                 }
                             }
                             .padding(horizontal = Spacing.lg, vertical = 11.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        itemVerticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm, Alignment.End),
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
                             Text(
                                 text = info.fileName,
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 13.sp,
                                 color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
@@ -579,7 +590,10 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
                             .fillMaxWidth()
                             .padding(horizontal = Spacing.lg, vertical = 11.dp),
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                            itemVerticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Text(
                                 text = memoryActionLabel(record.action),
                                 fontSize = 12.sp,
@@ -591,11 +605,8 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 13.sp,
                                 color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(start = 8.dp),
                             )
                             Text(
                                 text = formatDate(record.at),
@@ -622,18 +633,20 @@ internal fun MemorySection(viewModel: SettingsViewModel = hiltViewModel()) {
 }
 
 /** 作用域切换：全局 / 项目。项目无工作区时置灰但仍展示，让用户知道有这么一档。 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MemoryScopeSelector(
     current: MemoryScope,
     projectAvailable: Boolean,
     onSelect: (MemoryScope) -> Unit,
 ) {
-    Row(
+    FlowRow(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = Spacing.lg, vertical = 10.dp),
+            .selectableGroup()
+            .padding(horizontal = Spacing.lg, vertical = Spacing.xs),
         horizontalArrangement = Arrangement.spacedBy(Spacing.lg),
-        verticalAlignment = Alignment.CenterVertically,
+        itemVerticalAlignment = Alignment.CenterVertically,
     ) {
         MemoryScopeTab(
             label = stringResource(R.string.memory_scope_global),
@@ -674,39 +687,41 @@ private fun MemoryScopeTab(
             else -> MaterialTheme.colorScheme.onSurfaceVariant
         },
         modifier = Modifier
-            .clickable(enabled = enabled) { onClick() }
-            .padding(vertical = 4.dp),
+            .selectable(selected = selected, enabled = enabled, role = Role.Tab, onClick = onClick)
+            .minimumInteractiveComponentSize()
+            .padding(vertical = Spacing.xs),
     )
 }
 
 /** 一条记忆：名字 + 摘要。分类只对「事件」标注——它不进注入清单，名字本身看不出这点。 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MemoryEntryRow(memory: Memory, modified: Long, onClick: () -> Unit) {
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onClick() }
-            .padding(horizontal = Spacing.lg, vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .clickable(onClick = onClick)
+            .padding(horizontal = Spacing.lg, vertical = Spacing.md),
+        verticalArrangement = Arrangement.spacedBy(Spacing.xs),
     ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
                 Text(
                     text = memory.name,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
                 )
                 if (memory.pending) {
                     Text(
                         text = stringResource(R.string.memory_entry_pending),
                         fontSize = 10.sp,
                         color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(start = Spacing.sm),
                     )
                 }
                 if (memory.hasConflict()) {
@@ -714,18 +729,16 @@ private fun MemoryEntryRow(memory: Memory, modified: Long, onClick: () -> Unit) 
                         text = stringResource(R.string.mem_center_conflict_label),
                         fontSize = 10.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(start = Spacing.sm),
                     )
                 }
-            }
-            Text(
-                text = memory.description.ifBlank { stringResource(R.string.memory_entry_no_description) },
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
         }
+        Text(
+            text = memory.description.ifBlank { stringResource(R.string.memory_entry_no_description) },
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
         if (modified > 0L) {
             Text(
                 text = formatDate(modified),
@@ -737,6 +750,7 @@ private fun MemoryEntryRow(memory: Memory, modified: Long, onClick: () -> Unit) 
 }
 
 /** 记忆编辑器：摘要与正文各一个输入框，保存即整体覆盖写回（旧版由记忆层归档）。 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MemoryEditorPane(
     memory: Memory,
@@ -754,6 +768,7 @@ private fun MemoryEditorPane(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(bottom = Spacing.xl),
     ) {
@@ -792,7 +807,7 @@ private fun MemoryEditorPane(
                                 Text(remoteConflict.description, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             Text(remoteConflict.content)
-                            Row(
+                            FlowRow(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
                             ) {

@@ -23,8 +23,11 @@ import com.aharou.core.util.FileLogger
 import dagger.hilt.android.lifecycle.HiltViewModel
 import com.aharou.R
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -64,7 +67,9 @@ sealed interface NetworkBackupState {
     data class RemoteList(
         val targetId: String,
         val targetName: String,
-        val items: List<RemoteBackup>
+        val items: List<RemoteBackup>,
+        val busy: Boolean = false,
+        val errorRes: Int? = null
     ) : NetworkBackupState
 }
 
@@ -81,6 +86,7 @@ class BackupViewModel @Inject constructor(
 
     private val _networkState = MutableStateFlow<NetworkBackupState>(NetworkBackupState.Idle)
     val networkState: StateFlow<NetworkBackupState> = _networkState.asStateFlow()
+    private var remoteListJob: Job? = null
 
     /** 已配置的网络备份目标列表。 */
     val targets: StateFlow<List<BackupTarget>> = targetRepository.targets
@@ -386,6 +392,7 @@ class BackupViewModel @Inject constructor(
     }
 
     fun testTarget(id: String) {
+        remoteListJob?.cancel()
         _networkState.value = NetworkBackupState.Working
         viewModelScope.launch {
             val target = targetRepository.getTarget(id)
@@ -401,6 +408,7 @@ class BackupViewModel @Inject constructor(
 
     /** 先导出到本地临时文件再上传到目标；上传一律加密，口令为空直接拒绝（快照里是解密后的凭据）。 */
     fun uploadToTarget(id: String, password: String) {
+        remoteListJob?.cancel()
         if (password.isEmpty()) {
             _networkState.value = NetworkBackupState.Notice(R.string.backup_net_upload_password_required, true)
             return
@@ -408,71 +416,90 @@ class BackupViewModel @Inject constructor(
         _networkState.value = NetworkBackupState.Working
         viewModelScope.launch {
             val startedAt = System.currentTimeMillis()
-            val target = targetRepository.getTarget(id)
-            if (target == null) {
-                _networkState.value = NetworkBackupState.Notice(R.string.backup_net_target_missing, true)
-                return@launch
-            }
-            val storage = targetRepository.storageFor(target)
-            var temp: File? = null
+            var target: BackupTarget? = null
             try {
-                temp = withContext(Dispatchers.IO) {
+                target = targetRepository.getTarget(id)
+                if (target == null) {
+                    _networkState.value = NetworkBackupState.Notice(R.string.backup_net_target_missing, true)
+                    return@launch
+                }
+                val storage = targetRepository.storageFor(target)
+                val remoteName = withContext(Dispatchers.IO) {
+                    // 不能等切回主线程再接管文件，导出异常或切换时取消都会丢失引用。
                     val file = File.createTempFile("netbackup", ".tar.gz", context.cacheDir)
-                    file.outputStream().buffered().use { out ->
-                        val pw = password.toCharArray().takeIf { it.isNotEmpty() }
-                        try {
-                            backupManager.export(pw, _exportOptions.value, out)
-                        } finally {
-                            pw?.fill('\u0000')
+                    try {
+                        file.outputStream().buffered().use { out ->
+                            val pw = password.toCharArray()
+                            try {
+                                backupManager.export(pw, _exportOptions.value, out)
+                            } finally {
+                                pw.fill('\u0000')
+                            }
                         }
+                        ensureActive()
+                        val name = "aharou-backup-${System.currentTimeMillis()}.tar.gz"
+                        storage.upload(name, file).getOrThrow()
+                        name
+                    } finally {
+                        runCatching { file.delete() }
                     }
-                    file
                 }
-                val uploaded = temp
-                val remoteName = "aharou-backup-${System.currentTimeMillis()}.tar.gz"
-                withContext(Dispatchers.IO) {
-                    storage.upload(remoteName, uploaded)
-                }
-                    .onSuccess {
-                        _networkState.value = NetworkBackupState.Notice(R.string.backup_net_upload_ok, false)
-                        recordRun(BackupRunKind.BACKUP, startedAt, target = target, remoteName = remoteName)
-                    }
-                    .onFailure {
-                        _networkState.value = NetworkBackupState.Notice(describeRemoteError(it), true)
-                        recordRun(BackupRunKind.BACKUP, startedAt, target = target, error = it)
-                    }
+                _networkState.value = NetworkBackupState.Notice(R.string.backup_net_upload_ok, false)
+                recordRun(BackupRunKind.BACKUP, startedAt, target = target, remoteName = remoteName)
             } catch (e: Exception) {
+                e.remoteCancellation()?.let {
+                    _networkState.value = NetworkBackupState.Idle
+                    throw it
+                }
+                ensureActive()
                 FileLogger.e(TAG, "网络备份上传失败", e)
                 _networkState.value = NetworkBackupState.Notice(describeRemoteError(e), true)
                 recordRun(BackupRunKind.BACKUP, startedAt, target = target, error = e)
-            } finally {
-                val file = temp
-                if (file != null) withContext(Dispatchers.IO + NonCancellable) { runCatching { file.delete() } }
             }
         }
     }
 
-    fun loadRemoteBackups(id: String) {
-        _networkState.value = NetworkBackupState.Working
-        viewModelScope.launch {
-            val target = targetRepository.getTarget(id)
-            if (target == null) {
-                _networkState.value = NetworkBackupState.Notice(R.string.backup_net_target_missing, true)
-                return@launch
-            }
-            withContext(Dispatchers.IO) { targetRepository.storageFor(target).list() }
-                .onSuccess { _networkState.value = NetworkBackupState.RemoteList(target.id, target.name, it) }
-                .onFailure { _networkState.value = NetworkBackupState.Notice(describeRemoteError(it), true) }
-        }
-    }
+    fun loadRemoteBackups(id: String) = refreshRemoteBackups(id)
 
-    fun deleteRemoteBackup(targetId: String, name: String) {
-        viewModelScope.launch {
-            val target = targetRepository.getTarget(targetId) ?: return@launch
-            val storage = targetRepository.storageFor(target)
-            withContext(Dispatchers.IO) { storage.delete(name) }
-                .onSuccess { loadRemoteBackups(targetId) }
-                .onFailure { _networkState.value = NetworkBackupState.Notice(describeRemoteError(it), true) }
+    fun deleteRemoteBackup(targetId: String, name: String) = refreshRemoteBackups(targetId, name)
+
+    private fun refreshRemoteBackups(id: String, deleteName: String? = null) {
+        remoteListJob?.cancel()
+        var retained = (_networkState.value as? NetworkBackupState.RemoteList)
+            ?.takeIf { it.targetId == id }?.copy(busy = false, errorRes = null)
+        _networkState.value = retained?.copy(busy = true) ?: NetworkBackupState.Working
+        remoteListJob = viewModelScope.launch {
+            fun fail(messageRes: Int) {
+                _networkState.value = retained?.copy(errorRes = messageRes)
+                    ?: NetworkBackupState.Notice(messageRes, true)
+            }
+            try {
+                val target = targetRepository.getTarget(id)
+                ensureActive()
+                if (target == null) {
+                    fail(R.string.backup_net_target_missing)
+                    return@launch
+                }
+                val storage = targetRepository.storageFor(target)
+                if (deleteName != null) {
+                    withContext(Dispatchers.IO) { storage.delete(deleteName).getOrThrow() }
+                    // 删除已经成功，即使接下来的刷新失败，也不能把旧项带回来。
+                    retained = retained?.let { list -> list.copy(items = list.items.filterNot { it.name == deleteName }) }
+                    retained?.let { _networkState.value = it.copy(busy = true) }
+                }
+                val items = withContext(Dispatchers.IO) { storage.list().getOrThrow() }
+                ensureActive()
+                _networkState.value = NetworkBackupState.RemoteList(
+                    target.id, target.name, if (deleteName == null) items else items.filterNot { it.name == deleteName }
+                )
+            } catch (e: Exception) {
+                ensureActive()
+                e.remoteCancellation()?.let {
+                    _networkState.value = retained ?: NetworkBackupState.Idle
+                    throw it
+                }
+                fail(describeRemoteError(e))
+            }
         }
     }
 
@@ -482,6 +509,7 @@ class BackupViewModel @Inject constructor(
      * 避免异步导入读到已清零口令（上游 0745b573 的坑）。
      */
     fun restoreFromRemote(targetId: String, name: String, password: String) {
+        remoteListJob?.cancel()
         _networkState.value = NetworkBackupState.Working
         viewModelScope.launch {
             val startedAt = System.currentTimeMillis()
@@ -555,6 +583,7 @@ class BackupViewModel @Inject constructor(
     }
 
     fun dismissNetworkState() {
+        remoteListJob?.cancel()
         _networkState.value = NetworkBackupState.Idle
     }
 
@@ -578,6 +607,9 @@ class BackupViewModel @Inject constructor(
             )
         }
     }
+
+    private fun Exception.remoteCancellation(): CancellationException? =
+        this as? CancellationException ?: (this as? RemoteStorageException)?.cause as? CancellationException
 
     /** 网络层异常按分类映射到字符串资源；解密/格式类错误沿用本地导入的文案。 */
     private fun describeRemoteError(e: Throwable): Int {

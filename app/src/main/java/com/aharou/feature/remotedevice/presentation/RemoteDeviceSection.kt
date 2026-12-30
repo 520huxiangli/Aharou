@@ -346,9 +346,10 @@ private fun AcceptAssistDialog(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .imePadding()
                 .padding(horizontal = Spacing.lg)
-                .padding(bottom = Spacing.xl)
-                .imePadding(),
+                .padding(bottom = Spacing.xl),
             verticalArrangement = Arrangement.spacedBy(Spacing.md)
         ) {
             Text(

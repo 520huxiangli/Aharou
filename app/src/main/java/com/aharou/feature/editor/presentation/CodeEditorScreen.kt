@@ -281,7 +281,8 @@ fun CodeEditorScreen(
             cursorColumn = editor.cursor.leftColumn + 1,
             scrollY = editor.offsetY,
             baselineContent = baseline,
-            baselineFingerprint = saved?.fingerprint ?: restored?.takeIf { it.baselineContent == baseline }?.baselineFingerprint
+            baselineFingerprint = saved?.fingerprint ?: restored?.takeIf { it.baselineContent == baseline }?.baselineFingerprint,
+            format = saved?.format ?: checkNotNull(restored).format
         )
     }
 
@@ -441,7 +442,8 @@ fun CodeEditorScreen(
                 EditorFileTitleBar(
                     fileName = activePath.substringAfterLast('/'),
                     dirty = dirty,
-                    cursorPosition = cursorPosition
+                    cursorPosition = cursorPosition,
+                    encoding = restored?.format?.encoding?.displayName.orEmpty()
                 )
                 if (tabs.size > 1) {
                     HorizontalDivider(thickness = 0.5.dp)

@@ -29,8 +29,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -529,10 +534,7 @@ internal fun ChatInputBar(
                     )
 
                     if (inputOverflows) {
-                        IconButton(
-                            onClick = { showFullScreenInput = true },
-                            modifier = Modifier.size(32.dp)
-                        ) {
+                        IconButton(onClick = { showFullScreenInput = true }) {
                             Icon(
                                 FeatherIcons.Maximize,
                                 contentDescription = stringResource(R.string.chat_input_expand),
@@ -550,7 +552,7 @@ internal fun ChatInputBar(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         val modeColor = when (currentMode) {
@@ -578,7 +580,7 @@ internal fun ChatInputBar(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .width(46.dp)
+                                    .widthIn(min = 46.dp)
                                     .padding(vertical = 4.dp),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -699,9 +701,7 @@ private fun FullScreenInputDialog(
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
-            // 不设则 dialog window 是 WRAP_CONTENT，内容铺不满屏
             usePlatformDefaultWidth = false,
-            // 不设则内容被系统栏 inset 挤进安全区，底色在状态栏处断开、露出后面的聊天界面
             decorFitsSystemWindows = false
         )
     ) {
@@ -729,7 +729,7 @@ private fun FullScreenInputDialog(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .statusBarsPadding()
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                     .padding(bottom = imeInset)
             ) {
                 Row(
@@ -792,11 +792,7 @@ internal fun UploadIconButton(
     contentDescription: String,
     onClick: () -> Unit
 ) {
-    IconButton(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = Modifier.size(36.dp)
-    ) {
+    IconButton(onClick = onClick, enabled = enabled) {
         Icon(
             icon,
             contentDescription = contentDescription,

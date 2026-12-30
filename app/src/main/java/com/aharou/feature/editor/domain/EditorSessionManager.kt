@@ -14,7 +14,8 @@ object EditorSessionManager {
         val cursorColumn: Int,
         val scrollY: Int,
         val baselineContent: String = content,
-        val baselineFingerprint: String? = null
+        val baselineFingerprint: String? = null,
+        val format: TextFileFormat = TextFileFormat()
     )
 
     private val sessions = mutableMapOf<String, Session>()
@@ -78,11 +79,12 @@ object EditorSessionManager {
             _snapshots.value = _snapshots.value - path
         }
 
-        fun markSaved(path: String, content: String, fingerprint: String? = null) {
+        fun markSaved(path: String, content: String, fingerprint: String? = null, format: TextFileFormat? = null) {
             val snapshot = _snapshots.value[path] ?: return
             _snapshots.value = _snapshots.value + (path to snapshot.copy(
                 baselineContent = content,
                 baselineFingerprint = fingerprint,
+                format = format ?: snapshot.format,
                 dirty = snapshot.content != content
             ))
         }

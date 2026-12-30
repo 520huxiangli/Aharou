@@ -114,6 +114,60 @@ class MemoryPromptSelectionTest {
     }
 
     @Test
+    fun `one read counts the full view but only active project entries can shadow global ones`() {
+        val root = tmp.root.absolutePath
+        val dir = tmp.newFolder(".aharou", "memory")
+        val now = 1_800_000_000_000L
+        val names = listOf("expired", "event", "digest", "shared", "conflict", "stale", "empty")
+        every { global.listMemories() } returns names.map { note(it) } + note("LOG-daily")
+        File(dir, "expired.md").writeText(MemoryParser.format("expired", "summary", "local", expiresAt = now - 1))
+        File(dir, "event.md").writeText(MemoryParser.format("event", "summary", "local", MemoryType.EVENT))
+        File(dir, "digest.md").writeText(MemoryParser.format("digest", "summary", "local", MemoryType.DIGEST))
+        File(dir, "stale.md").apply {
+            writeText(MemoryParser.format("stale", "summary", "local", MemoryType.FACT))
+            assertTrue(setLastModified(now - 181L * 86_400_000L))
+        }
+        File(dir, "empty.md").writeText(MemoryParser.format("empty", "", "", MemoryType.IDENTITY))
+        File(dir, "Shared.md").writeText(MemoryParser.format("Shared", "summary", "local", MemoryType.IDENTITY, expiresAt = now))
+        val conflict = MemoryConflictSide.LOCAL.marker("2026-01-01")
+        for (name in listOf("conflict", "local")) {
+            File(dir, "$name.md").writeText(MemoryParser.format(name, conflict, "local", MemoryType.IDENTITY, pending = true))
+        }
+        File(dir, "proposal.md").writeText(MemoryParser.format("proposal", "summary", "local", pending = true))
+        val snapshot = repository.promptSnapshot(root, now = now)
+        verify(exactly = 1) { global.listMemories() }
+        assertEquals(names.size + 2, snapshot.totalInScope)
+        assertEquals(now, snapshot.validThrough)
+        assertEquals(setOf("Shared", "local"), snapshot.memories.filter { it.scope == MemoryScope.PROJECT }.map { it.name }.toSet())
+        assertEquals(names.toSet() - "shared", snapshot.memories.filter { it.scope == MemoryScope.GLOBAL }.map { it.name }.toSet())
+        val next = repository.promptSnapshot(root, now = now + 1)
+        assertEquals(MemoryScope.GLOBAL, next.memories.single { it.name == "shared" }.scope)
+        val explicit = repository.listMemories(root)
+        assertEquals(explicit.size, snapshot.totalInScope)
+        assertTrue(explicit.all { it.scope == MemoryScope.PROJECT })
+    }
+
+    @Test
+    fun `stale boundary uses later usage even when candidate misses query or cap`() {
+        val modified = 1_700_000_000_000L
+        val used = modified + 86_400_000L
+        val boundary = used + 180L * 86_400_000L
+        val file = tmp.newFile("aging.md")
+        assertTrue(file.setLastModified(modified))
+        val aging = note("aging").copy(file = file, expiresAt = boundary + 1)
+        val pinned = note("pinned").copy(type = MemoryType.IDENTITY, file = file)
+        every { usage.lastUsedAt("GLOBAL", "aging") } returns used
+        every { global.listMemories() } returns listOf(aging, pinned, note("CORE").copy(file = file))
+        val snapshot = repository.promptSnapshot(null, "nohits", limit = 1, now = boundary - 1)
+        assertEquals(1, snapshot.memories.size)
+        assertEquals(boundary, snapshot.validThrough)
+        assertTrue(aging in repository.promptSnapshot(null, now = boundary).memories)
+        val after = repository.promptSnapshot(null, now = boundary + 1)
+        assertEquals(setOf("pinned", "CORE"), after.memories.map { it.name }.toSet())
+        assertEquals(Long.MAX_VALUE, after.validThrough)
+    }
+
+    @Test
     fun `usage keys isolate project directories but preserve global scope`() {
         val first = note("shared").copy(scope = MemoryScope.PROJECT, file = File(tmp.newFolder("first"), "shared.md"))
         val second = note("shared").copy(scope = MemoryScope.PROJECT, file = File(tmp.newFolder("second"), "shared.md"))

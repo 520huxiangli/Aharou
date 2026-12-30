@@ -16,11 +16,8 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -219,19 +216,12 @@ private fun PlayerControls(state: MusicPlaybackState, viewModel: MusicPlayerView
         IconButton(onClick = { viewModel.previous() }, enabled = state.hasPrevious) {
             Icon(Icons.Filled.SkipPrevious, contentDescription = stringResource(R.string.music_player_prev))
         }
-        IconButton(onClick = { viewModel.toggle() }, modifier = Modifier.size(56.dp)) {
-            if (state.isLoading && !state.isPlaying) {
-                CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.dp)
-            } else {
-                Icon(
-                    imageVector = if (state.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                    contentDescription = stringResource(
-                        if (state.isPlaying) R.string.music_player_pause else R.string.music_player_play,
-                    ),
-                    modifier = Modifier.size(36.dp),
-                )
-            }
-        }
+        MusicToggleButton(
+            state = state,
+            iconSize = 36.dp,
+            onClick = { viewModel.toggle() },
+            modifier = Modifier.size(56.dp),
+        )
         IconButton(onClick = { viewModel.next() }, enabled = state.hasNext) {
             Icon(Icons.Filled.SkipNext, contentDescription = stringResource(R.string.music_player_next))
         }
