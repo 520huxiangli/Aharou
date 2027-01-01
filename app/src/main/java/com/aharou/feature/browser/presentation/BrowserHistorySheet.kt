@@ -141,7 +141,7 @@ fun BrowserHistorySheet(
                 ) {
                     for ((dayGroup, dayEntries) in entries) {
                         if (dayEntries.isEmpty()) continue
-                        item(key = dayGroup) {
+                        item(key = historyGroupKey(dayGroup)) {
                             Text(
                                 historyGroupLabel(dayGroup),
                                 style = MaterialTheme.typography.labelMedium,
@@ -214,6 +214,14 @@ fun BrowserHistorySheet(
             },
         )
     }
+}
+
+// LazyColumn 的键必须能存入 Bundle，且不能随界面语言改变。
+private fun historyGroupKey(group: HistoryDayGroup): String = when (group) {
+    HistoryDayGroup.Today -> "history:today"
+    HistoryDayGroup.Yesterday -> "history:yesterday"
+    is HistoryDayGroup.Date -> "history:date:${group.month}:${group.day}"
+    HistoryDayGroup.SearchResults -> "history:search"
 }
 
 /** 分组标题按当前界面语言出文案（store 只给日期结构）。 */
